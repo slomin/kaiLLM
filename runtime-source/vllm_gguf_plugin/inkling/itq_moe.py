@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ITQ routed experts (codec itq-moe v1) as an Inkling MoE stage.
+"""ITQ routed experts (codec itq-moe v1; v2 adds native NVFP4 experts) as an Inkling MoE stage.
 
 W_e = diag(pass_p,e) diag(pos_e) diag(sv) R_out (wscale_e T_e) R_in diag(su) diag(pis_e).  Run time, no host
 synchronisation on the GPU:
@@ -82,15 +82,29 @@ class ITQExpertStage:
         self.words = stream.view(torch.int32).to(dev)
         self.word_off_host = [o // 4 for o in offsets[:-1]]
         self.woff = torch.tensor(self.word_off_host, dtype=torch.int64, device=dev)
-        self.codes_host = [bps if V == 4 else 32 + bps for V, bps in self.formats]
+        # kernel format code per expert (itq_kernels.cu fmt_*); 0 = an NVFP4 expert (version 2), skipped by the kernels
+        self.codes_host = [0 if V == 0 else (bps if V == 4 else 32 + bps) for V, bps in self.formats]
         self.V_host = [V for V, _ in self.formats]
         self.fmt = torch.tensor(self.codes_host, dtype=torch.int32, device=dev)
-        self.present = sorted({(c, V) for c, V in zip(self.codes_host, self.V_host)})
+        self.present = sorted({(c, V) for c, V in zip(self.codes_host, self.V_host) if V})
         self.wscale = components["wscale"].reshape(-1).float().to(dev)
         self.su = components["su"].to(torch.int8).to(dev)
         self.sv = components["sv"].to(torch.int8).to(dev)
         self.tables = {V: _pack_table(components[f"table_v{V}"], V).contiguous().to(dev)
-                       for V in sorted(set(self.V_host))}
+                       for V in sorted(set(self.V_host)) if V}
+        # hybrid NVFP4 experts (itq-moe version 2): the stock NVFP4 stage over their compact bytes + a slot table
+        self.nv_experts = yg.itq_moe_nvfp4_experts(descriptor)
+        self.nv_stage = None
+        if self.nv_experts:
+            from .ggml_types import NVFP4
+            from .moe import ExpertStage
+            rb = yg.itq_moe_nvfp4_row_bytes(n)
+            data = components["nvfp4"].reshape(-1).view(torch.uint8).reshape(len(self.nv_experts), m, rb)
+            self.nv_stage = ExpertStage(NVFP4, data, m, n, None).to(dev)
+            slot = torch.full((E,), -1, dtype=torch.int32)
+            slot[torch.tensor(self.nv_experts)] = torch.arange(len(self.nv_experts), dtype=torch.int32)
+            self.nv_slot = slot.to(dev)
+            self.nv_is = (slot >= 0).to(dev)
         pis = components.get("post_input_scale")
         self.pis = None if pis is None else pis.float().to(dev)
         pos = components.get("post_output_scale")
@@ -105,6 +119,11 @@ class ITQExpertStage:
 
     # ---- CPU oracle (tests) ------------------------------------------------------------------------------------
     def _expert(self, e):
+        if e not in self._dense and e in self.nv_experts:
+            from .. import yaqa_gguf as yg
+            from .ggml_types import NVFP4, dequantize
+            w = dequantize(yg.itq_moe_nvfp4_bytes(self.descriptor, self.components, e), NVFP4).double()
+            self._dense[e] = (w * self.components["wscale"].reshape(-1)[e].double()).float()
         if e not in self._dense:
             from .. import yaqa_gguf as yg
             sub, comps = yg.itq_moe_expert(self.descriptor, self.components, e)
@@ -123,8 +142,8 @@ class ITQExpertStage:
         for e in flat.unique().tolist():
             sel = (flat == e).nonzero(as_tuple=True)[0]
             rows = xin[sel // k] if shared else xin[sel]
-            if self.pis is not None and self.pis.dim() == 2:
-                rows = rows * self.pis[e]
+            if self.pis is not None and self.pis.dim() == 2 and e not in self.nv_experts:
+                rows = rows * self.pis[e]                                    # NVFP4 experts: no input scale
             out[sel] = rows @ self._expert(e).t()
         return out
 
@@ -206,10 +225,18 @@ class ITQExpertStage:
             w8 = _WORKSPACE[key] = torch.empty(self.E, self.m, self.n, dtype=torch.int8, device=dev)
         base = self.words.data_ptr()
         for e in range(self.E):
+            if self.codes_host[e] == 0:                       # an NVFP4 expert: no trellis stream
+                continue
             _check(lib.itq_decode_i8(base + 4 * self.word_off_host[e], self.tables[self.V_host[e]].data_ptr(),
                                      w8[e].data_ptr(), self.m, self.n, self.codes_host[e], stream), "decode_i8")
         route = ids if shared else ids.reshape(-1, 1)
-        sorted_ids, expert_ids, n_post = moe_align_block_size(route.to(torch.int32), N.moe_block_m(), self.E)
+        route = route.to(torch.int32)
+        if self.nv_experts:                                   # rows of NVFP4 experts (-1): a dummy expert, skipped
+            route = torch.where(route < 0, torch.full_like(route, self.E), route)
+            sorted_ids, expert_ids, n_post = moe_align_block_size(route, N.moe_block_m(), self.E + 1)
+            expert_ids = torch.where(expert_ids == self.E, torch.full_like(expert_ids, -1), expert_ids)
+        else:
+            sorted_ids, expert_ids, n_post = moe_align_block_size(route, N.moe_block_m(), self.E)
         y = N.moe_dense(xr, w8, sorted_ids, expert_ids, self.m, k if shared else 1, rows_act, scale=self.wscale,
                         out_dtype=torch.float32)
         return self._finish(y, ids, pass_index)
@@ -223,9 +250,52 @@ class ITQExpertStage:
             if self.pass_scale is not None and pass_index is not None:
                 out = out * self.pass_scale[pass_index][flat]
             return out
+        if self.nv_experts:
+            return self._run_hybrid(x, ids, shared, pass_index)
         if ids.numel() <= DECODE_ROWS:
             return self._run_decode(x, ids, shared, pass_index)
         return self._run_prefill(x, ids, shared, pass_index)
+
+    def _run_hybrid(self, x, ids, shared, pass_index):
+        """ITQ + native NVFP4 experts (itq-moe version 2): ITQ rows through the ITQ path (NVFP4 rows' ids -1: skipped),
+        NVFP4 rows through the stock NVFP4 kernels on slot ids (ITQ rows to a skipped dummy slot), merged on the device;
+        NVFP4 rows x wscale, then post_output_scale, then pass_output_scale (float32)."""
+        is_nv = self.nv_is[ids.long()]                                   # [T, k]
+        ids_itq = torch.where(is_nv, torch.full_like(ids, -1), ids)
+        if ids.numel() <= DECODE_ROWS:
+            y_itq = self._run_decode(x, ids_itq, shared, pass_index)
+        else:
+            y_itq = self._run_prefill(x, ids_itq, shared, pass_index)
+        y_nv = self._run_nvfp4(x, ids, shared)
+        flat = ids.reshape(-1).long()
+        y_nv = y_nv * self.wscale[flat][:, None]
+        if self.pos is not None:
+            y_nv = y_nv * self.pos[flat]
+        if self.pass_scale is not None and pass_index is not None:
+            y_nv = y_nv * self.pass_scale[pass_index][flat]
+        return torch.where(is_nv.reshape(-1, 1), y_nv, y_itq)
+
+    def _run_nvfp4(self, x, ids, shared):
+        """The NVFP4 experts' rows with kaiLLM's stock NVFP4 kernels (the GEMV or the grouped kernel, by call size, as
+        ExpertStage.run picks them), other rows skipped.  -> float32 [T k, m]."""
+        from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+        from ..triton.fused_moe import new_types as N
+        from .ggml_types import NVFP4
+        from .moe import GEMV_ROWS
+        st = self.nv_stage
+        T, k = ids.shape
+        slots = self.nv_slot[ids.long()]                                 # [T, k] int32, -1 for ITQ experts
+        xin = x if x.dtype in (torch.bfloat16, torch.float16) else x.to(torch.bfloat16)
+        if NVFP4 in N.GEMV_TYPES and T * k <= min(GEMV_ROWS, N.gemv_rows(NVFP4)):
+            return N.moe_new_type_gemv(xin.contiguous(), st.data, slots.reshape(-1).contiguous(), NVFP4, st.rows,
+                                       k if shared else 1)
+        En = st.E
+        route = (slots if shared else slots.reshape(-1, 1)).to(torch.int32)
+        route = torch.where(route < 0, torch.full_like(route, En), route)
+        sorted_ids, expert_ids, n_post = moe_align_block_size(route, N.moe_block_m(), En + 1)
+        expert_ids = torch.where(expert_ids == En, torch.full_like(expert_ids, -1), expert_ids)
+        return N.moe_new_type(xin.contiguous(), st.data, sorted_ids, expert_ids, n_post, NVFP4, st.rows,
+                              k if shared else 1, xin.shape[0], out_dtype=torch.float32)
 
 
 class SplitGateUp:

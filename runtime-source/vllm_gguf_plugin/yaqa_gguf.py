@@ -19,8 +19,24 @@ ITQ_TABLE_BITS = {4: 12, 2: 10}
 ITQ_BPS = {4: range(4, 13), 2: range(3, 9)}      # V4: 1-3 bits per weight; V2: 1.5-4 (b = 7 / 8 since 0.1.0rc6)
 
 
+NVFP4_BLOCK = (64, 36)                       # GGML NVFP4 (type 40): 64 values in 36 bytes
+
+
+def itq_moe_nvfp4_experts(descriptor):
+    """Expert ids kept as native NVFP4 bytes (itq-moe version 2), ascending; [] for version 1."""
+    if descriptor.get("version") != 2:
+        return []
+    ids = descriptor.get("nvfp4_experts", [])
+    E = descriptor["shape"][0]
+    if (not isinstance(ids, list) or any(type(e) is not int for e in ids) or ids != sorted(set(ids))
+            or (ids and (ids[0] < 0 or ids[-1] >= E))):
+        raise ValueError("itq-moe nvfp4_experts must be ascending unique expert ids")
+    return ids
+
+
 def itq_moe_formats(descriptor):
-    """[(V, bps)] per expert of an itq-moe descriptor (scalars mean every expert)."""
+    """[(V, bps)] per expert of an itq-moe descriptor (scalars mean every expert); (0, 0) = an NVFP4 expert of a
+    version-2 descriptor."""
     E = descriptor["shape"][0]
     out = []
     for key in ("V", "bps"):
@@ -31,15 +47,23 @@ def itq_moe_formats(descriptor):
             raise ValueError(f"itq-moe {key} must be an int or a list of one int per expert")
         out.append(value)
     formats = list(zip(*out))
-    for V, bps in formats:
-        if V not in ITQ_BPS or bps not in ITQ_BPS[V]:
+    nv = set(itq_moe_nvfp4_experts(descriptor))
+    for e, (V, bps) in enumerate(formats):
+        if e in nv:
+            if (V, bps) != (0, 0):
+                raise ValueError(f"itq-moe NVFP4 expert {e} needs V = bps = 0")
+        elif V not in ITQ_BPS or bps not in ITQ_BPS[V]:
             raise ValueError(f"Unsupported ITQ expert format V{V} bps {bps}")
     return formats
 
 
 def itq_moe_stream_bytes(m, n, V, bps):
-    """Bytes of one expert's tile stream: (m n / 256) tiles of 256 / V steps x bps bits."""
-    return (m * n // 256) * (32 * bps // V)
+    """Bytes of one expert's tile stream: (m n / 256) tiles of 256 / V steps x bps bits (0 for an NVFP4 expert)."""
+    return 0 if V == 0 else (m * n // 256) * (32 * bps // V)
+
+
+def itq_moe_nvfp4_row_bytes(n):
+    return n // NVFP4_BLOCK[0] * NVFP4_BLOCK[1]
 
 
 def itq_moe_offsets(descriptor):
@@ -122,20 +146,27 @@ def validate_yaqa_descriptor(descriptor, tensor_names=None):
         # routed experts: E ITQ matrices [m, n] with per-expert trellis formats
         if not isinstance(shape, list) or len(shape) != 3:
             raise ValueError("ITQ expert tensors need a shape [experts, m, n]")
-        if descriptor.get("version") != 1 or descriptor.get("L") != 16 or descriptor.get("hash") != "mul" \
+        if descriptor.get("version") not in (1, 2) or descriptor.get("L") != 16 or descriptor.get("hash") != "mul" \
                 or descriptor.get("layout") != "tile16-rowmajor-steps-lsb":
             raise ValueError("Unsupported ITQ expert contract")
+        if descriptor.get("version") == 1 and "nvfp4_experts" in descriptor:
+            raise ValueError("itq-moe nvfp4_experts needs version 2")
         formats = itq_moe_formats(descriptor)
+        nv = itq_moe_nvfp4_experts(descriptor)
         E, m, n = shape
         if m % 16 or n % 32:
             raise ValueError("ITQ expert matrices need m % 16 == 0 and n % 32 == 0")
+        if nv and n % NVFP4_BLOCK[0]:
+            raise ValueError("NVFP4 experts need n % 64 == 0")
         for axis, width, sizes in (("rotation_in", n, ITQ_MOE_BLOCKS_IN), ("rotation_out", m, ITQ_MOE_BLOCKS_OUT)):
             kind = descriptor.get(axis)
             size = width if kind == "fwht" else (
                 int(kind[5:]) if isinstance(kind, str) and kind.startswith("block") and kind[5:].isdigit() else 0)
             if size not in sizes or width % size:
                 raise ValueError(f"Unsupported ITQ expert {axis} {kind!r} for width {width}")
-        required = {"stream", "su", "sv", "wscale"} | {f"table_v{V}" for V, _ in formats}
+        required = {"stream", "su", "sv", "wscale"} | {f"table_v{V}" for V, _ in formats if V}
+        if nv:
+            required.add("nvfp4")
     elif codec == "itqvocab":
         vocab, dim = shape
         rotation = descriptor.get("rotation")
@@ -357,16 +388,23 @@ def check_itq_moe_components(descriptor, result):
 
     E, m, n = descriptor["shape"]
     formats = itq_moe_formats(descriptor)
+    nv = itq_moe_nvfp4_experts(descriptor)
     total = itq_moe_offsets(descriptor)[-1]
-    for field in ("stream", "su", "sv") + tuple(f"table_v{V}" for V in sorted({V for V, _ in formats})):
+    present = sorted({V for V, _ in formats if V})
+    for field in ("stream", "su", "sv") + tuple(f"table_v{V}" for V in present) + (("nvfp4",) if nv else ()):
         if result[field].dtype != torch.int8:
             raise ValueError(f"ITQ expert {field} requires int8 storage")
     stream = result["stream"].reshape(-1)
     if stream.numel() != total:
         raise ValueError(f"ITQ expert stream has {stream.numel()} bytes, the formats need {total}")
     result["stream"] = stream
+    if nv:
+        want = len(nv) * m * itq_moe_nvfp4_row_bytes(n)
+        result["nvfp4"] = result["nvfp4"].reshape(-1)
+        if result["nvfp4"].numel() != want:
+            raise ValueError(f"itq-moe nvfp4 has {result['nvfp4'].numel()} bytes, {len(nv)} experts need {want}")
     expected = {"su": (n,), "sv": (m,), "wscale": (E,)}
-    for V in {V for V, _ in formats}:
+    for V in present:
         expected[f"table_v{V}"] = (1 << ITQ_TABLE_BITS[V], V)
     if "post_output_scale" in result:
         expected["post_output_scale"] = (E, m)
@@ -392,13 +430,41 @@ def check_itq_moe_components(descriptor, result):
     return result
 
 
+def itq_moe_nvfp4_bytes(descriptor, components, e):
+    """uint8 [m, n / 64 x 36] GGML NVFP4 rows of NVFP4 expert e (version 2)."""
+    import torch
+
+    E, m, n = descriptor["shape"]
+    slot = itq_moe_nvfp4_experts(descriptor).index(e)
+    rb = itq_moe_nvfp4_row_bytes(n)
+    raw = components["nvfp4"].reshape(-1)[slot * m * rb:(slot + 1) * m * rb]
+    return raw.view(torch.uint8).reshape(m, rb)
+
+
+def itq_moe_nvfp4_expert(descriptor, components, e):
+    """FP32 [m, n] of NVFP4 expert e: wscale_e x the exact NVFP4 dequantization, x post_output_scale rows (no
+    rotations, signs or post_input_scale; pass scales stay out, as for ITQ experts)."""
+    import torch
+
+    from .inkling.ggml_types import NVFP4, dequantize
+    E, m, n = descriptor["shape"]
+    w = dequantize(itq_moe_nvfp4_bytes(descriptor, components, e), NVFP4).double()
+    w = w * components["wscale"].reshape(-1)[e].double()
+    if "post_output_scale" in components:
+        w = w * components["post_output_scale"][e].double()[:, None]
+    return w.float()
+
+
 def itq_moe_expert(descriptor, components, e):
     """(dense itq descriptor, components) of expert e of an itq-moe tensor: the per-expert view the dense oracle and
-    kernels read.  Post scales are the expert's rows; pass scales stay out (see reconstruct_itq_moe)."""
+    kernels read.  Post scales are the expert's rows; pass scales stay out (see reconstruct_itq_moe).  Not for the
+    NVFP4 experts of a version-2 tensor (itq_moe_nvfp4_expert)."""
     import torch
 
     E, m, n = descriptor["shape"]
     V, bps = itq_moe_formats(descriptor)[e]
+    if V == 0:
+        raise ValueError(f"expert {e} is an NVFP4 expert: itq_moe_nvfp4_expert")
     offsets = itq_moe_offsets(descriptor)
     stream = components["stream"].reshape(-1)[offsets[e]:offsets[e + 1]].reshape(m * n // 256, 32 * bps // V)
     sub = {"codec": "itq", "version": 1, "shape": [m, n], "bps": bps, "V": V, "L": 16,
@@ -422,10 +488,14 @@ def reconstruct_itq_moe(descriptor, components, experts=None, pass_index=None):
 
     E, m, n = descriptor["shape"]
     experts = range(E) if experts is None else experts
+    nv = set(itq_moe_nvfp4_experts(descriptor))
     out = []
     for e in experts:
-        sub, comps = itq_moe_expert(descriptor, components, e)
-        w = reconstruct_itq(sub, comps)
+        if e in nv:
+            w = itq_moe_nvfp4_expert(descriptor, components, e)
+        else:
+            sub, comps = itq_moe_expert(descriptor, components, e)
+            w = reconstruct_itq(sub, comps)
         if pass_index is not None and "pass_output_scale" in components:
             w = w * components["pass_output_scale"][pass_index, e].float()[:, None]
         out.append(w)

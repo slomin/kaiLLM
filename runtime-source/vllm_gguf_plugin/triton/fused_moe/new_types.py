@@ -248,6 +248,8 @@ def nvfp4_moe_gemv(x_ptr, w_ptr, y_ptr, ids_ptr, act_div, n, num_k_blocks, strid
     (w % 2) * 4 + b of the sub-block, high nibble = that + 8).  fp4 x scale is exact in BF16 (as the grouped
     kernel's weights): each word's dot is taken on the raw fp4 values and scaled by its sub-block scale x 2^15."""
     r, expert, offs_n, n_mask, x_row = _gemv_prologue(ids_ptr, x_ptr, stride_xm, act_div, n, BLOCK_N)
+    if expert < 0:                      # a routed row of another format (hybrid itq-moe tensors): skipped
+        return
     offs_kb = tl.arange(0, BLOCK_KB)
     offs_w = tl.arange(0, 8)
     offs_q = tl.arange(0, 8)
