@@ -12,6 +12,15 @@ inference, and exposes an OpenAI-compatible API. [vLLM](https://github.com/vllm-
 
 ## Updates
 
+- **November 30, 2026 · Available on `main`.** Support for the new Inkling 2 Mini
+  files: [Chimachima](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ)
+  and [Dondon](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) `Q2_K_XXS`
+  (6.5 GB) and `Q2_K_XS-v2` (8 GB). ITQ expert tensors can now keep some experts in
+  their original NVFP4 format next to the trellis-coded ones. Chimachima `Q2_K_XXS`
+  needs this (119 of its experts stay in NVFP4); the other three files already ran
+  on `main`. Also merged: faster IQ2_XXS and IQ2_XS dot products in the CUDA GGUF
+  kernels, with bit-identical outputs
+  ([#2](https://github.com/the-kaitchup/kaiLLM/pull/2), by ELVISIO119).
 - **November 27, 2026 · Available on `main`.** Inkling DSpark and expert-kernel
   improvements on RTX 5090, RTX PRO 6000, and DGX Spark, plus LFM3 tool calling
   and separate reasoning output. The Linux x86-64 installer now uses the
