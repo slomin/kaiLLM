@@ -12,7 +12,15 @@ inference, and exposes an OpenAI-compatible API. [vLLM](https://github.com/vllm-
 
 ## Updates
 
-- **Branch `inkling-last-loop-kv` · experimental.** Opt-in Inkling KV cache modes that share the loop layers' KV cache between passes: [Inkling KV cache modes](docs/inkling-kv-modes.md).
+- **Branch `inkling-last-loop-kv` · experimental.** Opt-in KV cache modes for Inkling 2 Mini, where the passes of
+  the loop layers share one KV cache:
+
+  ```bash
+  kaillm serve /path/to/Inkling-2-Mini.gguf --inkling-kv-mode global_only
+  ```
+
+  The flag accepts `per_loop` (the default), `last_loop` and `global_only`. Details:
+  [Inkling KV cache modes](docs/inkling-kv-modes.md).
 - **November 30, 2026 · Available on `main`.** Support for the new Inkling 2 Mini
   files: [Chimachima](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ)
   and [Dondon](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) `Q2_K_XXS`
