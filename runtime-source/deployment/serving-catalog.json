@@ -395,7 +395,7 @@
     },
     "12.1": {
       "assets": {
-        "native/kernels/itq_kernels.cu": "a677f4d66b05ba192d7c333a24cd58619bc036e269df76bc9ee07a9d9d9e2288"
+        "native/kernels/itq_kernels.cu": "d592966f023276e4e11409721aa2fbaffce2c85ed31622e1165d8c5692e924f1"
       },
       "available": true,
       "core_contract": {

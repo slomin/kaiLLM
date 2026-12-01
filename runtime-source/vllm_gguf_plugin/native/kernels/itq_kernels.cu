@@ -2973,6 +2973,40 @@ itq_moe_gemv_all_kernel(const uint32_t* __restrict__ words, const long long* __r
 
 }  // namespace
 
+// Grid of the one-launch MoE GEMV (grid-stride over its work items): 4 blocks per SM everywhere except sm_86, where
+// it is as many blocks as are resident at once for this launch's shared memory (cudaOccupancy...: 5 with the V4
+// table alone, 4 with V4 + V2 on the RTX 3060; more blocks than fit would run a second wave), capped by
+// KAILLM_ITQ_MOE_BLOCKS_PER_SM (1-16) when set.  Launch shape only: every work item is still one warp's dot product
+// in the same order.
+static int moe_gemv_grid(int prefetch, size_t smem, int items) {
+  constexpr int WARPS = ITQ_GEMV_WARPS;
+  static int arch = -1, cap = 16;
+  if (arch < 0) {
+    int device = 0, major = 0, minor = 0;
+    cudaGetDevice(&device);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
+    arch = major * 10 + minor;
+    const char* env = std::getenv("KAILLM_ITQ_MOE_BLOCKS_PER_SM");
+    if (env && std::atoi(env) >= 1 && std::atoi(env) <= 16) cap = std::atoi(env);
+  }
+  int per_sm = 4;
+  if (arch == 86) {
+    static int cache[3][6] = {};      // [prefetch 1 / 2 / 4][shared memory in 4 KB units: V2 1, V4 4, both 5]
+    const int pi = prefetch == 1 ? 0 : (prefetch == 2 ? 1 : 2), ti = int(std::min<size_t>(5, smem / 4096));
+    if (!cache[pi][ti]) {
+      const void* fn = prefetch == 1 ? reinterpret_cast<const void*>(itq_moe_gemv_all_kernel<WARPS, 1>)
+                     : prefetch == 2 ? reinterpret_cast<const void*>(itq_moe_gemv_all_kernel<WARPS, 2>)
+                                     : reinterpret_cast<const void*>(itq_moe_gemv_all_kernel<WARPS, 4>);
+      int n = 0;
+      if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, fn, WARPS * 32, smem) != cudaSuccess || n < 1) n = 4;
+      cache[pi][ti] = n;
+    }
+    per_sm = std::min(cache[pi][ti], cap);
+  }
+  return std::max(1, std::min(sm_count() * per_sm, (items + WARPS - 1) / WARPS));
+}
+
 // y [rows, m] float32 = W_{ids[r]} (int8 activations of row r / act_div), every format in one launch; table4 / table2:
 // the tensor's V4 / V2 tables (nullptr when it has no expert of that kind).
 extern "C" int itq_moe_gemv_all(const void* words, const void* woff, const void* fmt, const void* wscale,
@@ -2984,7 +3018,7 @@ extern "C" int itq_moe_gemv_all(const void* words, const void* woff, const void*
   constexpr int WARPS = ITQ_GEMV_WARPS;
   const size_t smem = sizeof(int) * ((table4 ? 4096 : 0) + (table2 ? 1024 : 0));
   const int items = rows * (m >> 4);
-  const int blocks = std::max(1, std::min(sm_count() * 4, (items + WARPS - 1) / WARPS));
+  const int blocks = moe_gemv_grid(prefetch, smem, items);
 #define L(P) if (prefetch == P) { \
     itq_moe_gemv_all_kernel<WARPS, P><<<blocks, WARPS * 32, smem, stream>>>( \
         reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff), \
