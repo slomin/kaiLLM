@@ -491,7 +491,7 @@
     "vllm_gguf_plugin/gdn_spec.py": "55dc750b7e314bf292b8915734624fc192ffcec37eed6460b286a8e40b38fd3d",
     "vllm_gguf_plugin/host_tables.py": "3a55e34c1f57dc9e7893255838c55a0fe6f17018df24cb6583882e81390fecc1",
     "vllm_gguf_plugin/kv_groups.py": "fe8649faa880178258b933f628e2434bf643eb11ef854703fe4c352f975d78cb",
-    "vllm_gguf_plugin/memlog.py": "2a1c326a7facffcd39f73b9c41dd82ece65e62baec05a7dbeabd4cf1995dd896",
+    "vllm_gguf_plugin/memlog.py": "354ea0ad2328f301d30458bfa555fc4638d00aed171d5a7817105d2523b2826a",
     "vllm_gguf_plugin/native/kernels/itq_kernels.cu": "a677f4d66b05ba192d7c333a24cd58619bc036e269df76bc9ee07a9d9d9e2288",
     "vllm_gguf_plugin/native/kernels/kai_gdn_deferred.cu": "edc041e47c4bd3424cc4a56e623cc806b3755d12327730a60d3675686ac1fa87",
     "vllm_gguf_plugin/native/kernels/kai_verify_attn.cu": "11fd8d5134be393e3d9b8bc4a3e8d3e04dd507bf4a71361b03dd4a250d92e6dc",
