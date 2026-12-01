@@ -285,6 +285,10 @@ class ExpertStage:
         return out
 
 
+def _stream_experts() -> bool:
+    return os.environ.get("KAILLM_INKLING_STREAM_EXPERTS", "1") == "1"
+
+
 class InklingExperts(nn.Module):
     """Routed experts of one physical layer (shared by every visit of a looped layer)."""
 
@@ -297,6 +301,10 @@ class InklingExperts(nn.Module):
         self.itq_gate_up = None              # inkling/itq_moe.py stages (ITQ files)
         self.itq_down = None
         self._pending: dict = {}
+        # the model's device (vLLM builds the model under `with target_device:`): expert tensors go there as soon
+        # as they arrive (KAILLM_INKLING_STREAM_EXPERTS, default 1) instead of all of them waiting in host memory
+        # for finalize()
+        self._device = torch.empty(0).device
 
     def offer(self, part: str, kind: str, value: torch.Tensor) -> None:
         """Collect the loader's tensors: part in (gate_up, down, gate_up_scale, down_scale), kind in (type, data)."""
@@ -304,7 +312,11 @@ class InklingExperts(nn.Module):
         for stage, rows, cols in (("gate_up", 2 * self.F, self.D), ("down", self.D, self.F)):
             p = self._pending.get(stage, {})
             if "type" in p and "data" in p and getattr(self, stage) is None:
-                setattr(self, stage, ExpertStage(int(p["type"].item()), p["data"], rows, cols, None))
+                data = p["data"]
+                if _stream_experts() and data.device != self._device:
+                    data = p.pop("data").to(self._device)     # drop the host copy now (same bytes on the device)
+                    p["data"] = data
+                setattr(self, stage, ExpertStage(int(p["type"].item()), data, rows, cols, None))
 
     def finalize(self, device) -> None:
         for stage in ("gate_up", "down"):
