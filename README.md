@@ -12,24 +12,14 @@ inference, and exposes an OpenAI-compatible API. [vLLM](https://github.com/vllm-
 
 ## Updates
 
-- **December 1, 2026 · Available on `inkling-blackwell-opt`.** Throughput
-  optimizations for Inkling 2 Mini on RTX 5090 (Blackwell). On
-  `Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_XS.gguf` (plain greedy serving, 8,192
-  input and 65,536 output tokens per sequence, no prefix caching or
-  speculation), prefill reaches **12,143.5–12,493.8 tok/s** (~3.9× faster than
-  `main`) and aggregate decode reaches **176.6–177.0 tok/s** at batch 1 (~1.9×
-  faster) up to **461.7–463.4 tok/s** at batch 8 (~1.4× faster). What is new:
-  - Custom CUDA MoE kernels for `IQ1_S`, `IQ2_S`, `IQ3_XXS`, and `IQ4_NL` with
-    load-time SoA repacking.
-  - 128B-coalesced ITQ weight decoding, INT8 Tensor Core grouped GEMM prefill,
-    split-K decode GEMVs, and fused ITQ MoE epilogues (post-rotation, SITU,
-    input prep, and weighted combine).
-  - Custom `G=3` CUDA FlashDecoding and two-phase FP16-bias prefill attention.
-  - Fused CUDA decode/prefill glue kernels (depth mix, loop controllers,
-    RMSNorm, router, attention gating, pre-attention KV write) and
-    zero-workspace 4-tap convolution kernels.
-  - Four-stream parallel attention projections for Inkling 2 Mini on RTX 5090
-    through batch size 8.
+- **December 1, 2026 · Available on `main`.** Faster Inkling 2 Mini kernels for
+  GPUs with compute capability 12.0 (RTX 5090, RTX PRO 6000): CUDA kernels for
+  IQ1_S, IQ2_S, IQ3_XXS, and IQ4_NL experts, faster ITQ expert kernels, and fused
+  attention and glue kernels. Other GPUs keep the previous code paths, and
+  `KAILLM_INKLING_BLACKWELL_FAST=0` turns the new ones off. On an RTX 5090 with
+  Chimachima `Q2_K_XS` (greedy, 8,192 input and 65,536 output tokens per sequence,
+  `--max-num-batched-tokens 4096`), prefill reached 12,143.5–12,493.8 tok/s.
+  Decode reached 176.6–177.0 tok/s at batch 1 and 461.7–463.4 tok/s at batch 8.
 - **November 30, 2026 · Available on `main`.** Support for the new Inkling 2 Mini
   files: [Chimachima](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ)
   and [Dondon](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) `Q2_K_XXS`
@@ -111,17 +101,13 @@ On prose, DSpark-5 reached 7.0 decode tok/s.
 
 ### Inkling Chimachima
 
-- **RTX 5090 · batch 1–8 · plain (`inkling-blackwell-opt`).** On Chimachima
-  `Q2_K_XS` (8,192 input, 65,536 output, greedy, `--max-num-batched-tokens 4096`),
-  code reached **12,326.2 prefill / 176.6 decode tok/s** at batch 1, **12,446.8 /
-  251.6 tok/s** at batch 2, **12,493.8 / 356.8 tok/s** at batch 4, and **12,474.4 /
-  463.4 tok/s** at batch 8 (prose: **12,143.5–12,473.3 prefill**, **177.0–461.7
-  decode tok/s**).
+Both are code runs with model-recommended sampling.
+
 - **RTX 5090 · batch 1 · DSpark-5.** Chimachima Q3_K_M reached **2,565.6
-  prefill and 105.8 decode tok/s** (code, model-recommended sampling).
+  prefill and 105.8 decode tok/s**.
   [Results](speed.md#gpu-5090-1-model-inkling)
 - **RTX PRO 6000 · batch 8 · plain.** Chimachima Q3_K_M reached **4,130.3
-  prefill and 209.4 decode tok/s** (code, model-recommended sampling).
+  prefill and 209.4 decode tok/s**.
   [Results](speed.md#gpu-pro-6000-1-model-inkling)
 
 ## Install
@@ -130,11 +116,11 @@ On prose, DSpark-5 reached 7.0 decode tok/s.
 
 Install Python 3.9 or newer, a C++ compiler, and an NVIDIA driver compatible
 with CUDA 13.
-Install from `inkling-blackwell-opt` to use this branch's serving code with a
-checksum-verified binary and dependency base.
+Install from `main` to use the current serving code with a checksum-verified
+binary and dependency base.
 
 ```bash
-git clone --branch inkling-blackwell-opt https://github.com/the-kaitchup/kaiLLM.git
+git clone --branch main https://github.com/the-kaitchup/kaiLLM.git
 cd kaiLLM
 bash install.sh
 ~/.local/bin/kaillm doctor
