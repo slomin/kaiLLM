@@ -152,7 +152,7 @@
           "forward_context.py": "86959aa929096135a7384fb8391f8b17fbd6e5b7d68db83b5b6dced9878c9de2",
           "model_executor/layers/mamba/short_conv.py": "4e90df098f1b62fd985281aee685f061b69d0180e8307e6e7b543fa093cb1dde",
           "model_executor/models/hy_v4_flash.py": "a97b997d738583b20aa736b1f5effa72ce584e44f83d8674ac447117e6145ec6",
-          "model_executor/models/inkling2_loop.py": "b4f3c47f380ae7d47972421e37edcaefd27b968a778696c2ac28b7e7dc192820",
+          "model_executor/models/inkling2_loop.py": "75b9d11faa88359b14067b0377756d0568b36c34a5ce460952f9a29968b5806f",
           "model_executor/models/lfm3.py": "e379d909654f57862bfd5b796d1ab831915333d4ee644bc4db432e1e35877d95",
           "transformers_utils/configs/hy_v4_flash.py": "769f5a368ca73692eef504cc596a69dab4ec13059a1f9128d7ae112d4238520d",
           "transformers_utils/configs/inkling2_loop.py": "a5aca699d3e25c6daff338d319059ef8901024c9a2f298157fdfa375e043c972",
@@ -303,7 +303,7 @@
           "forward_context.py": "86959aa929096135a7384fb8391f8b17fbd6e5b7d68db83b5b6dced9878c9de2",
           "model_executor/layers/mamba/short_conv.py": "4e90df098f1b62fd985281aee685f061b69d0180e8307e6e7b543fa093cb1dde",
           "model_executor/models/hy_v4_flash.py": "a97b997d738583b20aa736b1f5effa72ce584e44f83d8674ac447117e6145ec6",
-          "model_executor/models/inkling2_loop.py": "b4f3c47f380ae7d47972421e37edcaefd27b968a778696c2ac28b7e7dc192820",
+          "model_executor/models/inkling2_loop.py": "75b9d11faa88359b14067b0377756d0568b36c34a5ce460952f9a29968b5806f",
           "model_executor/models/lfm3.py": "e379d909654f57862bfd5b796d1ab831915333d4ee644bc4db432e1e35877d95",
           "transformers_utils/configs/hy_v4_flash.py": "769f5a368ca73692eef504cc596a69dab4ec13059a1f9128d7ae112d4238520d",
           "transformers_utils/configs/inkling2_loop.py": "a5aca699d3e25c6daff338d319059ef8901024c9a2f298157fdfa375e043c972",
@@ -395,7 +395,7 @@
     },
     "12.1": {
       "assets": {
-        "native/kernels/itq_kernels.cu": "6cc6cd30e4bc741f38ec1a46bcb2d2426a66650ab55bd298938b11660082cf04"
+        "native/kernels/itq_kernels.cu": "123efec19ca928f5c9a56f58f3d4dffcb83d3f6cec0c00f9b174ce0a822ee598"
       },
       "available": true,
       "core_contract": {
@@ -411,7 +411,7 @@
           "forward_context.py": "86959aa929096135a7384fb8391f8b17fbd6e5b7d68db83b5b6dced9878c9de2",
           "model_executor/layers/mamba/short_conv.py": "4e90df098f1b62fd985281aee685f061b69d0180e8307e6e7b543fa093cb1dde",
           "model_executor/models/hy_v4_flash.py": "a97b997d738583b20aa736b1f5effa72ce584e44f83d8674ac447117e6145ec6",
-          "model_executor/models/inkling2_loop.py": "b4f3c47f380ae7d47972421e37edcaefd27b968a778696c2ac28b7e7dc192820",
+          "model_executor/models/inkling2_loop.py": "75b9d11faa88359b14067b0377756d0568b36c34a5ce460952f9a29968b5806f",
           "model_executor/models/lfm3.py": "e379d909654f57862bfd5b796d1ab831915333d4ee644bc4db432e1e35877d95",
           "transformers_utils/configs/hy_v4_flash.py": "769f5a368ca73692eef504cc596a69dab4ec13059a1f9128d7ae112d4238520d",
           "transformers_utils/configs/inkling2_loop.py": "a5aca699d3e25c6daff338d319059ef8901024c9a2f298157fdfa375e043c972",

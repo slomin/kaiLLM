@@ -5,11 +5,16 @@ W_e = diag(pass_p,e) diag(pos_e) diag(sv) R_out (wscale_e T_e) R_in diag(su) dia
 synchronisation on the GPU:
 
   decode (<= DECODE_ROWS routed rows): itq_prep_rows (rotation + int8 per 32, once per token when the slots share the
-      input) -> itq_moe_gemv_sk2 / itq_moe_gemv_all (dp4a GEMV per routed row, expert and its format read on the device,
-      every format in one launch; KAILLM_ITQ_MOE_ONE_LAUNCH=0: one launch per format code present) -> itq_post (R_out,
-      sv) -> per-expert / per-pass output scales;
+      input) -> itq_moe_gemv_all (dp4a GEMV per routed row, expert and its format read on the device, every format in
+      one launch; KAILLM_ITQ_MOE_ONE_LAUNCH=0: one launch per format code present) -> itq_post (R_out, sv)
+      -> per-expert / per-pass output scales;
+  prefill: itq_prep (rotated BF16 rows) -> itq_decode_i8 of every expert into a bounded int8 workspace (the raw table
+      values, no scales) -> Triton grouped GEMM (tokens sorted by expert, x wscale_e) -> itq_post -> scales.
+
+Blackwell paths (inkling/blackwell.py; compute capability 12.0 by default, main's paths above otherwise):
+  decode: itq_prep_rows_fast -> itq_moe_gemv_sk2 (<= 8 routed rows, intra-CTA split-K) or itq_moe_gemv_all_pdl;
   prefill: itq_prep_blk128_i8 (rotated per-128 int8 rows) -> single-launch 128B-coalesced int8 decode into a shared
-      workspace -> INT8 Tensor Core grouped GEMM (tokens sorted by expert, x wscale_e) -> itq_post -> scales.
+      workspace -> INT8 Tensor Core grouped GEMM (tokens sorted by expert, x wscale_e) -> itq_post -> scales;
   fused stage pairs (v1 stages): gate_up -> fused post+pos+SITU+prep -> down -> fused post+pos+combine.
 
 CPU (tests): the FP32 oracle per expert (yaqa_gguf.itq_moe_expert / reconstruct_itq).
@@ -21,6 +26,8 @@ import ctypes
 import os
 
 import torch
+
+from . import blackwell
 
 # routed rows up to which the GEMV path runs: every decode batch the server captures (32 sequences x 8 experts = 256
 # rows) and up to 64 sequences; above it (prefill) every expert is decoded once into the int8 workspace
@@ -45,13 +52,18 @@ def _lib(device):
     from ..quantization import itq
     lib = itq.library(device)
     if not getattr(lib, "_inkling_moe", False):
-        p, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+        p, i = ctypes.c_void_p, ctypes.c_int
+        f = ctypes.c_float
         lib.itq_moe_gemv.argtypes = [p, p, p, p, p, i, i, p, p, p, i, p, i, i, i, i, p]
         lib.itq_moe_gemv.restype = i
         lib.itq_prep_rows.argtypes = [p, i, p, p, p, p, i, i, i, i, i, p]
         lib.itq_prep_rows.restype = i
         lib.itq_moe_gemv_all.argtypes = [p, p, p, p, p, i, i, p, p, p, p, i, p, i, i, i, p]
         lib.itq_moe_gemv_all.restype = i
+        lib.itq_prep_rows_fast.argtypes = [p, i, p, p, p, p, i, i, i, i, i, p]
+        lib.itq_prep_rows_fast.restype = i
+        lib.itq_moe_gemv_all_pdl.argtypes = [p, p, p, p, p, i, i, p, p, p, p, i, p, i, i, i, p]
+        lib.itq_moe_gemv_all_pdl.restype = i
         lib.itq_decode_i8_all.argtypes = [p, p, p, p, p, p, i, i, i, p]
         lib.itq_decode_i8_all.restype = i
         lib.itq_prep_blk128_i8.argtypes = [p, i, p, p, p, p, i, i, i, i, p]
@@ -219,11 +231,11 @@ class ITQExpertStage:
                 return y
             lib = _lib(dev)
             pf = 4 if self.n >= 2304 else 2
-            _check(lib.itq_moe_gemv_all(self.words.data_ptr(), self.woff.data_ptr(), self.fmt.data_ptr(),
-                                        self.wscale.data_ptr(), ids32.data_ptr(), R, act_div,
-                                        None if t4 is None else t4.data_ptr(), None if t2 is None else t2.data_ptr(),
-                                        xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(), self.m, self.n, pf,
-                                        stream), "gemv_all")
+            _check(lib.itq_moe_gemv_all_pdl(self.words.data_ptr(), self.woff.data_ptr(), self.fmt.data_ptr(),
+                                            self.wscale.data_ptr(), ids32.data_ptr(), R, act_div,
+                                            None if t4 is None else t4.data_ptr(), None if t2 is None else t2.data_ptr(),
+                                            xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(), self.m, self.n, pf,
+                                            stream), "gemv_all")
             return y
         lib = _lib(dev)
         for code, V in self.present:
@@ -246,14 +258,11 @@ class ITQExpertStage:
         bf16 = 1 if xin.dtype == torch.bfloat16 else 0
         if xin.dtype not in (torch.bfloat16, torch.float32):
             xin, bf16 = xin.float(), 0
-        _check(lib.itq_prep_rows(xin.data_ptr(), bf16, pis_ptr, self.su.data_ptr(), xq.data_ptr(), xs.data_ptr(),
-                                 rows_act, self.n, xin.stride(0), self.block_in, rows_act, stream), "prep_rows")
+        _check(lib.itq_prep_rows_fast(xin.data_ptr(), bf16, pis_ptr, self.su.data_ptr(), xq.data_ptr(),
+                                      xs.data_ptr(), rows_act, self.n, xin.stride(0), self.block_in, rows_act,
+                                      stream), "prep_rows_fast")
         ids32 = ids.reshape(-1).to(torch.int32).contiguous()
         return self._run_decode_gemv(xq, xs, rows_act, ids32, R, k if shared else 1, dev, stream)
-
-    def _run_decode(self, x, ids, shared, pass_index):
-        y = self.run_raw_decode(x, ids, shared)
-        return self._finish(y, ids, pass_index)
 
     def _prefill_gemm(self, q_or_xr, xs, ids, shared, mode, w8=None):
         from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
@@ -305,8 +314,77 @@ class ITQExpertStage:
                                 self.n, xin.stride(0), self.block_in, 0, None, 0, stream), "prep")
         return self._prefill_gemm(xr, None, ids, shared, "bf16")
 
+    def _run_decode(self, x, ids, shared, pass_index):
+        if blackwell.enabled(x):
+            return self._finish(self.run_raw_decode(x, ids, shared), ids, pass_index)
+        lib = _lib(x.device)
+        T, k = ids.shape
+        R = T * k
+        xin, pis_ptr = self._prepared_input(x, ids, shared)
+        rows_act = xin.shape[0]
+        dev = x.device
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        xq = torch.empty(rows_act * self.n // 4, dtype=torch.int32, device=dev)
+        xs = torch.empty(rows_act * self.n // 32, dtype=torch.float32, device=dev)
+        bf16 = 1 if xin.dtype == torch.bfloat16 else 0
+        if xin.dtype not in (torch.bfloat16, torch.float32):
+            xin, bf16 = xin.float(), 0
+        _check(lib.itq_prep_rows(xin.data_ptr(), bf16, pis_ptr, self.su.data_ptr(), xq.data_ptr(), xs.data_ptr(),
+                                 rows_act, self.n, xin.stride(0), self.block_in, rows_act, stream), "prep_rows")
+        y = torch.empty(R, self.m, dtype=torch.float32, device=dev)
+        ids32 = ids.reshape(-1).to(torch.int32).contiguous()
+        if ONE_LAUNCH:
+            t4, t2 = self.tables.get(4), self.tables.get(2)
+            _check(lib.itq_moe_gemv_all(self.words.data_ptr(), self.woff.data_ptr(), self.fmt.data_ptr(),
+                                        self.wscale.data_ptr(), ids32.data_ptr(), R, k if shared else 1,
+                                        None if t4 is None else t4.data_ptr(), None if t2 is None else t2.data_ptr(),
+                                        xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(), self.m, self.n, 2,
+                                        stream), "gemv_all")
+            return self._finish(y, ids, pass_index)
+        for code, V in self.present:
+            _check(lib.itq_moe_gemv(self.words.data_ptr(), self.woff.data_ptr(), self.fmt.data_ptr(),
+                                    self.wscale.data_ptr(), ids32.data_ptr(), R, k if shared else 1,
+                                    self.tables[V].data_ptr(), xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(),
+                                    self.m, self.n, code, 2, stream), "gemv")
+        return self._finish(y, ids, pass_index)
+
     def _run_prefill(self, x, ids, shared, pass_index):
-        y = self.run_raw_prefill(x, ids, shared)
+        if blackwell.enabled(x):
+            return self._finish(self.run_raw_prefill(x, ids, shared), ids, pass_index)
+        from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+        from ..triton.fused_moe import new_types as N
+        lib = _lib(x.device)
+        T, k = ids.shape
+        dev = x.device
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        xin, pis_ptr = self._prepared_input(x, ids, shared)
+        rows_act = xin.shape[0]
+        bf16 = 1 if xin.dtype == torch.bfloat16 else 0
+        if xin.dtype not in (torch.bfloat16, torch.float32):
+            xin, bf16 = xin.float(), 0
+        xr = torch.empty(rows_act, self.n, dtype=torch.bfloat16, device=dev)
+        _check(lib.itq_prep(xin.data_ptr(), bf16, pis_ptr, self.su.data_ptr(), None, None, xr.data_ptr(), rows_act,
+                            self.n, xin.stride(0), self.block_in, 0, None, 0, stream), "prep")
+        key = (dev.index, self.E, self.m, self.n)
+        w8 = _WORKSPACE.get(key)
+        if w8 is None:
+            w8 = _WORKSPACE[key] = torch.empty(self.E, self.m, self.n, dtype=torch.int8, device=dev)
+        base = self.words.data_ptr()
+        for e in range(self.E):
+            if self.codes_host[e] == 0:                       # an NVFP4 expert: no trellis stream
+                continue
+            _check(lib.itq_decode_i8(base + 4 * self.word_off_host[e], self.tables[self.V_host[e]].data_ptr(),
+                                     w8[e].data_ptr(), self.m, self.n, self.codes_host[e], stream), "decode_i8")
+        route = ids if shared else ids.reshape(-1, 1)
+        route = route.to(torch.int32)
+        if self.nv_experts:                                   # rows of NVFP4 experts (-1): a dummy expert, skipped
+            route = torch.where(route < 0, torch.full_like(route, self.E), route)
+            sorted_ids, expert_ids, n_post = moe_align_block_size(route, N.moe_block_m(), self.E + 1)
+            expert_ids = torch.where(expert_ids == self.E, torch.full_like(expert_ids, -1), expert_ids)
+        else:
+            sorted_ids, expert_ids, n_post = moe_align_block_size(route, N.moe_block_m(), self.E)
+        y = N.moe_dense(xr, w8, sorted_ids, expert_ids, self.m, k if shared else 1, rows_act, scale=self.wscale,
+                        out_dtype=torch.float32)
         return self._finish(y, ids, pass_index)
 
     def run(self, x, ids, shared: bool, pass_index=None) -> torch.Tensor:

@@ -33,7 +33,8 @@ from vllm_gguf_plugin.inkling import ref as R
 from vllm_gguf_plugin.inkling.attention import attend, make_kv_cache
 from vllm_gguf_plugin.inkling.conv import conv_step, make_conv_state
 from vllm_gguf_plugin.inkling.moe import InklingExperts, route
-from vllm_gguf_plugin.inkling import attn_cuda, chima_verifier, decode_fused, glue_cuda, projection_streams, spark_verify_router
+from vllm_gguf_plugin.inkling import chima_verifier, projection_streams, spark_verify_router
+from vllm_gguf_plugin.inkling import attn_cuda, blackwell, decode_fused, glue_cuda
 
 CTRL = ("q", "k", "v", "ffn")
 ROW_DYNAMIC_CONV = os.getenv("KAILLM_SPARK_DSPARK5_ROW_DYNAMIC_CONV") == "1"
@@ -112,7 +113,8 @@ class InklingLayer(nn.Module):
             return torch.cat([self._lin(projection, row) for row in x.split(1)], dim=0)
         return self._lin(projection, x)
 
-    def forward(self, x, blocks: list, positions, tau, kv, conv, messages=None, pass_index: int = 0):
+    def _forward_fast(self, x, blocks: list, positions, tau, kv, conv, messages=None, pass_index: int = 0):
+        """forward() with the Blackwell kernels (inkling/blackwell.py: compute capability 12.0 by default)."""
         a = self.attn
         T, D = x.shape
         inp_sa = x
@@ -284,6 +286,85 @@ class InklingLayer(nn.Module):
         y = conv_step(conv, y, self.ffn_post_conv, 2 * self.kvd + D, None, 1, f32)
         return ffn_inp + y
 
+    def forward(self, x, blocks: list, positions, tau, kv, conv, messages=None, pass_index: int = 0):
+        if blackwell.enabled(x):
+            return self._forward_fast(x, blocks, positions, tau, kv, conv, messages, pass_index)
+        a = self.attn
+        T, D = x.shape
+        inp_sa = x
+        inputs = [x, x, x]
+        if self.attn_res_query is not None:
+            mixed = G.mix(blocks, x, self.attn_res_query)
+            inputs = [mixed[:, 0 if self.swa else j] for j in range(3)]
+        if messages is not None:
+            inputs = [G.control(inputs[j], messages[:, j], getattr(self, f"ctrl_{CTRL[j]}_down"),
+                                getattr(self, f"ctrl_{CTRL[j]}_gain"), getattr(self, f"ctrl_{CTRL[j]}_forget"))
+                      for j in range(3)]
+        dt, f32 = self.act_dtype, torch.float32
+        if self.swa:
+            if messages is not None:
+                inputs = [G.attention_rms(t, self.attn_norm, self.eps, dt, chima_rows=j < 2)
+                          for j, t in enumerate(inputs)]
+            else:
+                inputs = [G.attention_rms(inputs[0], self.attn_norm, self.eps, dt, chima_rows=True)] * 3
+        else:
+            inputs = [G.attention_rms(t, norm, self.eps, dt, chima_rows=True)
+                      for t, norm in zip(inputs, (self.q_norm, self.k_norm, self.v_norm), strict=True)]
+        plan = self.projection_streams
+        parallel = (plan[1] if plan and T == plan[0] and inputs[0].is_cuda and inputs[0].dtype == torch.bfloat16
+                    and not chima_verifier.active() else None)
+        release = self.release_projection_inputs
+        if parallel:
+            values = projection_streams.project(parallel, self._lin, inputs)
+            take = values.pop if release else values.get
+            q, kp, vp = take('q_proj'), take('k_proj'), take('v_proj')
+            dk, dv = take('k_conv_proj', None), take('v_conv_proj', None)
+        else:
+            q = self._lin(a.q_proj, inputs[0])
+            kp = self._lin(a.k_proj, inputs[1])
+            vp = self._lin(a.v_proj, inputs[2])
+            dk = None if self.swa else self._lin_dynamic(a.k_conv_proj, inputs[1])
+            dv = None if self.swa else self._lin_dynamic(a.v_conv_proj, inputs[2])
+        query_input = inputs[0]
+        if release:
+            del inputs
+        k = conv_step(conv, kp, a.k_conv, 0, dk, self.Hkv, f32)
+        if release:
+            del kp, dk
+        v = conv_step(conv, vp, a.v_conv, self.kvd, dv, self.Hkv, f32)
+        if release:
+            del vp, dv
+        rel = take('rel_proj') if parallel else self._lin(a.rel_proj, query_input)
+        q, k, v, rel = G.post_projection(q, k, v, rel, a.q_clip, a.rel_clip, tau, self.qk_clip, self.rel_clip_thr,
+                                         self.eps, self.H, self.Hkv, self.hd, self.nrel, not self.swa)
+        if chima_verifier.active() or (SPARK_ROW_SINK and 2 <= T <= 6 and spark_verify_router.active()):
+            sink = torch.cat([self._lin(a.sink_proj, row) for row in query_input.split(1, dim=0)], dim=0)
+        else:
+            sink = take('sink_proj') if parallel else self._lin(a.sink_proj, query_input)
+        att = attend(kv, q, k, v, rel, sink, a.rel_bias, positions, 1.0 / math.sqrt(self.hd), self.window,
+                     self.extent)
+        if release:
+            del q, k, v, rel, sink
+        gate = take('gate_proj') if parallel else self._lin(a.gate_proj, query_input)
+        att = G.gate_attn(att, gate, dt)
+        if release:
+            del query_input, gate
+        out = conv_step(conv, self._lin(a.o_proj, att), a.post_conv, 2 * self.kvd, None, 1, f32)
+        if self.layer % self.block == 0:
+            blocks.append(inp_sa)
+            x = out
+        else:
+            x = inp_sa + out
+        ffn_inp = x
+        h = G.mix(blocks, x, self.ffn_res_query)[:, 0]
+        if messages is not None:
+            h = G.control(h, messages[:, 3], self.ctrl_ffn_down, self.ctrl_ffn_gain, self.ctrl_ffn_forget)
+        h, h_dt = chima_verifier.ffn_pair(G.rms_pair, h, self.ffn_norm, self.eps, dt)
+        ids, w = G.route(h, self.router, self.router_bias, self.experts.k, self.experts.w_scale)
+        y = self.experts(h_dt, ids, w, pass_index, f32)
+        y = conv_step(conv, y, self.ffn_post_conv, 2 * self.kvd + D, None, 1, f32)
+        return ffn_inp + y
+
 
 class InklingModel(nn.Module, EagleModelMixin):
     start_layer = 0
@@ -320,7 +401,8 @@ class InklingModel(nn.Module, EagleModelMixin):
         self.output_res_query = _param(1, c.hidden_size)
         self.model_dtype = vllm_config.model_config.dtype
 
-    def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
+    def _forward_fast(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
+        """forward() with the Blackwell kernels (inkling/blackwell.py: compute capability 12.0 by default)."""
         c = self.config
         x = inputs_embeds if inputs_embeds is not None else self.embed_tokens(input_ids)
         x = G.embedding_rms(x, self.embed_norm, c.rms_norm_eps)
@@ -375,6 +457,45 @@ class InklingModel(nn.Module, EagleModelMixin):
             hidden = decode_fused.attn_rms_1(h, self.norm, c.rms_norm_eps)
         else:
             hidden = G.attention_rms(h, self.norm, c.rms_norm_eps, self.model_dtype)
+        if c.num_slots in self.aux_hidden_state_layers:
+            aux.append(hidden)
+        return (hidden, aux) if aux else hidden
+
+    def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
+        if blackwell.enabled(positions):
+            return self._forward_fast(input_ids, positions, intermediate_tensors, inputs_embeds)
+        c = self.config
+        x = inputs_embeds if inputs_embeds is not None else self.embed_tokens(input_ids)
+        x = G.embedding_rms(x, self.embed_norm, c.rms_norm_eps)
+        tau = R.log_tau(positions, c.log_scale_floor, c.log_scale_alpha).float()
+        blocks: list = []
+        aux = []
+        visit_index = 0
+
+        def visit(layer, pass_index, x, blocks, messages=None):
+            nonlocal visit_index
+            if visit_index in self.aux_hidden_state_layers:
+                aux.append(x.to(self.model_dtype))
+            visit_index += 1
+            s = c.slot(layer, pass_index)
+            return self.layers[layer](x, blocks, positions, tau, self.slots[s].attn, self.slots[s].conv, messages,
+                                      pass_index)
+
+        for il in range(c.loop_start):
+            x = visit(il, 0, x, blocks)
+        prelude, prelude_blocks = x, list(blocks)
+        bank = bank_out = None
+        for p in range(c.loop_count):
+            if p > 0:
+                bank, bank_out = blocks[len(prelude_blocks) + 1:], x
+                x, blocks = prelude, list(prelude_blocks)
+            for ip in range(c.loop_start, c.loop_end):
+                msgs = G.mix(bank, bank_out, self.layers[ip].msg_query) if p > 0 else None
+                x = visit(ip, p, x, blocks, msgs)
+        for il in range(c.loop_end, c.num_hidden_layers):
+            x = visit(il, 0, x, blocks)
+        h = G.mix(blocks, x, self.output_res_query)[:, 0]
+        hidden = G.attention_rms(h, self.norm, c.rms_norm_eps, self.model_dtype)
         if c.num_slots in self.aux_hidden_state_layers:
             aux.append(hidden)
         return (hidden, aux) if aux else hidden

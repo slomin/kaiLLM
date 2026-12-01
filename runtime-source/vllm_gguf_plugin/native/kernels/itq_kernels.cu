@@ -2947,7 +2947,6 @@ itq_moe_gemv_all_kernel(const uint32_t* __restrict__ words, const long long* __r
   if (table2_g)
     for (int i = threadIdx.x; i < 1024; i += WARPS * 32) t2[i] = table2_g[i];
   __syncthreads();
-  pdl_wait();   // launched with PDL: ids / xq / xs come from the previous kernels (prep triggers at its start)
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int rt = m >> 4, ct = n >> 4;
   const int items = rows * rt;
@@ -2987,13 +2986,35 @@ extern "C" int itq_moe_gemv_all(const void* words, const void* woff, const void*
   const int items = rows * (m >> 4);
   const int blocks = std::max(1, std::min(sm_count() * 4, (items + WARPS - 1) / WARPS));
 #define L(P) if (prefetch == P) { \
-    return launch_k(itq_moe_gemv_all_kernel<WARPS, P>, dim3(blocks), dim3(WARPS * 32), smem, stream, \
+    itq_moe_gemv_all_kernel<WARPS, P><<<blocks, WARPS * 32, smem, stream>>>( \
         reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff), \
         reinterpret_cast<const int*>(fmt), reinterpret_cast<const float*>(wscale), reinterpret_cast<const int*>(ids), \
         rows, act_div, reinterpret_cast<const int*>(table4), reinterpret_cast<const int*>(table2), \
-        reinterpret_cast<const int*>(xq), reinterpret_cast<const float*>(xs), nb, reinterpret_cast<float*>(y), m, n); }
+        reinterpret_cast<const int*>(xq), reinterpret_cast<const float*>(xs), nb, reinterpret_cast<float*>(y), m, n); \
+    return int(cudaGetLastError()); }
   L(1) L(2) L(4)
 #undef L
+  return int(cudaErrorInvalidValue);
+}
+
+// itq_prep with an explicit pair-major row stride nb (>= rows, any count): routed-expert activations.
+extern "C" int itq_prep_rows(const void* x, int x_is_bf16, const void* pis, const void* su, void* xq, void* xs,
+                             int rows, int n, int x_stride, int block, int nb, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (n % block || rows < 1 || nb < rows) return int(cudaErrorInvalidValue);
+  auto p = reinterpret_cast<const float*>(pis);
+  auto sgn = reinterpret_cast<const int8_t*>(su);
+  auto q = reinterpret_cast<int*>(xq);
+  auto s = reinterpret_cast<float*>(xs);
+  const dim3 grid(n / block, rows);
+#define P(RB) if (block == RB) { \
+    const int threads = RB >= 256 ? 256 : (RB >= 32 ? RB : 32); \
+    if (x_is_bf16) return launch_k(itq_prep_kernel<RB, __nv_bfloat16, true>, grid, dim3(threads), 0, stream, \
+        reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, q, s, (__nv_bfloat16*) nullptr, n, x_stride, (float*) nullptr, 0, nb); \
+    return launch_k(itq_prep_kernel<RB, float, true>, grid, dim3(threads), 0, stream, reinterpret_cast<const float*>(x), \
+        p, sgn, q, s, (__nv_bfloat16*) nullptr, n, x_stride, (float*) nullptr, 0, nb); }
+  P(32) P(64) P(128) P(256) P(512) P(1024) P(2048) P(4096)
+#undef P
   return int(cudaErrorInvalidValue);
 }
 
@@ -3539,9 +3560,80 @@ extern "C" int itq_moe_post_combine(const void* y, const void* sv, const void* p
                   reinterpret_cast<const float*>(weights), reinterpret_cast<float*>(out));
 }
 
-// itq_prep with an explicit pair-major row stride nb (>= rows, any count): routed-expert activations.
-extern "C" int itq_prep_rows(const void* x, int x_is_bf16, const void* pis, const void* su, void* xq, void* xs,
-                             int rows, int n, int x_stride, int block, int nb, void* stream_pointer) {
+// ============================================================================
+// Blackwell variants of main's routed-expert entry points (inkling/blackwell.py; compute capability 12.0 by
+// default): itq_moe_gemv_all_pdl = itq_moe_gemv_all launched with PDL (its kernel waits for the producer),
+// itq_prep_rows_fast = itq_prep_rows with the register-FWHT kernels for RB = 256 and RB = 128.  main's
+// itq_moe_gemv_all and itq_prep_rows above are unchanged.
+// ============================================================================
+
+namespace {
+
+template <int WARPS, int PF>
+__global__ void __launch_bounds__(WARPS * 32)
+itq_moe_gemv_all_pdl_kernel(const uint32_t* __restrict__ words, const long long* __restrict__ woff,
+                            const int* __restrict__ fmt, const float* __restrict__ wscale, const int* __restrict__ ids,
+                            int rows, int act_div, const int* __restrict__ table4_g, const int* __restrict__ table2_g,
+                            const int* __restrict__ xq, const float* __restrict__ xs, int nb, float* __restrict__ y,
+                            int m, int n) {
+  extern __shared__ int tables[];
+  int* t4 = tables;                                       // 1 << 12 entries when the tensor has V4 experts
+  int* t2 = tables + (table4_g ? 4096 : 0);               // 1 << 10 entries when it has V2 experts
+  if (table4_g)
+    for (int i = threadIdx.x; i < 4096; i += WARPS * 32) t4[i] = table4_g[i];
+  if (table2_g)
+    for (int i = threadIdx.x; i < 1024; i += WARPS * 32) t2[i] = table2_g[i];
+  __syncthreads();
+  pdl_wait();   // launched with PDL: ids / xq / xs come from the previous kernels (prep triggers at its start)
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int rt = m >> 4, ct = n >> 4;
+  const int items = rows * rt;
+  for (int item = blockIdx.x * WARPS + warp; item < items; item += gridDim.x * WARPS) {
+    const int row = item / rt, rb = item - row * rt;
+    const int e = __ldg(ids + row);
+    if (e < 0) continue;
+    const int b = row / act_div;
+    const uint32_t* ebase = words + __ldg(woff + e);
+    float acc = 0.f;
+    switch (__ldg(fmt + e)) {                             // uniform over the warp: one item per warp
+#define C4(B) case B: acc = moe_gemv_item<B, 12, PF>(ebase, rb, ct, t4, xq, xs, nb, b, lane); break;
+#define C2(B) case B: acc = moe_gemv_item<B, 10, PF>(ebase, rb, ct, t2, xq, xs, nb, b, lane); break;
+      C4(4) C4(5) C4(6) C4(7) C4(8) C4(9) C4(10) C4(11) C4(12)
+      C2(35) C2(36) C2(37) C2(38) C2(39) C2(40)
+#undef C4
+#undef C2
+      default: break;
+    }
+    const float total = acc + __shfl_xor_sync(0xffffffffu, acc, 16);
+    if ((lane >> 4) == 0) y[size_t(row) * m + rb * 16 + (lane & 15)] = total * __ldg(wscale + e);
+  }
+}
+
+}  // namespace
+
+extern "C" int itq_moe_gemv_all_pdl(const void* words, const void* woff, const void* fmt, const void* wscale,
+                                    const void* ids, int rows, int act_div, const void* table4, const void* table2,
+                                    const void* xq, const void* xs, int nb, void* y, int m, int n, int prefetch,
+                                    void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (m % 16 || n % 32 || rows < 1 || act_div < 1 || nb < 1 || (!table4 && !table2)) return int(cudaErrorInvalidValue);
+  constexpr int WARPS = ITQ_GEMV_WARPS;
+  const size_t smem = sizeof(int) * ((table4 ? 4096 : 0) + (table2 ? 1024 : 0));
+  const int items = rows * (m >> 4);
+  const int blocks = std::max(1, std::min(sm_count() * 4, (items + WARPS - 1) / WARPS));
+#define L(P) if (prefetch == P) { \
+    return launch_k(itq_moe_gemv_all_pdl_kernel<WARPS, P>, dim3(blocks), dim3(WARPS * 32), smem, stream, \
+        reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff), \
+        reinterpret_cast<const int*>(fmt), reinterpret_cast<const float*>(wscale), reinterpret_cast<const int*>(ids), \
+        rows, act_div, reinterpret_cast<const int*>(table4), reinterpret_cast<const int*>(table2), \
+        reinterpret_cast<const int*>(xq), reinterpret_cast<const float*>(xs), nb, reinterpret_cast<float*>(y), m, n); }
+  L(1) L(2) L(4)
+#undef L
+  return int(cudaErrorInvalidValue);
+}
+
+extern "C" int itq_prep_rows_fast(const void* x, int x_is_bf16, const void* pis, const void* su, void* xq, void* xs,
+                                  int rows, int n, int x_stride, int block, int nb, void* stream_pointer) {
   auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
   if (n % block || rows < 1 || nb < rows) return int(cudaErrorInvalidValue);
   auto p = reinterpret_cast<const float*>(pis);

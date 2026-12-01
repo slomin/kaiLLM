@@ -21,6 +21,7 @@ import torch
 from torch import nn
 
 from . import ggml_types as G
+from . import blackwell
 
 _FLOAT = {0: torch.float32, 1: torch.float16, 30: torch.bfloat16}
 GEMV_ROWS = int(os.environ.get("KAILLM_INKLING_GEMV_ROWS", "4096"))      # cap over new_types.GEMV_TILES
@@ -55,7 +56,6 @@ class ExpertStage:
     def __init__(self, ggml_type: int, data: torch.Tensor, rows: int, cols: int, scale: torch.Tensor | None):
         self.type, self.rows, self.cols = int(ggml_type), rows, cols
         E = data.shape[0]
-        self._E = E
         self.data = data.reshape(E, rows, -1)
         self.iq_packed = None
         self.scale = scale
@@ -76,16 +76,18 @@ class ExpertStage:
 
     @property
     def E(self) -> int:
-        return self._E
+        return self.data.shape[0]
 
     def to(self, device):
         self.data = self.data.to(device)
         self.iq_packed = None
-        if os.getenv("KAILLM_INKLING_FAST_IQ_MOE", "1") != "0":
+        if blackwell.enabled(self.data) and os.getenv("KAILLM_INKLING_FAST_IQ_MOE", "1") != "0":
             from . import iq_moe_cuda
             if iq_moe_cuda.can_pack(self.type, self.data, self.rows, self.cols):
                 self.iq_packed = iq_moe_cuda.repack(self.data, self.type, self.rows, self.cols)
-                self.data = torch.empty(0, dtype=torch.uint8, device=self.iq_packed.device)
+                # no GGUF bytes left: an empty [E, rows, 0] tensor keeps the expert count (ExpertStage.E)
+                self.data = torch.empty((self.data.shape[0], self.rows, 0), dtype=torch.uint8,
+                                        device=self.iq_packed.device)
                 if self.scale is not None:
                     self.scale = self.scale.to(device)
                 return self
@@ -210,7 +212,7 @@ class ExpertStage:
         else x [T * k, cols] (one row per slot) -> [T * k, rows].  Output x.dtype or float32."""
         if self.iq_packed is not None and x.is_cuda:
             from . import iq_moe_cuda
-            return iq_moe_cuda.run_iq_moe(x, self.iq_packed, ids, self.type, self._E, self.rows, self.cols, shared)
+            return iq_moe_cuda.run_iq_moe(x, self.iq_packed, ids, self.type, self.E, self.rows, self.cols, shared)
         T, k = ids.shape
         if (self.pro_iq4_tiles and T in self.pro_iq4_tiles and k == 8 and shared == (self.cols == 2304)
                 and x.dtype == torch.bfloat16 and x.is_contiguous() and ids.is_contiguous()
@@ -334,9 +336,9 @@ class InklingExperts(nn.Module):
                 st.to(device)
         self._pending.clear()
 
-    def forward(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, pass_index=None,
-                out_dtype: torch.dtype | None = None) -> torch.Tensor:
-        """x [T, D] (model dtype) -> [T, D] out_dtype (default x.dtype)."""
+    def _forward_fast(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, pass_index=None,
+                      out_dtype: torch.dtype | None = None) -> torch.Tensor:
+        """forward() with the fused Blackwell ITQ stage pairs (inkling/blackwell.py)."""
         T = x.shape[0]
         k = ids.shape[1]
         target_dtype = out_dtype or x.dtype
@@ -361,4 +363,24 @@ class InklingExperts(nn.Module):
         del h
         scale = self.down.scale if self.down is not None else None
         return chima_verifier.combine(G.combine, y, weights, scale, ids, target_dtype,
+                                      itq=down is self.itq_down)
+
+    def forward(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, pass_index=None,
+                out_dtype: torch.dtype | None = None) -> torch.Tensor:
+        """x [T, D] (model dtype) -> [T, D] out_dtype (default x.dtype)."""
+        if blackwell.enabled(x):
+            return self._forward_fast(x, ids, weights, pass_index, out_dtype)
+        T = x.shape[0]
+        k = ids.shape[1]
+        gate_up = self.itq_gate_up if self.itq_gate_up is not None else self.gate_up
+        from . import chima_verifier, glue as G
+        gu = gate_up.run(x, ids, True, pass_index)
+        st = self.gate_up
+        h = G.gate_up_epilogue(gu, st.scale if st is not None else None, ids, self.F, self.beta, self.lb, x.dtype)
+        del gu
+        down = self.itq_down if self.itq_down is not None else self.down
+        y = down.run(h, ids, False, pass_index)
+        del h
+        scale = self.down.scale if self.down is not None else None
+        return chima_verifier.combine(G.combine, y, weights, scale, ids, out_dtype or x.dtype,
                                       itq=down is self.itq_down)

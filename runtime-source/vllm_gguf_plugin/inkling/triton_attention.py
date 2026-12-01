@@ -22,6 +22,7 @@ import triton
 import triton.language as tl
 
 from . import chima_verifier, spark_verify_router
+from . import blackwell
 
 
 @triton.jit
@@ -190,7 +191,6 @@ def _rel_attn_split_reduce(ML, ACC, QSL, OUT, stride_ot, stride_oh,
         num = tl.sum(acc * w[:, None], axis=0)
         den = tl.exp(0.0 - big) + tl.sum(l * w, axis=0)
         tl.store(OUT + q_start.to(tl.int64) * stride_ot + head * stride_oh + offs_d, num / den)
-
 
 
 _LOG2E = 1.4426950408889634074
@@ -369,14 +369,12 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
     G = H // Hkv
     if cache.dtype == torch.uint8:
         cache = cache.view(torch.float8_e4m3fn)
-    bt = md.block_table
-    decode = getattr(md, "tiles", None) is not None
-    width = getattr(md, 'verify_width', 1)
-    # Fast Blackwell G=3 FlashDecoding CUDA kernel (exact FP32 Q, zero P table, zero bias SGEMM)
-    if (decode and width == 1 and H == 24 and Hkv == 8 and D == 128 and extent == 1024
-            and cache.dtype == torch.bfloat16 and cache.shape[2] == 16 and q.is_cuda
+    if (blackwell.enabled(q) and getattr(md, "tiles", None) is not None and getattr(md, "verify_width", 1) == 1
+            and H == 24 and Hkv == 8 and D == 128 and extent == 1024
+            and cache.dtype == torch.bfloat16 and cache.shape[2] == 16
             and not getattr(md, "one_pass_decode", False) and not chima_verifier.active()
             and os.getenv("KAILLM_INKLING_CUDA_ATTN_DECODE", "1") != "0"):
+        # Blackwell G=3 FlashDecoding CUDA kernel (FP32 queries, relative bias computed in the kernel)
         from .attn_cuda import flash_decode_g3
         return flash_decode_g3(q, rel, sink, bias, cache, md, float(scale), window, extent)
     # queries, scores and probabilities in BF16 (an FP8 cache is widened exactly in the kernel);
@@ -386,6 +384,9 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
     if q.dtype != qdt:
         q = q.to(qdt)
     out = torch.empty(T, H, D, dtype=torch.float32, device=q.device)
+    bt = md.block_table
+    decode = getattr(md, "tiles", None) is not None
+    width = getattr(md, 'verify_width', 1)
     serial_attention = decode or width > 1 and SPLITS > 1
     block_m = max(16, triton.next_power_of_2(G)) if serial_attention else BLOCK_M
     if serial_attention and SPLITS > 1 and not getattr(md, "one_pass_decode", False):
@@ -412,7 +413,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                                                       H=H, D=D, S=S, WIDTH=width, num_warps=4)
         return out
     tiles = tiles_for(md, G, T)
-    if (not decode and not serial_attention and cache.dtype == torch.bfloat16 and q.is_cuda
+    if (blackwell.enabled(q) and not decode and not serial_attention and cache.dtype == torch.bfloat16
             and not chima_verifier.active()
             and os.getenv("KAILLM_INKLING_FAST_PREFILL_ATTN", "1") != "0"):
         sink_c = sink if sink.stride(-1) == 1 else sink.contiguous()
