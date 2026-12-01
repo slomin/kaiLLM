@@ -64,7 +64,15 @@ def supports_gb10_b1(serving, gpu_name, count):
 
 def supported(serving, gpu_name, count):
     if (serving is None or count != 1 or serving.speculative_config is not None
-            or serving.parallel_config.world_size_across_dp != 1 or not is_iq4_nl_donor(serving.model_config)):
+            or serving.parallel_config.world_size_across_dp != 1):
+        return False
+    model = getattr(serving, "model_config", None)
+    if (os.getenv("KAILLM_INKLING_PROJ_STREAMS", "1") != "0"
+            and gpu_name == 'NVIDIA GeForce RTX 5090'
+            and getattr(getattr(model, "hf_config", None), "model_type", None) == 'inkling2_loop'
+            and 1 <= serving.scheduler_config.max_num_seqs <= 8):
+        return True
+    if not is_iq4_nl_donor(serving.model_config):
         return False
     slots = serving.scheduler_config.max_num_seqs
     return ((gpu_name == 'NVIDIA GeForce RTX 5090' and slots in (1, 2, 4))

@@ -2986,15 +2986,554 @@ extern "C" int itq_moe_gemv_all(const void* words, const void* woff, const void*
   const int items = rows * (m >> 4);
   const int blocks = std::max(1, std::min(sm_count() * 4, (items + WARPS - 1) / WARPS));
 #define L(P) if (prefetch == P) { \
-    itq_moe_gemv_all_kernel<WARPS, P><<<blocks, WARPS * 32, smem, stream>>>( \
+    return launch_k(itq_moe_gemv_all_kernel<WARPS, P>, dim3(blocks), dim3(WARPS * 32), smem, stream, \
         reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff), \
         reinterpret_cast<const int*>(fmt), reinterpret_cast<const float*>(wscale), reinterpret_cast<const int*>(ids), \
         rows, act_div, reinterpret_cast<const int*>(table4), reinterpret_cast<const int*>(table2), \
-        reinterpret_cast<const int*>(xq), reinterpret_cast<const float*>(xs), nb, reinterpret_cast<float*>(y), m, n); \
-    return int(cudaGetLastError()); }
+        reinterpret_cast<const int*>(xq), reinterpret_cast<const float*>(xs), nb, reinterpret_cast<float*>(y), m, n); }
   L(1) L(2) L(4)
 #undef L
   return int(cudaErrorInvalidValue);
+}
+
+// ============================================================================
+// ITQ MoE Fast Extensions:
+//   1. itq_decode_i8_all: single-launch 32B-coalesced int8 decode for all experts
+//   2. itq_prep_fast_128_kernel + fast RB=128/256 dispatch in itq_prep_rows
+//   3. itq_prep_blk128_i8: zero-syncthreads fused FWHT + per-128 INT8 quant (prefill)
+//   4. itq_moe_post_situ_prep: fuses gate_up post + pos + SITU + down prep
+//      (OUT_MODE=0: decode pair-major per-32 INT8; OUT_MODE=1: prefill per-128 INT8;
+//       OUT_MODE=2: prefill BF16 rotated)
+//   5. itq_moe_post_combine: fuses down post + pos + weighted k=8 combine
+// ============================================================================
+
+namespace {
+
+__device__ __forceinline__ float round_bf16_f32(float x) {
+  return __bfloat162float(__float2bfloat16_rn(x));
+}
+
+// Register/shuffle 128-point FWHT for 1 warp (32 lanes x 4 floats/lane = 128 elements)
+__device__ __forceinline__ void fwht128_regs4(float (&v)[4]) {
+  {
+    float a0 = v[0], b0 = v[1], a1 = v[2], b1 = v[3];
+    v[0] = a0 + b0; v[1] = a0 - b0;
+    v[2] = a1 + b1; v[3] = a1 - b1;
+  }
+  {
+    float a0 = v[0], b0 = v[2], a1 = v[1], b1 = v[3];
+    v[0] = a0 + b0; v[2] = a0 - b0;
+    v[1] = a1 + b1; v[3] = a1 - b1;
+  }
+  const int lane = threadIdx.x & 31;
+#pragma unroll
+  for (int mk = 1; mk < 32; mk <<= 1) {
+    const bool upper = (lane & mk) != 0;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const float o = __shfl_xor_sync(0xffffffffu, v[r], mk);
+      v[r] = upper ? (o - v[r]) : (v[r] + o);
+    }
+  }
+}
+
+// Fast decode prep for RB=128 (down projection): grid (n / 128, rows), 32 threads (1 warp), 0 SMEM, PDL.
+template <typename T>
+__global__ void __launch_bounds__(32)
+itq_prep_fast_128_kernel(const T* __restrict__ x, const float* __restrict__ pis, const int8_t* __restrict__ su,
+                         int* __restrict__ xq, float* __restrict__ xs, int n, int x_stride, int nb) {
+  const int b = blockIdx.y;
+  const int base = blockIdx.x * 128;
+  const int lane = threadIdx.x;
+  const int e0 = base + lane * 4;
+
+  float pisf[4];
+  if (pis) {
+    const float4 pf = *reinterpret_cast<const float4*>(pis + e0);
+    pisf[0] = pf.x; pisf[1] = pf.y; pisf[2] = pf.z; pisf[3] = pf.w;
+  }
+  const uint32_t sg = *reinterpret_cast<const uint32_t*>(su + e0);
+
+  pdl_wait();
+  pdl_trigger();
+
+  float v[4];
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(x + size_t(b) * x_stride + e0);
+    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    float2 f0 = __bfloat1622float2(h[0]);
+    float2 f1 = __bfloat1622float2(h[1]);
+    v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+  } else {
+    const float4 f = *reinterpret_cast<const float4*>(x + size_t(b) * x_stride + e0);
+    v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w;
+  }
+  if (pis) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= pisf[i];
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] *= float(int8_t((sg >> (8 * i)) & 0xffu));
+
+  fwht128_regs4(v);
+
+  float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+  const float scale = amax > 0.f ? amax / 127.f : 1.f;
+  const float inv_s = 1.f / scale;
+  unsigned word = 0u;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) word |= (unsigned(__float2int_rn(v[i] * inv_s)) & 0xffu) << (8 * i);
+  xq[pm_word(b, e0, nb)] = int(word);
+  if ((lane & 7) == 0) xs[pm_scale(b, e0, nb)] = scale * 0.08838834764831845f;
+}
+
+// Prefill fused FWHT + per-128-element INT8 quantization (ZERO __syncthreads, ZERO SMEM!)
+// Grid: (n / RB, rows), Block: 32 threads (1 warp per RB=256 or RB=128 block).
+// Output: xq [rows, n] int8, xs [rows, n / 128] float32 (norm absorbed into xs!)
+template <int RB, typename T>
+__global__ void __launch_bounds__(32)
+itq_prep_blk128_i8_kernel(const T* __restrict__ x, const float* __restrict__ pis,
+                          const int8_t* __restrict__ su, int8_t* __restrict__ xq,
+                          float* __restrict__ xs, int n, int x_stride) {
+  const int b = blockIdx.y;
+  const int blk = blockIdx.x;
+  const int lane = threadIdx.x;
+  const int n_kblk = n >> 7;
+
+  if constexpr (RB == 256) {
+    // 1 warp = 256 elements = two 128-element blocks (lanes 0..15 and lanes 16..31)
+    const int e0 = blk * 256 + lane * 8;
+    float v[8];
+    load8(x + size_t(b) * x_stride + e0, v);
+    if (pis) {
+      float p[8];
+      load8(pis + e0, p);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] *= p[i];
+    }
+    const uint2 sg = *reinterpret_cast<const uint2*>(su + e0);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= float(int8_t(((i < 4 ? sg.x : sg.y) >> (8 * (i & 3))) & 0xffu));
+    fwht_regs<1>(v, nullptr, true);
+
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(v[i]));
+    // Reduce within each half-warp (16 lanes x 8 elems = 128 elems)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    const float sc = amax > 0.f ? amax / 127.f : 1.f;
+    const float inv_sc = 1.f / sc;
+    unsigned w0 = 0u, w1 = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      w0 |= (unsigned(__float2int_rn(v[i] * inv_sc)) & 0xffu) << (8 * i);
+      w1 |= (unsigned(__float2int_rn(v[i + 4] * inv_sc)) & 0xffu) << (8 * i);
+    }
+    *reinterpret_cast<uint2*>(xq + size_t(b) * n + e0) = make_uint2(w0, w1);
+    if ((lane & 15) == 0) xs[size_t(b) * n_kblk + blk * 2 + (lane >> 4)] = sc * 0.0625f;
+  } else {
+    // RB == 128: 1 warp = 128 elements = one 128-element block
+    const int e0 = blk * 128 + lane * 4;
+    float v[4];
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      const uint2 raw = *reinterpret_cast<const uint2*>(x + size_t(b) * x_stride + e0);
+      const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+      float2 f0 = __bfloat1622float2(h[0]);
+      float2 f1 = __bfloat1622float2(h[1]);
+      v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+    } else {
+      const float4 f = *reinterpret_cast<const float4*>(x + size_t(b) * x_stride + e0);
+      v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w;
+    }
+    if (pis) {
+      const float4 pf = *reinterpret_cast<const float4*>(pis + e0);
+      v[0] *= pf.x; v[1] *= pf.y; v[2] *= pf.z; v[3] *= pf.w;
+    }
+    const uint32_t sg = *reinterpret_cast<const uint32_t*>(su + e0);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= float(int8_t((sg >> (8 * i)) & 0xffu));
+    fwht128_regs4(v);
+
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float sc = amax > 0.f ? amax / 127.f : 1.f;
+    const float inv_sc = 1.f / sc;
+    unsigned w0 = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w0 |= (unsigned(__float2int_rn(v[i] * inv_sc)) & 0xffu) << (8 * i);
+    *reinterpret_cast<uint32_t*>(xq + size_t(b) * n + e0) = w0;
+    if (lane == 0) xs[size_t(b) * n_kblk + blk] = sc * 0.08838834764831845f;
+  }
+}
+
+// Fast BF16 rotated prep (for BF16 prefill mode): ZERO SMEM, ZERO __syncthreads!
+template <int RB, typename T>
+__global__ void __launch_bounds__(32)
+itq_prep_fast_bf16_kernel(const T* __restrict__ x, const float* __restrict__ pis,
+                          const int8_t* __restrict__ su, __nv_bfloat16* __restrict__ xr,
+                          int n, int x_stride) {
+  const int b = blockIdx.y;
+  const int blk = blockIdx.x;
+  const int lane = threadIdx.x;
+  if constexpr (RB == 256) {
+    const int e0 = blk * 256 + lane * 8;
+    float v[8];
+    load8(x + size_t(b) * x_stride + e0, v);
+    if (pis) {
+      float p[8];
+      load8(pis + e0, p);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] *= p[i];
+    }
+    const uint2 sg = *reinterpret_cast<const uint2*>(su + e0);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= float(int8_t(((i < 4 ? sg.x : sg.y) >> (8 * (i & 3))) & 0xffu));
+    fwht_regs<1>(v, nullptr, true);
+    __nv_bfloat162 out2[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out2[i] = __floats2bfloat162_rn(v[2 * i] * 0.0625f, v[2 * i + 1] * 0.0625f);
+    *reinterpret_cast<uint4*>(xr + size_t(b) * n + e0) = *reinterpret_cast<const uint4*>(out2);
+  } else {
+    const int e0 = blk * 128 + lane * 4;
+    float v[4];
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      const uint2 raw = *reinterpret_cast<const uint2*>(x + size_t(b) * x_stride + e0);
+      const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+      float2 f0 = __bfloat1622float2(h[0]), f1 = __bfloat1622float2(h[1]);
+      v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+    } else {
+      const float4 f = *reinterpret_cast<const float4*>(x + size_t(b) * x_stride + e0);
+      v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w;
+    }
+    if (pis) {
+      const float4 pf = *reinterpret_cast<const float4*>(pis + e0);
+      v[0] *= pf.x; v[1] *= pf.y; v[2] *= pf.z; v[3] *= pf.w;
+    }
+    const uint32_t sg = *reinterpret_cast<const uint32_t*>(su + e0);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= float(int8_t((sg >> (8 * i)) & 0xffu));
+    fwht128_regs4(v);
+    __nv_bfloat162 out2[2];
+    out2[0] = __floats2bfloat162_rn(v[0] * 0.08838834764831845f, v[1] * 0.08838834764831845f);
+    out2[1] = __floats2bfloat162_rn(v[2] * 0.08838834764831845f, v[3] * 0.08838834764831845f);
+    *reinterpret_cast<uint2*>(xr + size_t(b) * n + e0) = *reinterpret_cast<const uint2*>(out2);
+  }
+}
+
+// Single-launch 32B-coalesced-store int8 decode for all experts in an itq-moe stage.
+template <int BPS, int TB>
+__device__ __forceinline__ void decode_i8_pair_item(const uint32_t* __restrict__ ebase, int tile,
+                                                    int r, int lane_base, const int* __restrict__ table,
+                                                    uint4& out_v) {
+  constexpr int TW = fmt_words(BPS);
+  const TileWords<BPS> myword = tile_words<BPS, direct_words<BPS, 1>()>(ebase + size_t(tile) * TW, r, true);
+  int wd[4];
+  row_words<BPS, TB, direct_words<BPS, 1>()>(myword, r, lane_base, table, wd);
+  out_v = make_uint4(uint32_t(wd[0]), uint32_t(wd[1]), uint32_t(wd[2]), uint32_t(wd[3]));
+}
+
+template <int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+itq_decode_i8_all_kernel(const uint32_t* __restrict__ words, const long long* __restrict__ woff,
+                         const int* __restrict__ fmt, const int* __restrict__ table4_g,
+                         const int* __restrict__ table2_g, int8_t* __restrict__ w8,
+                         int E, int m, int n) {
+  extern __shared__ int smem_raw[];
+  int* t4 = smem_raw;
+  int* t2 = t4 + (table4_g ? 4096 : 0);
+  uint4* s_tiles = reinterpret_cast<uint4*>(t2 + (table2_g ? 1024 : 0));
+
+  if (table4_g)
+    for (int i = threadIdx.x; i < 4096; i += WARPS * 32) t4[i] = table4_g[i];
+  if (table2_g)
+    for (int i = threadIdx.x; i < 1024; i += WARPS * 32) t2[i] = table2_g[i];
+  __syncthreads();
+
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int r = lane & 15, half = lane >> 4, lane_base = lane & 16;
+  const int rt = m >> 4, ct = n >> 4, pairs = ct >> 1;
+  const int pairs_per_exp = rt * pairs;
+  const int total_pairs = E * pairs_per_exp;
+  uint4* my_stile = s_tiles + warp * 32;
+
+  for (int item = blockIdx.x * WARPS + warp; item < total_pairs; item += gridDim.x * WARPS) {
+    const int e = item / pairs_per_exp;
+    const int rem = item - e * pairs_per_exp;
+    const int rb = rem / pairs;
+    const int p = rem - rb * pairs;
+    const int tile = rb * ct + p * 2 + half;
+    const int f = __ldg(fmt + e);
+    if (f == 0) continue;
+    const uint32_t* ebase = words + __ldg(woff + e);
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    switch (f) {
+#define D4(B) case B: decode_i8_pair_item<B, 12>(ebase, tile, r, lane_base, t4, v); break;
+#define D2(B) case B: decode_i8_pair_item<B, 10>(ebase, tile, r, lane_base, t2, v); break;
+      D4(4) D4(5) D4(6) D4(7) D4(8) D4(9) D4(10) D4(11) D4(12)
+      D2(35) D2(36) D2(37) D2(38) D2(39) D2(40)
+#undef D4
+#undef D2
+      default: break;
+    }
+    my_stile[r * 2 + half] = v;
+    __syncwarp();
+    const int row = lane >> 1;
+    const int h = lane & 1;
+    int8_t* dst = w8 + (size_t(e) * m + size_t(rb * 16 + row)) * n + size_t(p * 2 + h) * 16;
+    *reinterpret_cast<uint4*>(dst) = my_stile[row * 2 + h];
+  }
+}
+
+// Fused gate_up post (m=2304, RB=256) + pos + SITU(beta, lb) + down prep (n=1152, RB=128)
+// Preserves BF16 intermediate roundings at itq_post and gate_up_epilogue.
+// OUT_MODE: 0 = decode pair-major per-32 INT8 (xq, xs),
+//           1 = prefill per-128 INT8 (xq_i8 [R,1152], xs [R,9]),
+//           2 = prefill BF16 rotated (xr [R,1152])
+template <int OUT_MODE>
+__global__ void __launch_bounds__(288)
+itq_moe_post_situ_prep_kernel(const float* __restrict__ y, const int8_t* __restrict__ sv_gu,
+                              const float* __restrict__ pos_gu, const int* __restrict__ ids,
+                              const int8_t* __restrict__ su_dn,
+                              void* __restrict__ out_q, float* __restrict__ out_s,
+                              float beta, float lb, int R) {
+  __shared__ float sm[2304];  // 9 KB
+
+  const int r = blockIdx.x;
+  const int warp = threadIdx.x >> 5;  // 0..8
+  const int lane = threadIdx.x & 31;  // 0..31
+
+  const int e0_gu = warp * 256 + lane * 8;
+  const uint2 sv8 = *reinterpret_cast<const uint2*>(sv_gu + e0_gu);
+  const int e0_dn = warp * 128 + lane * 4;
+  const uint32_t su4 = *reinterpret_cast<const uint32_t*>(su_dn + e0_dn);
+
+  pdl_wait();
+  pdl_trigger();
+
+  const int e = __ldg(ids + r);
+
+  float v[8];
+  load8(y + size_t(r) * 2304 + e0_gu, v);
+  fwht_regs<1>(v, nullptr, true);
+
+  float pos8[8];
+  if (pos_gu) load8(pos_gu + size_t(e) * 2304 + e0_gu, pos8);
+
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float val = round_bf16_f32(v[i] * 0.0625f * float(int8_t(((i < 4 ? sv8.x : sv8.y) >> (8 * (i & 3))) & 0xffu)));
+    if (pos_gu) val *= pos8[i];
+    sm[e0_gu + i] = val;
+  }
+  __syncthreads();
+
+  const float inv_beta = 1.0f / beta;
+  const float inv_lb = lb > 0.0f ? (1.0f / lb) : 0.0f;
+  float h[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int c = e0_dn + i;
+    const float g = sm[c];
+    const float u = sm[c + 1152];
+    const float act = beta * tanhf(g * inv_beta) * (1.0f / (1.0f + expf(-g)));
+    const float upv = lb > 0.0f ? (lb * tanhf(u * inv_lb)) : u;
+    const float hv = round_bf16_f32(act * upv);
+    h[i] = hv * float(int8_t((su4 >> (8 * i)) & 0xffu));
+  }
+
+  fwht128_regs4(h);
+
+  if constexpr (OUT_MODE == 0) {
+    // Decode: pair-major per-32 INT8 for itq_moe_gemv_all
+    float amax = fmaxf(fmaxf(fabsf(h[0]), fabsf(h[1])), fmaxf(fabsf(h[2]), fabsf(h[3])));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    const float scale = amax > 0.f ? amax / 127.f : 1.f;
+    const float inv_s = 1.f / scale;
+    unsigned word = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) word |= (unsigned(__float2int_rn(h[i] * inv_s)) & 0xffu) << (8 * i);
+    reinterpret_cast<int*>(out_q)[pm_word(r, e0_dn, R)] = int(word);
+    if ((lane & 7) == 0) out_s[pm_scale(r, e0_dn, R)] = scale * 0.08838834764831845f;
+  } else if constexpr (OUT_MODE == 1) {
+    // Prefill: per-128 INT8 [R, 1152] + [R, 9] float32 scales (ZERO extra __syncthreads!)
+    float amax = fmaxf(fmaxf(fabsf(h[0]), fabsf(h[1])), fmaxf(fabsf(h[2]), fabsf(h[3])));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float sc = amax > 0.f ? amax / 127.f : 1.f;
+    const float inv_sc = 1.f / sc;
+    unsigned word = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) word |= (unsigned(__float2int_rn(h[i] * inv_sc)) & 0xffu) << (8 * i);
+    *reinterpret_cast<uint32_t*>(reinterpret_cast<int8_t*>(out_q) + size_t(r) * 1152 + e0_dn) = word;
+    if (lane == 0) out_s[size_t(r) * 9 + warp] = sc * 0.08838834764831845f;
+  } else {
+    // Prefill BF16 rotated [R, 1152]
+    __nv_bfloat162 out2[2];
+    out2[0] = __floats2bfloat162_rn(h[0] * 0.08838834764831845f, h[1] * 0.08838834764831845f);
+    out2[1] = __floats2bfloat162_rn(h[2] * 0.08838834764831845f, h[3] * 0.08838834764831845f);
+    *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(out_q) + size_t(r) * 1152 + e0_dn) =
+        *reinterpret_cast<const uint2*>(out2);
+  }
+}
+
+// Fused down itq_post (m=2304, RB=256) + pos + weighted k=8 combine -> float32 [T, 2304]
+// Grid: (9, T), Block: 256 (8 warps = 1 warp per expert slot s=0..7)
+__global__ void __launch_bounds__(256)
+itq_moe_post_combine_kernel(const float* __restrict__ y, const int8_t* __restrict__ sv,
+                            const float* __restrict__ pos, const int* __restrict__ ids,
+                            const float* __restrict__ weights, float* __restrict__ out) {
+  __shared__ float sm[8][256];
+
+  const int blk = blockIdx.x;
+  const int t = blockIdx.y;
+  const int s = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int e0 = blk * 256 + lane * 8;
+
+  const uint2 sv8 = *reinterpret_cast<const uint2*>(sv + e0);
+
+  pdl_wait();
+  pdl_trigger();
+
+  const int r = t * 8 + s;
+  const int e = __ldg(ids + r);
+  const float w = __ldg(weights + r);
+
+  float v[8];
+  load8(y + size_t(r) * 2304 + e0, v);
+  fwht_regs<1>(v, nullptr, true);
+
+  float pos8[8];
+  if (pos) load8(pos + size_t(e) * 2304 + e0, pos8);
+
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float val = round_bf16_f32(v[i] * 0.0625f * float(int8_t(((i < 4 ? sv8.x : sv8.y) >> (8 * (i & 3))) & 0xffu)));
+    if (pos) val *= pos8[i];
+    sm[s][lane * 8 + i] = val * w;
+  }
+  __syncthreads();
+
+  if (s == 0) {
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = sm[0][lane * 8 + i];
+#pragma unroll
+    for (int k = 1; k < 8; ++k) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[i] += sm[k][lane * 8 + i];
+    }
+    float4* dst = reinterpret_cast<float4*>(out + size_t(t) * 2304 + e0);
+    dst[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    dst[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+  }
+}
+
+}  // namespace
+
+extern "C" int itq_decode_i8_all(const void* words, const void* woff, const void* fmt,
+                                 const void* table4, const void* table2, void* w8,
+                                 int E, int m, int n, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (m % 16 || n % 32 || E < 1 || (!table4 && !table2)) return int(cudaErrorInvalidValue);
+  constexpr int WARPS = 4;
+  const size_t smem = sizeof(int) * ((table4 ? 4096 : 0) + (table2 ? 1024 : 0)) + sizeof(uint4) * WARPS * 32;
+  const int total_pairs = E * (m >> 4) * (n >> 5);
+  const int blocks = std::max(1, std::min(sm_count() * 8, (total_pairs + WARPS - 1) / WARPS));
+  itq_decode_i8_all_kernel<WARPS><<<blocks, WARPS * 32, smem, stream>>>(
+      reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
+      reinterpret_cast<const int*>(fmt), reinterpret_cast<const int*>(table4),
+      reinterpret_cast<const int*>(table2), reinterpret_cast<int8_t*>(w8), E, m, n);
+  return int(cudaGetLastError());
+}
+
+extern "C" int itq_prep_blk128_i8(const void* x, int x_is_bf16, const void* pis, const void* su,
+                                  void* xq, void* xs, int rows, int n, int x_stride, int block,
+                                  void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (rows < 1 || n % block || (block != 256 && block != 128)) return int(cudaErrorInvalidValue);
+  auto p = reinterpret_cast<const float*>(pis);
+  auto sgn = reinterpret_cast<const int8_t*>(su);
+  auto q = reinterpret_cast<int8_t*>(xq);
+  auto sc = reinterpret_cast<float*>(xs);
+  const dim3 grid(n / block, rows);
+  if (block == 256) {
+    if (x_is_bf16)
+      return launch_k(itq_prep_blk128_i8_kernel<256, __nv_bfloat16>, grid, dim3(32), 0, stream,
+                      reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, q, sc, n, x_stride);
+    return launch_k(itq_prep_blk128_i8_kernel<256, float>, grid, dim3(32), 0, stream,
+                    reinterpret_cast<const float*>(x), p, sgn, q, sc, n, x_stride);
+  }
+  if (x_is_bf16)
+    return launch_k(itq_prep_blk128_i8_kernel<128, __nv_bfloat16>, grid, dim3(32), 0, stream,
+                    reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, q, sc, n, x_stride);
+  return launch_k(itq_prep_blk128_i8_kernel<128, float>, grid, dim3(32), 0, stream,
+                  reinterpret_cast<const float*>(x), p, sgn, q, sc, n, x_stride);
+}
+
+extern "C" int itq_prep_fast_bf16(const void* x, int x_is_bf16, const void* pis, const void* su,
+                                  void* xr, int rows, int n, int x_stride, int block,
+                                  void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (rows < 1 || n % block || (block != 256 && block != 128)) return int(cudaErrorInvalidValue);
+  auto p = reinterpret_cast<const float*>(pis);
+  auto sgn = reinterpret_cast<const int8_t*>(su);
+  auto o = reinterpret_cast<__nv_bfloat16*>(xr);
+  const dim3 grid(n / block, rows);
+  if (block == 256) {
+    if (x_is_bf16)
+      return launch_k(itq_prep_fast_bf16_kernel<256, __nv_bfloat16>, grid, dim3(32), 0, stream,
+                      reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, o, n, x_stride);
+    return launch_k(itq_prep_fast_bf16_kernel<256, float>, grid, dim3(32), 0, stream,
+                    reinterpret_cast<const float*>(x), p, sgn, o, n, x_stride);
+  }
+  if (x_is_bf16)
+    return launch_k(itq_prep_fast_bf16_kernel<128, __nv_bfloat16>, grid, dim3(32), 0, stream,
+                    reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, o, n, x_stride);
+  return launch_k(itq_prep_fast_bf16_kernel<128, float>, grid, dim3(32), 0, stream,
+                  reinterpret_cast<const float*>(x), p, sgn, o, n, x_stride);
+}
+
+extern "C" int itq_moe_post_situ_prep(const void* y, const void* sv_gu, const void* pos_gu, const void* ids,
+                                      const void* su_dn, void* out_q, void* out_s,
+                                      float beta, float lb, int R, int out_mode, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (R < 1) return int(cudaErrorInvalidValue);
+  auto yp = reinterpret_cast<const float*>(y);
+  auto svp = reinterpret_cast<const int8_t*>(sv_gu);
+  auto posp = reinterpret_cast<const float*>(pos_gu);
+  auto idp = reinterpret_cast<const int*>(ids);
+  auto sup = reinterpret_cast<const int8_t*>(su_dn);
+  auto sp = reinterpret_cast<float*>(out_s);
+  if (out_mode == 0)
+    return launch_k(itq_moe_post_situ_prep_kernel<0>, dim3(R), dim3(288), 0, stream,
+                    yp, svp, posp, idp, sup, out_q, sp, beta, lb, R);
+  if (out_mode == 1)
+    return launch_k(itq_moe_post_situ_prep_kernel<1>, dim3(R), dim3(288), 0, stream,
+                    yp, svp, posp, idp, sup, out_q, sp, beta, lb, R);
+  if (out_mode == 2)
+    return launch_k(itq_moe_post_situ_prep_kernel<2>, dim3(R), dim3(288), 0, stream,
+                    yp, svp, posp, idp, sup, out_q, sp, beta, lb, R);
+  return int(cudaErrorInvalidValue);
+}
+
+extern "C" int itq_moe_post_combine(const void* y, const void* sv, const void* pos, const void* ids,
+                                    const void* weights, void* out, int T, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1) return int(cudaErrorInvalidValue);
+  return launch_k(itq_moe_post_combine_kernel, dim3(9, T), dim3(256), 0, stream,
+                  reinterpret_cast<const float*>(y), reinterpret_cast<const int8_t*>(sv),
+                  reinterpret_cast<const float*>(pos), reinterpret_cast<const int*>(ids),
+                  reinterpret_cast<const float*>(weights), reinterpret_cast<float*>(out));
 }
 
 // itq_prep with an explicit pair-major row stride nb (>= rows, any count): routed-expert activations.
@@ -3007,6 +3546,18 @@ extern "C" int itq_prep_rows(const void* x, int x_is_bf16, const void* pis, cons
   auto q = reinterpret_cast<int*>(xq);
   auto s = reinterpret_cast<float*>(xs);
   const dim3 grid(n / block, rows);
+  if (block == 256 && ((x_is_bf16 ? (x_stride % 8) : (x_stride % 4)) == 0)) {
+    if (x_is_bf16) return launch_k(itq_prep_fast_kernel<256, __nv_bfloat16>, grid, dim3(32), 0, stream,
+        reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, q, s, n, x_stride, (float*) nullptr, 0, nb);
+    return launch_k(itq_prep_fast_kernel<256, float>, grid, dim3(32), 0, stream,
+        reinterpret_cast<const float*>(x), p, sgn, q, s, n, x_stride, (float*) nullptr, 0, nb);
+  }
+  if (block == 128 && (x_stride % 4 == 0)) {
+    if (x_is_bf16) return launch_k(itq_prep_fast_128_kernel<__nv_bfloat16>, grid, dim3(32), 0, stream,
+        reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, q, s, n, x_stride, nb);
+    return launch_k(itq_prep_fast_128_kernel<float>, grid, dim3(32), 0, stream,
+        reinterpret_cast<const float*>(x), p, sgn, q, s, n, x_stride, nb);
+  }
 #define P(RB) if (block == RB) { \
     const int threads = RB >= 256 ? 256 : (RB >= 32 ? RB : 32); \
     if (x_is_bf16) return launch_k(itq_prep_kernel<RB, __nv_bfloat16, true>, grid, dim3(threads), 0, stream, \

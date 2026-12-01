@@ -55,7 +55,9 @@ class ExpertStage:
     def __init__(self, ggml_type: int, data: torch.Tensor, rows: int, cols: int, scale: torch.Tensor | None):
         self.type, self.rows, self.cols = int(ggml_type), rows, cols
         E = data.shape[0]
+        self._E = E
         self.data = data.reshape(E, rows, -1)
+        self.iq_packed = None
         self.scale = scale
         self.iq_gate_tiles = None
         self.iq_gate_verifier_rows = False
@@ -74,10 +76,19 @@ class ExpertStage:
 
     @property
     def E(self) -> int:
-        return self.data.shape[0]
+        return self._E
 
     def to(self, device):
         self.data = self.data.to(device)
+        self.iq_packed = None
+        if os.getenv("KAILLM_INKLING_FAST_IQ_MOE", "1") != "0":
+            from . import iq_moe_cuda
+            if iq_moe_cuda.can_pack(self.type, self.data, self.rows, self.cols):
+                self.iq_packed = iq_moe_cuda.repack(self.data, self.type, self.rows, self.cols)
+                self.data = torch.empty(0, dtype=torch.uint8, device=self.iq_packed.device)
+                if self.scale is not None:
+                    self.scale = self.scale.to(device)
+                return self
         self.iq_gate_tiles = None
         self.iq_gate_verifier_rows = False
         self.pro_dondon_prefill = None
@@ -164,6 +175,9 @@ class ExpertStage:
 
     def dense(self, e: int, dtype=torch.float32) -> torch.Tensor:
         """Expert e as a float [rows, cols] matrix."""
+        if self.iq_packed is not None:
+            from . import iq_moe_cuda
+            return iq_moe_cuda.dequant_expert_bf16(self.iq_packed, self.type, e, self.rows, self.cols).to(dtype)
         w = self.data[e]
         if self.type in _FLOAT:
             return w.reshape(self.rows, self.cols).to(dtype)
@@ -194,6 +208,9 @@ class ExpertStage:
     def run(self, x: torch.Tensor, ids: torch.Tensor, shared: bool, pass_index=None) -> torch.Tensor:
         """shared: x [T, cols] read by every slot of ids [T, k] -> [T * k, rows];
         else x [T * k, cols] (one row per slot) -> [T * k, rows].  Output x.dtype or float32."""
+        if self.iq_packed is not None and x.is_cuda:
+            from . import iq_moe_cuda
+            return iq_moe_cuda.run_iq_moe(x, self.iq_packed, ids, self.type, self._E, self.rows, self.cols, shared)
         T, k = ids.shape
         if (self.pro_iq4_tiles and T in self.pro_iq4_tiles and k == 8 and shared == (self.cols == 2304)
                 and x.dtype == torch.bfloat16 and x.is_contiguous() and ids.is_contiguous()
@@ -322,15 +339,26 @@ class InklingExperts(nn.Module):
         """x [T, D] (model dtype) -> [T, D] out_dtype (default x.dtype)."""
         T = x.shape[0]
         k = ids.shape[1]
-        gate_up = self.itq_gate_up if self.itq_gate_up is not None else self.gate_up
+        target_dtype = out_dtype or x.dtype
         from . import chima_verifier, glue as G
+        if (x.is_cuda and os.getenv("KAILLM_INKLING_FUSED_ITQ", "1") != "0"
+                and not chima_verifier.active()):
+            from .itq_moe import can_fuse_itq_combine, can_fuse_itq_pair, run_fused_itq_down_combine, run_fused_itq_pair
+            if can_fuse_itq_pair(self.itq_gate_up, self.itq_down, k, target_dtype):
+                return run_fused_itq_pair(self.itq_gate_up, self.itq_down, x, ids, weights, self.beta, self.lb)
+        gate_up = self.itq_gate_up if self.itq_gate_up is not None else self.gate_up
         gu = gate_up.run(x, ids, True, pass_index)
         st = self.gate_up
         h = G.gate_up_epilogue(gu, st.scale if st is not None else None, ids, self.F, self.beta, self.lb, x.dtype)
         del gu
+        if (x.is_cuda and os.getenv("KAILLM_INKLING_FUSED_ITQ", "1") != "0"
+                and not chima_verifier.active()):
+            from .itq_moe import can_fuse_itq_combine, run_fused_itq_down_combine
+            if can_fuse_itq_combine(self.itq_down, k, target_dtype):
+                return run_fused_itq_down_combine(self.itq_down, h, ids, weights)
         down = self.itq_down if self.itq_down is not None else self.down
         y = down.run(h, ids, False, pass_index)
         del h
         scale = self.down.scale if self.down is not None else None
-        return chima_verifier.combine(G.combine, y, weights, scale, ids, out_dtype or x.dtype,
+        return chima_verifier.combine(G.combine, y, weights, scale, ids, target_dtype,
                                       itq=down is self.itq_down)

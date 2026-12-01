@@ -1,0 +1,614 @@
+// SPDX-License-Identifier: Apache-2.0
+// Fused CUDA decode glue kernels for Inkling 2 Mini:
+//   1. decode_pre_attn_fused_kernel:
+//      Fuses k_conv + v_conv + post_projection(q, k, v, rel) + write_kv into 1 PDL CUDA launch
+//      (replaces ~9 launches/layer -> 1 launch/layer = -384 launches/step, zero k/v intermediates!)
+//   2. conv_add_2304_kernel:
+//      Fuses 4-tap post_conv / ffn_post_conv + residual add into 1 PDL CUDA launch (-184 launches/step!)
+//   3. attn_rms_2304_kernel:
+//      Fuses 1x or 3x attention RMSNorm -> BF16 into 1 PDL CUDA launch (-96 launches/step!)
+//   4. mix_2pass_p1 / mix_2pass_p2:
+//      2-pass PDL CUDA depth mix (D=2304, S<=8, nq<=4) with full SM parallelism!
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <type_traits>
+
+namespace {
+
+constexpr float INV_SQRT5 = 0.44721359549995793928f;
+constexpr float INV_SQRT9 = 0.33333333333333333333f;
+constexpr float INV_48 = 1.0f / 48.0f;
+
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+bool use_pdl() {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* env = std::getenv("ITQ_PDL");
+    int on = !(env != nullptr && env[0] == '0');
+    if (on) {
+      int device = 0, major = 0;
+      cudaGetDevice(&device);
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+      on = major >= 9;
+    }
+    cached = on;
+  }
+  return cached == 1;
+}
+
+template <typename... KArgs, typename... Args>
+int launch_k(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args... args) {
+  if (!use_pdl()) {
+    kern<<<grid, block, smem, stream>>>(args...);
+    return int(cudaGetLastError());
+  }
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  return int(cudaLaunchKernelEx(&cfg, kern, args...));
+}
+
+__device__ __forceinline__ float warp_sum32(float v) {
+  v += __shfl_xor_sync(0xffffffffu, v, 16);
+  v += __shfl_xor_sync(0xffffffffu, v, 8);
+  v += __shfl_xor_sync(0xffffffffu, v, 4);
+  v += __shfl_xor_sync(0xffffffffu, v, 2);
+  v += __shfl_xor_sync(0xffffffffu, v, 1);
+  return v;
+}
+
+__device__ __forceinline__ float halfwarp_sum16_lo(float v) {
+  v += __shfl_xor_sync(0x0000ffffu, v, 8);
+  v += __shfl_xor_sync(0x0000ffffu, v, 4);
+  v += __shfl_xor_sync(0x0000ffffu, v, 2);
+  v += __shfl_xor_sync(0x0000ffffu, v, 1);
+  return v;
+}
+
+__device__ __forceinline__ void load4_bf16(const __nv_bfloat16* p, float (&v)[4]) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(p);
+  const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+  const float2 f0 = __bfloat1622float2(h[0]);
+  const float2 f1 = __bfloat1622float2(h[1]);
+  v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+}
+
+__device__ __forceinline__ void store4_bf16(__nv_bfloat16* p, const float (&v)[4]) {
+  __nv_bfloat162 o[2];
+  o[0] = __floats2bfloat162_rn(v[0], v[1]);
+  o[1] = __floats2bfloat162_rn(v[2], v[3]);
+  *reinterpret_cast<uint2*>(p) = *reinterpret_cast<const uint2*>(o);
+}
+
+__device__ __forceinline__ float read_elem(const __nv_bfloat16* p) { return __bfloat162float(*p); }
+__device__ __forceinline__ float read_elem(const float* p) { return *p; }
+__device__ __forceinline__ void write_elem(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
+__device__ __forceinline__ void write_elem(float* p, float v) { *p = v; }
+
+// ============================================================================
+// 1. SUPER-FUSED k_conv + v_conv + post_projection(q,k,v,rel) + write_kv
+//    Grid: (T, 32), Block: 32 (1 warp per CTA)
+//      blockIdx.y in 0..23  -> Q head h + REL head h
+//      blockIdx.y in 24..31 -> KV head kvh (K conv+clip+write_kv + V conv+rms+write_kv)
+// ============================================================================
+template <typename StT, bool HasDyn, bool Full>
+__global__ void __launch_bounds__(32)
+decode_pre_attn_fused_kernel(
+    const __nv_bfloat16* __restrict__ Q_in, int stride_qin,
+    const __nv_bfloat16* __restrict__ KP_in, int stride_kp,
+    const __nv_bfloat16* __restrict__ VP_in, int stride_vp,
+    const __nv_bfloat16* __restrict__ REL_in, int stride_relin,
+    const __nv_bfloat16* __restrict__ DK_in, int stride_dk,
+    const __nv_bfloat16* __restrict__ DV_in, int stride_dv,
+    const float* __restrict__ K_CONV,
+    const float* __restrict__ V_CONV,
+    const float* __restrict__ Q_CLIP,
+    const float* __restrict__ REL_CLIP,
+    const float* __restrict__ TAU,
+    StT* __restrict__ ST, int64_t stride_sb, int64_t stride_sc, int64_t stride_sk,
+    const void* __restrict__ SIDX, int stride_sidx, int sidx_is_i64,
+    __nv_bfloat16* __restrict__ CACHE, int64_t stride_cb, int64_t stride_ch, int64_t stride_cn,
+    const int64_t* __restrict__ SLOT_MAP,
+    float* __restrict__ Q_out,
+    float* __restrict__ REL_out,
+    float qk_clip, float rel_clip_thr, float eps) {
+  const int t = blockIdx.x;
+  const int b = blockIdx.y;
+  const int lane = threadIdx.x;  // 0..31
+
+  pdl_wait();
+
+  if (b < 24) {
+    // --- Query head h = b (128 dims -> 4 dims/lane) + REL head h = b (16 dims -> lanes 0..15) ---
+    const int h = b;
+    const int d0 = lane * 4;
+    float qv[4];
+    load4_bf16(Q_in + int64_t(t) * stride_qin + h * 128 + d0, qv);
+    const float4 qc = *reinterpret_cast<const float4*>(Q_CLIP + h * 128 + d0);
+    qv[0] *= qc.x; qv[1] *= qc.y; qv[2] *= qc.z; qv[3] *= qc.w;
+    const float ss_q = warp_sum32(qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3]);
+    float sq = fminf(1.0f, qk_clip / (sqrtf(ss_q) + 1.0e-6f));
+    const float tau_v = Full ? __ldg(TAU + t) : 1.0f;
+    sq *= tau_v;
+    *reinterpret_cast<float4*>(Q_out + (int64_t(t) * 24 + h) * 128 + d0) =
+        make_float4(qv[0] * sq, qv[1] * sq, qv[2] * sq, qv[3] * sq);
+
+    if (lane < 16) {
+      float rv = __bfloat162float(REL_in[int64_t(t) * stride_relin + h * 16 + lane]);
+      rv *= __ldg(REL_CLIP + h * 16 + lane);
+      const float ss_r = halfwarp_sum16_lo(rv * rv);
+      float sr = fminf(1.0f, rel_clip_thr / (sqrtf(ss_r) + 1.0e-6f));
+      sr *= tau_v;
+      REL_out[(int64_t(t) * 24 + h) * 16 + lane] = rv * sr;
+    }
+    pdl_trigger();
+    return;
+  }
+
+  // --- KV head kvh = b - 24 (K: 128 dims, V: 128 dims) ---
+  const int kvh = b - 24;
+  const int64_t sidx = sidx_is_i64
+      ? reinterpret_cast<const int64_t*>(SIDX)[int64_t(t) * stride_sidx]
+      : int64_t(reinterpret_cast<const int32_t*>(SIDX)[int64_t(t) * stride_sidx]);
+  const int64_t slot = SLOT_MAP[t];
+  const int c0 = kvh * 128 + lane * 4;
+  constexpr float conv_scale = HasDyn ? INV_SQRT9 : INV_SQRT5;
+
+  // Dynamic taps for this KV head (4 lags), shared across all 32 lanes
+  float dkt[4], dvt[4];
+  if constexpr (HasDyn) {
+    load4_bf16(DK_in + int64_t(t) * stride_dk + kvh * 4, dkt);
+    load4_bf16(DV_in + int64_t(t) * stride_dv + kvh * 4, dvt);
+  }
+
+  // --- K: 4-tap conv (offset 0) + clip_rows(qk_clip) + direct BF16 store to KV cache ---
+  float kxin[4];
+  load4_bf16(KP_in + int64_t(t) * stride_kp + c0, kxin);
+  float kv[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int c = c0 + i;
+    const float x = kxin[i];
+    const float4 w = *reinterpret_cast<const float4*>(K_CONV + c * 4);
+    StT* stp = ST + sidx * stride_sb + int64_t(c) * stride_sc;
+    const float h2 = read_elem(stp + 2 * stride_sk);
+    const float h1 = read_elem(stp + 1 * stride_sk);
+    const float h0 = read_elem(stp + 0 * stride_sk);
+    float acc = x * w.w;
+    if constexpr (HasDyn) acc = fmaf(x, dkt[0], acc);
+    acc = fmaf(h2, w.z, acc);
+    if constexpr (HasDyn) acc = fmaf(h2, dkt[1], acc);
+    acc = fmaf(h1, w.y, acc);
+    if constexpr (HasDyn) acc = fmaf(h1, dkt[2], acc);
+    acc = fmaf(h0, w.x, acc);
+    if constexpr (HasDyn) acc = fmaf(h0, dkt[3], acc);
+    write_elem(stp + 2 * stride_sk, x);
+    write_elem(stp + 1 * stride_sk, h2);
+    write_elem(stp + 0 * stride_sk, h1);
+    kv[i] = (x + acc) * conv_scale;
+  }
+  const float ss_k = warp_sum32(kv[0] * kv[0] + kv[1] * kv[1] + kv[2] * kv[2] + kv[3] * kv[3]);
+  const float sk = fminf(1.0f, qk_clip / (sqrtf(ss_k) + 1.0e-6f));
+#pragma unroll
+  for (int i = 0; i < 4; ++i) kv[i] *= sk;
+
+  // --- V: 4-tap conv (offset 1024) + rms(eps) + direct BF16 store to KV cache ---
+  float vxin[4];
+  load4_bf16(VP_in + int64_t(t) * stride_vp + c0, vxin);
+  float vv[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int c = c0 + i;
+    const float x = vxin[i];
+    const float4 w = *reinterpret_cast<const float4*>(V_CONV + c * 4);
+    StT* stp = ST + sidx * stride_sb + int64_t(1024 + c) * stride_sc;
+    const float h2 = read_elem(stp + 2 * stride_sk);
+    const float h1 = read_elem(stp + 1 * stride_sk);
+    const float h0 = read_elem(stp + 0 * stride_sk);
+    float acc = x * w.w;
+    if constexpr (HasDyn) acc = fmaf(x, dvt[0], acc);
+    acc = fmaf(h2, w.z, acc);
+    if constexpr (HasDyn) acc = fmaf(h2, dvt[1], acc);
+    acc = fmaf(h1, w.y, acc);
+    if constexpr (HasDyn) acc = fmaf(h1, dvt[2], acc);
+    acc = fmaf(h0, w.x, acc);
+    if constexpr (HasDyn) acc = fmaf(h0, dvt[3], acc);
+    write_elem(stp + 2 * stride_sk, x);
+    write_elem(stp + 1 * stride_sk, h2);
+    write_elem(stp + 0 * stride_sk, h1);
+    vv[i] = (x + acc) * conv_scale;
+  }
+  const float ss_v = warp_sum32(vv[0] * vv[0] + vv[1] * vv[1] + vv[2] * vv[2] + vv[3] * vv[3]);
+  const float inv_v = rsqrtf(ss_v * (1.0f / 128.0f) + eps);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) vv[i] *= inv_v;
+
+  if (slot >= 0) {
+    const int64_t blk = slot >> 4;
+    const int64_t off = slot & 15;
+    __nv_bfloat16* dst = CACHE + blk * stride_cb + int64_t(kvh) * stride_ch + off * stride_cn;
+    store4_bf16(dst + lane * 4, kv);
+    store4_bf16(dst + 128 + lane * 4, vv);
+  }
+  pdl_trigger();
+}
+
+// ============================================================================
+// 2. Fused 4-tap Static Conv (C=2304) + Optional Residual Add
+//    Grid: (T, 9), Block: 256 (exact 2304 channels)
+// ============================================================================
+template <typename InT, typename StT, bool HasRes>
+__global__ void __launch_bounds__(256)
+conv_add_2304_kernel(
+    const InT* __restrict__ X, int stride_x,
+    const float* __restrict__ W,
+    StT* __restrict__ ST, int64_t stride_sb, int64_t stride_sc, int64_t stride_sk,
+    const void* __restrict__ SIDX, int stride_sidx, int sidx_is_i64,
+    const float* __restrict__ RES, int stride_res,
+    float* __restrict__ OUT, int offset) {
+  const int t = blockIdx.x;
+  const int c = blockIdx.y * 256 + threadIdx.x;  // 0..2303
+
+  pdl_wait();
+
+  const int64_t sidx = sidx_is_i64
+      ? reinterpret_cast<const int64_t*>(SIDX)[int64_t(t) * stride_sidx]
+      : int64_t(reinterpret_cast<const int32_t*>(SIDX)[int64_t(t) * stride_sidx]);
+  const float x = read_elem(X + int64_t(t) * stride_x + c);
+  const float4 w = *reinterpret_cast<const float4*>(W + c * 4);
+  StT* stp = ST + sidx * stride_sb + int64_t(offset + c) * stride_sc;
+  const float h2 = read_elem(stp + 2 * stride_sk);
+  const float h1 = read_elem(stp + 1 * stride_sk);
+  const float h0 = read_elem(stp + 0 * stride_sk);
+  float acc = x * w.w;
+  acc = fmaf(h2, w.z, acc);
+  acc = fmaf(h1, w.y, acc);
+  acc = fmaf(h0, w.x, acc);
+  write_elem(stp + 2 * stride_sk, x);
+  write_elem(stp + 1 * stride_sk, h2);
+  write_elem(stp + 0 * stride_sk, h1);
+  float y = (x + acc) * INV_SQRT5;
+  if constexpr (HasRes) {
+    y += RES[int64_t(t) * stride_res + c];
+  }
+  OUT[int64_t(t) * 2304 + c] = y;
+  pdl_trigger();
+}
+
+// ============================================================================
+// 3. Fused 1x or 3x Attention RMSNorm -> BF16 (D=2304)
+//    Grid: (T, N_IN), Block: 288 (9 warps, 8 dims/thread via float4)
+// ============================================================================
+template <int N_IN>
+__global__ void __launch_bounds__(288)
+attn_rms_2304_kernel(
+    const float* __restrict__ x0, const float* __restrict__ x1, const float* __restrict__ x2,
+    int st0, int st1, int st2,
+    const float* __restrict__ w0, const float* __restrict__ w1, const float* __restrict__ w2,
+    __nv_bfloat16* __restrict__ o0, __nv_bfloat16* __restrict__ o1, __nv_bfloat16* __restrict__ o2,
+    float eps) {
+  __shared__ float sm[9];
+  const int t = blockIdx.x;
+  const int j = blockIdx.y;
+  const int tid = threadIdx.x;  // 0..287
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int d0 = tid * 8;
+
+  const float* xp = (j == 0) ? x0 : (j == 1 ? x1 : x2);
+  const int st = (j == 0) ? st0 : (j == 1 ? st1 : st2);
+  const float* wp = (j == 0) ? w0 : (j == 1 ? w1 : w2);
+  __nv_bfloat16* op = (j == 0) ? o0 : (j == 1 ? o1 : o2);
+
+  pdl_wait();
+
+  const float4 xa = *reinterpret_cast<const float4*>(xp + int64_t(t) * st + d0);
+  const float4 xb = *reinterpret_cast<const float4*>(xp + int64_t(t) * st + d0 + 4);
+  const float4 wa = *reinterpret_cast<const float4*>(wp + d0);
+  const float4 wb = *reinterpret_cast<const float4*>(wp + d0 + 4);
+
+  float ss = xa.x * xa.x + xa.y * xa.y + xa.z * xa.z + xa.w * xa.w
+           + xb.x * xb.x + xb.y * xb.y + xb.z * xb.z + xb.w * xb.w;
+  ss = warp_sum32(ss);
+  if (lane == 0) sm[warp] = ss;
+  __syncthreads();
+  float tot = 0.0f;
+#pragma unroll
+  for (int ww = 0; ww < 9; ++ww) tot += sm[ww];
+  const float inv = rsqrtf(tot * (1.0f / 2304.0f) + eps);
+
+  __nv_bfloat162 ob[4];
+  ob[0] = __floats2bfloat162_rn(xa.x * inv * wa.x, xa.y * inv * wa.y);
+  ob[1] = __floats2bfloat162_rn(xa.z * inv * wa.z, xa.w * inv * wa.w);
+  ob[2] = __floats2bfloat162_rn(xb.x * inv * wb.x, xb.y * inv * wb.y);
+  ob[3] = __floats2bfloat162_rn(xb.z * inv * wb.z, xb.w * inv * wb.w);
+  *reinterpret_cast<uint4*>(op + int64_t(t) * 2304 + d0) = *reinterpret_cast<const uint4*>(ob);
+  pdl_trigger();
+}
+
+// ============================================================================
+// 4. 2-Pass PDL Depth Mix (D=2304, S<=8, NQ<=4)
+//    Pass 1: Grid (T, S), Block 288 -> inv_rms[t, s] & scores[t, q, s]
+//    Pass 2: Grid (T, 9), Block 256 -> out[t, q, d]
+// ============================================================================
+struct MixPtrs {
+  const float* p[8];
+  int st[8];
+};
+
+template <int NQ>
+__global__ void __launch_bounds__(288)
+mix_p1_kernel(MixPtrs sp, const float* __restrict__ Q, float* __restrict__ INV_RMS, float* __restrict__ SCORES) {
+  __shared__ float sm[1 + NQ][9];
+  const int t = blockIdx.x;
+  const int s = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int d0 = tid * 8;
+
+  pdl_wait();
+
+  const float* xp = sp.p[s] + int64_t(t) * sp.st[s] + d0;
+  const float4 xa = *reinterpret_cast<const float4*>(xp);
+  const float4 xb = *reinterpret_cast<const float4*>(xp + 4);
+  float ss = xa.x * xa.x + xa.y * xa.y + xa.z * xa.z + xa.w * xa.w
+           + xb.x * xb.x + xb.y * xb.y + xb.z * xb.z + xb.w * xb.w;
+  ss = warp_sum32(ss);
+  if (lane == 0) sm[0][warp] = ss;
+
+#pragma unroll
+  for (int q = 0; q < NQ; ++q) {
+    const float4 qa = *reinterpret_cast<const float4*>(Q + q * 2304 + d0);
+    const float4 qb = *reinterpret_cast<const float4*>(Q + q * 2304 + d0 + 4);
+    float dot = xa.x * qa.x + xa.y * qa.y + xa.z * qa.z + xa.w * qa.w
+              + xb.x * qb.x + xb.y * qb.y + xb.z * qb.z + xb.w * qb.w;
+    dot = warp_sum32(dot);
+    if (lane == 0) sm[1 + q][warp] = dot;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    float tot_ss = 0.0f;
+#pragma unroll
+    for (int ww = 0; ww < 9; ++ww) tot_ss += sm[0][ww];
+    const float inv = rsqrtf(tot_ss * (1.0f / 2304.0f) + 1.0e-6f);
+    INV_RMS[t * 8 + s] = inv;
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+      float tot_d = 0.0f;
+#pragma unroll
+      for (int ww = 0; ww < 9; ++ww) tot_d += sm[1 + q][ww];
+      SCORES[(t * 4 + q) * 8 + s] = tot_d * inv * INV_48;
+    }
+  }
+  pdl_trigger();
+}
+
+template <int NQ>
+__global__ void __launch_bounds__(256)
+mix_p2_kernel(MixPtrs sp, int S, const float* __restrict__ INV_RMS, const float* __restrict__ SCORES,
+              float* __restrict__ OUT) {
+  __shared__ float sw[NQ][8];
+  const int t = blockIdx.x;
+  const int d = blockIdx.y * 256 + threadIdx.x;
+
+  pdl_wait();
+
+  if (threadIdx.x < NQ) {
+    const int q = threadIdx.x;
+    float mx = -1.0e30f;
+    float sc[8];
+    for (int s = 0; s < S; ++s) {
+      sc[s] = SCORES[(t * 4 + q) * 8 + s];
+      mx = fmaxf(mx, sc[s]);
+    }
+    float sum = 0.0f;
+    for (int s = 0; s < S; ++s) {
+      sc[s] = expf(sc[s] - mx);
+      sum += sc[s];
+    }
+    const float inv_sum = 1.0f / sum;
+    for (int s = 0; s < S; ++s) {
+      sw[q][s] = sc[s] * inv_sum * INV_RMS[t * 8 + s];
+    }
+  }
+  __syncthreads();
+
+  float acc[NQ];
+#pragma unroll
+  for (int q = 0; q < NQ; ++q) acc[q] = 0.0f;
+  for (int s = 0; s < S; ++s) {
+    const float xv = sp.p[s][int64_t(t) * sp.st[s] + d];
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+      acc[q] = fmaf(sw[q][s], xv, acc[q]);
+    }
+  }
+#pragma unroll
+  for (int q = 0; q < NQ; ++q) {
+    OUT[(int64_t(t) * NQ + q) * 2304 + d] = acc[q];
+  }
+  pdl_trigger();
+}
+
+}  // namespace
+
+extern "C" int inkling_decode_pre_attn_fused(
+    const void* q_in, int stride_qin,
+    const void* kp_in, int stride_kp,
+    const void* vp_in, int stride_vp,
+    const void* rel_in, int stride_relin,
+    const void* dk_in, int stride_dk,
+    const void* dv_in, int stride_dv,
+    const void* k_conv, const void* v_conv,
+    const void* q_clip, const void* rel_clip, const void* tau,
+    void* st, int st_is_bf16, long long stride_sb, long long stride_sc, long long stride_sk,
+    const void* sidx, int stride_sidx, int sidx_is_i64,
+    void* cache, long long stride_cb, long long stride_ch, long long stride_cn,
+    const void* slot_map,
+    void* q_out, void* rel_out,
+    float qk_clip, float rel_clip_thr, float eps,
+    int has_dyn, int is_full, int T, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1) return int(cudaErrorInvalidValue);
+#define LAUNCH_PA(STT, HD, FL) \
+  return launch_k(decode_pre_attn_fused_kernel<STT, HD, FL>, dim3(T, 32), dim3(32), 0, stream, \
+                  reinterpret_cast<const __nv_bfloat16*>(q_in), stride_qin, \
+                  reinterpret_cast<const __nv_bfloat16*>(kp_in), stride_kp, \
+                  reinterpret_cast<const __nv_bfloat16*>(vp_in), stride_vp, \
+                  reinterpret_cast<const __nv_bfloat16*>(rel_in), stride_relin, \
+                  reinterpret_cast<const __nv_bfloat16*>(dk_in), stride_dk, \
+                  reinterpret_cast<const __nv_bfloat16*>(dv_in), stride_dv, \
+                  reinterpret_cast<const float*>(k_conv), reinterpret_cast<const float*>(v_conv), \
+                  reinterpret_cast<const float*>(q_clip), reinterpret_cast<const float*>(rel_clip), \
+                  reinterpret_cast<const float*>(tau), \
+                  reinterpret_cast<STT*>(st), int64_t(stride_sb), int64_t(stride_sc), int64_t(stride_sk), \
+                  sidx, stride_sidx, sidx_is_i64, \
+                  reinterpret_cast<__nv_bfloat16*>(cache), int64_t(stride_cb), int64_t(stride_ch), int64_t(stride_cn), \
+                  reinterpret_cast<const int64_t*>(slot_map), \
+                  reinterpret_cast<float*>(q_out), reinterpret_cast<float*>(rel_out), \
+                  qk_clip, rel_clip_thr, eps)
+  if (st_is_bf16) {
+    if (has_dyn) {
+      if (is_full) { LAUNCH_PA(__nv_bfloat16, true, true); }
+      else { LAUNCH_PA(__nv_bfloat16, true, false); }
+    } else {
+      if (is_full) { LAUNCH_PA(__nv_bfloat16, false, true); }
+      else { LAUNCH_PA(__nv_bfloat16, false, false); }
+    }
+  } else {
+    if (has_dyn) {
+      if (is_full) { LAUNCH_PA(float, true, true); }
+      else { LAUNCH_PA(float, true, false); }
+    } else {
+      if (is_full) { LAUNCH_PA(float, false, true); }
+      else { LAUNCH_PA(float, false, false); }
+    }
+  }
+#undef LAUNCH_PA
+}
+
+extern "C" int inkling_conv_add_2304(
+    const void* x, int x_is_bf16, int stride_x,
+    const void* w,
+    void* st, int st_is_bf16, long long stride_sb, long long stride_sc, long long stride_sk,
+    const void* sidx, int stride_sidx, int sidx_is_i64,
+    const void* res, int stride_res,
+    void* out, int offset, int T, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1) return int(cudaErrorInvalidValue);
+  const bool has_res = (res != nullptr);
+#define LAUNCH_CA(INT, STT, HR) \
+  return launch_k(conv_add_2304_kernel<INT, STT, HR>, dim3(T, 9), dim3(256), 0, stream, \
+                  reinterpret_cast<const INT*>(x), stride_x, \
+                  reinterpret_cast<const float*>(w), \
+                  reinterpret_cast<STT*>(st), int64_t(stride_sb), int64_t(stride_sc), int64_t(stride_sk), \
+                  sidx, stride_sidx, sidx_is_i64, \
+                  reinterpret_cast<const float*>(res), stride_res, \
+                  reinterpret_cast<float*>(out), offset)
+  if (x_is_bf16) {
+    if (st_is_bf16) {
+      if (has_res) { LAUNCH_CA(__nv_bfloat16, __nv_bfloat16, true); }
+      else { LAUNCH_CA(__nv_bfloat16, __nv_bfloat16, false); }
+    } else {
+      if (has_res) { LAUNCH_CA(__nv_bfloat16, float, true); }
+      else { LAUNCH_CA(__nv_bfloat16, float, false); }
+    }
+  } else {
+    if (st_is_bf16) {
+      if (has_res) { LAUNCH_CA(float, __nv_bfloat16, true); }
+      else { LAUNCH_CA(float, __nv_bfloat16, false); }
+    } else {
+      if (has_res) { LAUNCH_CA(float, float, true); }
+      else { LAUNCH_CA(float, float, false); }
+    }
+  }
+#undef LAUNCH_CA
+}
+
+extern "C" int inkling_attn_rms_2304(
+    int n_in,
+    const void* x0, const void* x1, const void* x2, int st0, int st1, int st2,
+    const void* w0, const void* w1, const void* w2,
+    void* o0, void* o1, void* o2,
+    float eps, int T, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1 || (n_in != 1 && n_in != 3)) return int(cudaErrorInvalidValue);
+  if (T > 16) {
+    if (n_in == 1) {
+      attn_rms_2304_kernel<1><<<dim3(T, 1), dim3(288), 0, stream>>>(
+          reinterpret_cast<const float*>(x0), nullptr, nullptr, st0, 0, 0,
+          reinterpret_cast<const float*>(w0), nullptr, nullptr,
+          reinterpret_cast<__nv_bfloat16*>(o0), nullptr, nullptr, eps);
+      return int(cudaGetLastError());
+    }
+    attn_rms_2304_kernel<3><<<dim3(T, 3), dim3(288), 0, stream>>>(
+        reinterpret_cast<const float*>(x0), reinterpret_cast<const float*>(x1), reinterpret_cast<const float*>(x2),
+        st0, st1, st2,
+        reinterpret_cast<const float*>(w0), reinterpret_cast<const float*>(w1), reinterpret_cast<const float*>(w2),
+        reinterpret_cast<__nv_bfloat16*>(o0), reinterpret_cast<__nv_bfloat16*>(o1), reinterpret_cast<__nv_bfloat16*>(o2),
+        eps);
+    return int(cudaGetLastError());
+  }
+  if (n_in == 1) {
+    return launch_k(attn_rms_2304_kernel<1>, dim3(T, 1), dim3(288), 0, stream,
+                    reinterpret_cast<const float*>(x0), nullptr, nullptr, st0, 0, 0,
+                    reinterpret_cast<const float*>(w0), nullptr, nullptr,
+                    reinterpret_cast<__nv_bfloat16*>(o0), nullptr, nullptr, eps);
+  }
+  return launch_k(attn_rms_2304_kernel<3>, dim3(T, 3), dim3(288), 0, stream,
+                  reinterpret_cast<const float*>(x0), reinterpret_cast<const float*>(x1), reinterpret_cast<const float*>(x2),
+                  st0, st1, st2,
+                  reinterpret_cast<const float*>(w0), reinterpret_cast<const float*>(w1), reinterpret_cast<const float*>(w2),
+                  reinterpret_cast<__nv_bfloat16*>(o0), reinterpret_cast<__nv_bfloat16*>(o1), reinterpret_cast<__nv_bfloat16*>(o2),
+                  eps);
+}
+
+extern "C" int inkling_mix_2pass(
+    const void* const* ptrs, const int* strides, int S,
+    const void* query, int nq, void* inv_rms, void* scores, void* out,
+    int T, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1 || T > 16 || S < 1 || S > 8 || nq < 1 || nq > 4) return int(cudaErrorInvalidValue);
+  MixPtrs sp;
+  for (int s = 0; s < 8; ++s) {
+    sp.p[s] = (s < S) ? reinterpret_cast<const float*>(ptrs[s]) : nullptr;
+    sp.st[s] = (s < S) ? strides[s] : 0;
+  }
+  auto qp = reinterpret_cast<const float*>(query);
+  auto ip = reinterpret_cast<float*>(inv_rms);
+  auto scp = reinterpret_cast<float*>(scores);
+  auto op = reinterpret_cast<float*>(out);
+#define LAUNCH_MIX(NQ) do { \
+    int err = launch_k(mix_p1_kernel<NQ>, dim3(T, S), dim3(288), 0, stream, sp, qp, ip, scp); \
+    if (err) return err; \
+    return launch_k(mix_p2_kernel<NQ>, dim3(T, 9), dim3(256), 0, stream, sp, S, ip, scp, op); \
+  } while (0)
+  if (nq == 1) LAUNCH_MIX(1);
+  if (nq == 2) LAUNCH_MIX(2);
+  if (nq == 3) LAUNCH_MIX(3);
+  LAUNCH_MIX(4);
+#undef LAUNCH_MIX
+}

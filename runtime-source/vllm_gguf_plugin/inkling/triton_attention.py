@@ -192,6 +192,117 @@ def _rel_attn_split_reduce(ML, ACC, QSL, OUT, stride_ot, stride_oh,
         tl.store(OUT + q_start.to(tl.int64) * stride_ot + head * stride_oh + offs_d, num / den)
 
 
+
+_LOG2E = 1.4426950408889634074
+PREFILL_BIAS_BYTES_FP16 = 104 << 20
+
+
+@triton.jit
+def _rel_attn_fast_prefill(
+    Q, CACHE, BT, SEQ, QSL, TILES, P, SINK, OUT,
+    stride_qt, stride_qh, stride_cb, stride_ch, stride_cn,
+    stride_bt, stride_st, stride_ot, stride_oh,
+    scale2, log2e, window, E, first_kv_head,
+    BIAS_HEADS: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    local_kvh = tl.program_id(1)
+    kvh = first_kv_head + local_kvh
+    req = tl.load(TILES + 2 * tile)
+    if req < 0:
+        return
+    q0 = tl.load(TILES + 2 * tile + 1)
+    q_start = tl.load(QSL + req)
+    q_len = tl.load(QSL + req + 1) - q_start
+    seq_len = tl.load(SEQ + req)
+    ctx = seq_len - q_len
+    TQ: tl.constexpr = BLOCK_M // G
+    rows = tl.arange(0, BLOCK_M)
+    tq = rows // G
+    hg = rows - tq * G
+    tok = q0 + tq
+    row_ok = (tq < TQ) & (tok < q_len)
+    head = kvh * G + hg
+    tglob = (q_start + tok).to(tl.int64)
+    qpos = ctx + tok
+    offs_d = tl.arange(0, D)
+    q = tl.load(Q + tglob[:, None] * stride_qt + head[:, None] * stride_qh + offs_d[None, :],
+                mask=row_ok[:, None], other=0.0)
+    sink_v = tl.load(SINK + tglob * stride_st + head, mask=row_ok, other=0.0).to(tl.float32)
+    m_i = sink_v * log2e
+    l_i = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
+    acc = tl.zeros([BLOCK_M, D], dtype=tl.float32)
+
+    last_tok = tl.minimum(q0 + TQ, q_len) - 1
+    k_end = ctx + last_tok + 1
+    k_begin = 0
+    if window > 0:
+        k_begin = tl.maximum(0, ctx + q0 - window + 1)
+    bt_row = BT + req.to(tl.int64) * stride_bt
+    offs_n = tl.arange(0, BLOCK_N)
+
+    # Phase 1: Far unmasked tiles (all keys have d >= E and d > 0) -> zero P loads, zero masks.
+    far_limit = ctx + q0 - E + 1
+    far_end = k_begin
+    if window == 0 and far_limit > k_begin:
+        n_far = (far_limit - k_begin) // BLOCK_N
+        far_end = k_begin + n_far * BLOCK_N
+
+    for k0 in range(k_begin, far_end, BLOCK_N):
+        kpos = k0 + offs_n
+        blk = tl.load(bt_row + kpos // PAGE).to(tl.int64)
+        base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
+        k = tl.load(base[:, None] + offs_d[None, :])
+        v = tl.load(base[:, None] + D + offs_d[None, :])
+        s = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * scale2
+        m_new = tl.maximum(m_i, tl.max(s, axis=1))
+        alpha = tl.math.exp2(m_i - m_new)
+        p = tl.math.exp2(s - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v, out_dtype=tl.float32)
+        m_i = m_new
+
+    # Phase 2: Near / causal tiles (d < E possible or causal boundary).
+    p_row = P + (tglob * BIAS_HEADS + local_kvh * G + hg) * E
+    for k0 in range(far_end, k_end, BLOCK_N):
+        kpos = k0 + offs_n
+        k_ok = kpos < k_end
+        blk = tl.load(bt_row + kpos // PAGE, mask=k_ok, other=0).to(tl.int64)
+        base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
+        k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
+        v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
+        s = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * scale2
+        d = qpos[:, None] - kpos[None, :]
+        vis = (d >= 0) & k_ok[None, :] & row_ok[:, None]
+        if window > 0:
+            vis = vis & (d < window)
+        in_e = vis & (d < E)
+        pb = tl.load(p_row[:, None] + d, mask=in_e, other=0.0).to(tl.float32)
+        s = tl.where(vis, s + pb, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(s, axis=1))
+        alpha = tl.math.exp2(m_i - m_new)
+        p = tl.math.exp2(s - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v, out_dtype=tl.float32)
+        m_i = m_new
+
+    out = acc / l_i[:, None]
+    tl.store(OUT + tglob[:, None] * stride_ot + head[:, None] * stride_oh + offs_d[None, :],
+             out, mask=row_ok[:, None])
+
+
+def _bias_fp16_log2e(bias: torch.Tensor) -> torch.Tensor:
+    table = getattr(bias, "_inkling_bias_fp16_log2e", None)
+    if table is None or table.device != bias.device:
+        table = (bias.float() * _LOG2E).half().contiguous()
+        try:
+            bias._inkling_bias_fp16_log2e = table
+        except AttributeError:
+            pass
+    return table
+
+
 BLOCK_M = 64
 BLOCK_N = 64
 # Prefill can require a 192 MiB relative-bias matrix. Splitting by KV head
@@ -258,6 +369,16 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
     G = H // Hkv
     if cache.dtype == torch.uint8:
         cache = cache.view(torch.float8_e4m3fn)
+    bt = md.block_table
+    decode = getattr(md, "tiles", None) is not None
+    width = getattr(md, 'verify_width', 1)
+    # Fast Blackwell G=3 FlashDecoding CUDA kernel (exact FP32 Q, zero P table, zero bias SGEMM)
+    if (decode and width == 1 and H == 24 and Hkv == 8 and D == 128 and extent == 1024
+            and cache.dtype == torch.bfloat16 and cache.shape[2] == 16 and q.is_cuda
+            and not getattr(md, "one_pass_decode", False) and not chima_verifier.active()
+            and os.getenv("KAILLM_INKLING_CUDA_ATTN_DECODE", "1") != "0"):
+        from .attn_cuda import flash_decode_g3
+        return flash_decode_g3(q, rel, sink, bias, cache, md, float(scale), window, extent)
     # queries, scores and probabilities in BF16 (an FP8 cache is widened exactly in the kernel);
     # KAILLM_INKLING_FP8_QUERIES=1 rounds them to E4M3 instead
     qdt = torch.bfloat16 if cache.dtype == torch.float8_e4m3fn and not FP8_QUERIES else cache.dtype
@@ -265,9 +386,6 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
     if q.dtype != qdt:
         q = q.to(qdt)
     out = torch.empty(T, H, D, dtype=torch.float32, device=q.device)
-    bt = md.block_table
-    decode = getattr(md, "tiles", None) is not None
-    width = getattr(md, 'verify_width', 1)
     serial_attention = decode or width > 1 and SPLITS > 1
     block_m = max(16, triton.next_power_of_2(G)) if serial_attention else BLOCK_M
     if serial_attention and SPLITS > 1 and not getattr(md, "one_pass_decode", False):
@@ -294,6 +412,29 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                                                       H=H, D=D, S=S, WIDTH=width, num_warps=4)
         return out
     tiles = tiles_for(md, G, T)
+    if (not decode and not serial_attention and cache.dtype == torch.bfloat16 and q.is_cuda
+            and not chima_verifier.active()
+            and os.getenv("KAILLM_INKLING_FAST_PREFILL_ATTN", "1") != "0"):
+        sink_c = sink if sink.stride(-1) == 1 else sink.contiguous()
+        bias_h = _bias_fp16_log2e(bias)
+        bytes_per_kv_head = max(1, T * G * extent * 2)
+        group = min(Hkv, max(1, PREFILL_BIAS_BYTES_FP16 // bytes_per_kv_head))
+        scale2 = float(scale) * _LOG2E
+        win_i = int(window or 0)
+        for first in range(0, Hkv, group):
+            count = min(group, Hkv - first)
+            qh = slice(first * G, (first + count) * G)
+            rel_h = rel[:, qh].half().reshape(T * count * G, -1)
+            P = torch.mm(rel_h, bias_h.t()).view(T, count * G, extent)
+            _rel_attn_fast_prefill[(tiles.shape[0], count)](
+                q, cache, bt, md.seq_lens, md.query_start_loc, tiles, P, sink_c, out,
+                q.stride(0), q.stride(1), cache.stride(0), cache.stride(1), cache.stride(2),
+                bt.stride(0), sink_c.stride(0), out.stride(0), out.stride(1),
+                scale2, _LOG2E, win_i, int(extent), first,
+                BIAS_HEADS=count * G, G=G, D=D, PAGE=cache.shape[2],
+                BLOCK_M=block_m, BLOCK_N=128, num_warps=8, num_stages=2)
+            del P
+        return out
     bytes_per_kv_head = max(1, T * G * (extent + 1) * 4)
     group = Hkv if decode else min(Hkv, max(1, PREFILL_BIAS_BYTES // bytes_per_kv_head))
     for first in range(0, Hkv, group):

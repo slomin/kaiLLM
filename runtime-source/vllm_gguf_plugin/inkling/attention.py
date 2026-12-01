@@ -244,6 +244,8 @@ def attend(cache_layer: InklingKVCache, q, k, v, rel, sink, bias, positions, sca
     run) the call attends within the batch as one sequence (the result is unused)."""
     md = cache_layer.metadata()
     if md is None:
+        if q.is_cuda and q.shape[0] > 512:
+            return torch.zeros_like(q)
         from .ref import attention
         pos = torch.arange(q.shape[0], device=q.device)
         return attention(q, k, v, rel, bias, sink, pos, pos, scale, window, extent).to(q.dtype)

@@ -17,13 +17,17 @@ class IndependentProjections(unittest.TestCase):
             self.assertFalse(ps.supported(run,'NVIDIA GeForce RTX 5080',1))
             self.assertFalse(ps.supported(run,gpu,2))
             model.model_weights='Inkling-2-Mini-UD-Q2_K_XL.gguf'
-            self.assertFalse(ps.supported(run,gpu,1))
+            self.assertTrue(ps.supported(run,gpu,1))
+            with patch.dict(ps.os.environ,{'KAILLM_INKLING_PROJ_STREAMS':'0'}):
+                self.assertFalse(ps.supported(run,gpu,1))
             model.model_weights='Inkling-2-Mini-IQ4_NL.gguf'
             run.scheduler_config.max_num_seqs=2
             self.assertTrue(ps.supported(run,gpu,1))
             run.scheduler_config.max_num_seqs=4
             self.assertTrue(ps.supported(run,gpu,1))
             run.scheduler_config.max_num_seqs=8
+            self.assertTrue(ps.supported(run,gpu,1))
+            run.scheduler_config.max_num_seqs=9
             self.assertFalse(ps.supported(run,gpu,1))
             run.scheduler_config.max_num_seqs=1;run.speculative_config=o()
             self.assertFalse(ps.supported(run,gpu,1))
@@ -34,7 +38,7 @@ class IndependentProjections(unittest.TestCase):
                                          hf_config=SimpleNamespace(model_type="inkling2_loop")),
             parallel_config=SimpleNamespace(world_size_across_dp=1),
             scheduler_config=SimpleNamespace(max_num_seqs=1), speculative_config=None)
-        qualified = {"NVIDIA GeForce RTX 5090": {1, 2, 4}, ps.PRO_6000: {1}, "NVIDIA GeForce RTX 3090": set(),
+        qualified = {"NVIDIA GeForce RTX 5090": {1, 2, 4, 8}, ps.PRO_6000: {1}, "NVIDIA GeForce RTX 3090": set(),
                      "NVIDIA GeForce RTX 5080": set(), "NVIDIA GeForce RTX 5070 Ti": set()}
         for card, sizes in qualified.items():
             for size in (1, 2, 4, 8):

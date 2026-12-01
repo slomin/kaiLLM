@@ -53,7 +53,18 @@ def build_cuda_library(source, contract, stem, architecture=None):
             return frozen
     nvcc = shutil.which("nvcc")
     if nvcc is None and os.getenv("CUDA_HOME"):
-        nvcc = str(Path(os.environ["CUDA_HOME"]) / "bin/nvcc")
+        cand = Path(os.environ["CUDA_HOME"]) / "bin/nvcc"
+        if cand.is_file():
+            nvcc = str(cand)
+    if nvcc is None:
+        import sys as _sys
+        for _cand in (
+            Path("/usr/local/cuda/bin/nvcc"),
+            *(Path(_p) / "nvidia/cu13/bin/nvcc" for _p in _sys.path if _p),
+        ):
+            if _cand.is_file():
+                nvcc = str(_cand)
+                break
     if nvcc is None or not Path(nvcc).is_file():
         raise RuntimeError("The opted-in YAQA CUDA backend requires nvcc")
     configured_cuda_home = os.getenv("CUDA_HOME")
