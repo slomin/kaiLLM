@@ -446,13 +446,20 @@ def _decode_tile(quant_type: int, routed_rows: int, device):
     return _DECODE_TILES_SM86[quant_type] if sm86_default("KAILLM_INKLING_GROUPED_DECODE_SM86", 1, device) else None
 
 
-def moe_dense(X, W, sorted_token_ids, expert_ids, row: int, top_k: int, tokens: int, scale=None, out_dtype=None):
-    """W [E, row, K] float or int8; scale [E] (per-expert multiplier, int8 ITQ prefill) -> [tokens * top_k, row]."""
-    out = torch.zeros((tokens * top_k, row), device=X.device, dtype=out_dtype or X.dtype)
-    sorted_token_ids = _pad_sorted(sorted_token_ids, expert_ids, BLOCK_M)
-    dense_moe_kernel[_grid(expert_ids, row, BLOCK_N)](
+def moe_dense(X, W, sorted_token_ids, expert_ids, row: int, top_k: int, tokens: int, scale=None, out_dtype=None,
+              out=None, block_m: int | None = None, block_n: int | None = None, num_stages: int | None = None):
+    """W [E, row, K] float or int8; scale [E] (per-expert multiplier, int8 ITQ prefill) -> [tokens * top_k, row].
+    out: an existing [tokens * top_k, row] output; only the rows routed to experts whose expert_ids entry is >= 0 are
+    written (expert-chunked calls share one output).  block_m: the M tile the routing was aligned to (default
+    BLOCK_M); block_n / num_stages: launch tile overrides (same arithmetic; defaults BLOCK_N / 2)."""
+    bm = block_m or BLOCK_M
+    bn = block_n or BLOCK_N
+    if out is None:
+        out = torch.zeros((tokens * top_k, row), device=X.device, dtype=out_dtype or X.dtype)
+    sorted_token_ids = _pad_sorted(sorted_token_ids, expert_ids, bm)
+    dense_moe_kernel[_grid(expert_ids, row, bn)](
         X, W, out, scale if scale is not None else out, sorted_token_ids, expert_ids.reshape(-1), tokens * top_k,
         top_k, row, X.shape[1], X.stride(0), X.stride(1), W.stride(0), W.stride(1), W.stride(2), out.stride(0),
-        out.stride(1), HAS_SCALE=scale is not None, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=64, num_warps=4,
-        num_stages=2)
+        out.stride(1), HAS_SCALE=scale is not None, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=64, num_warps=4,
+        num_stages=num_stages or 2)
     return out

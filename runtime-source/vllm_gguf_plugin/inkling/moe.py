@@ -10,6 +10,8 @@ Stage kernels on the GPU (no host synchronisation: tokens are grouped by expert 
     new_types.gemv_rows routed rows: one GEMV program row per routed row, no sorting; KAILLM_INKLING_GEMV_ROWS caps
     it, 0: off);
   * ITQ (itq-moe v1): inkling/itq_moe.py (decode GEMV per routed row, grouped prefill).
+  * prefill-size calls (iq_mmq.min_rows() routed rows and more) of IQ1_S / IQ1_M / IQ2_* and Q2_0 / Q1_0 / NVFP4
+    experts on sm_86: int8 tensor-core grouped GEMMs of Q8_1 activations (triton/fused_moe/iq_mmq.py).
 CPU (tests): dequantized weight x activations per selected expert.
 """
 
@@ -234,6 +236,10 @@ class ExpertStage:
         if kind in ("float", "new"):
             from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
             from ..triton.fused_moe import new_types as N
+            if kind == "new" and T * k >= 64:
+                from ..triton.fused_moe import iq_mmq as Q
+                if self.type in Q.nt_types() and Q.nt_enabled(x.device) and T * k >= Q.min_rows():
+                    return self._run_nt_mmq(x, ids, shared)
             if kind == "new" and self.type in N.GEMV_TYPES and T * k <= min(GEMV_ROWS, N.gemv_rows(self.type)):
                 xin = x if x.dtype in (torch.bfloat16, torch.float16) else x.to(torch.bfloat16)
                 return N.moe_new_type_gemv(xin.contiguous(), self.data, ids.reshape(-1).to(torch.int32).contiguous(),
@@ -255,6 +261,15 @@ class ExpertStage:
                                    out_dtype=torch.float32)
             return N.moe_new_type(xin, self.data, sorted_ids, expert_ids, n_post, self.type, self.rows,
                                   k if shared else 1, xin.shape[0], out_dtype=torch.float32, block_m=block_m)
+        if kind == "mmvq" and T * k >= 64:
+            from ..quantization.utils import MMQ_QUANT_TYPES
+            if self.type not in MMQ_QUANT_TYPES and self.cols % 256 == 0:
+                from ..triton.fused_moe import iq_mmq as Q
+                path = Q.iq_path(self.type, T * k, x.device)
+                if path == "i8w":
+                    return self._run_iq_i8w(x, ids, shared)
+                if path == "mmq":
+                    return self._run_iq_mmq(x, ids, shared)
         if kind == "mmvq":
             ids32 = ids.to(torch.int32).contiguous()            # the CUDA kernels read int32 expert ids
             if ((self.pro_dondon_prefill is not None or self.pro_dondon_routes)
@@ -283,6 +298,59 @@ class ExpertStage:
             rows_in = xin[sel // k] if shared else xin[sel]
             out[sel] = rows_in @ self.dense(e, torch.float32).t()
         return out
+
+    def _run_iq_mmq(self, x: torch.Tensor, ids: torch.Tensor, shared: bool) -> torch.Tensor:
+        """KAILLM_INKLING_IQ_MMQ (default on sm_86): int8 tensor-core grouped GEMM of Q8_1 activations with the IQ
+        codes decoded in the K loop (triton/fused_moe/iq_mmq.py; llama.cpp's MMQ products), no BF16 workspace."""
+        from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+        from ..triton.fused_moe import iq_mmq as Q
+        T, k = ids.shape
+        bm, bn, st, nw = Q.tile(self.type, T * k)
+        route = (ids if shared else ids.reshape(-1, 1)).to(torch.int32)
+        sorted_ids, expert_ids, _ = moe_align_block_size(route, bm, self.E)
+        q, s = Q.quantize_q8(x)
+        out = torch.empty(T * k, self.rows, dtype=torch.float32, device=x.device)    # every routed row written
+        return Q.iq_mmq(q, s, self.data, sorted_ids, expert_ids, self.type, self.rows, k if shared else 1,
+                        x.shape[0], out=out, block_m=bm, block_n=bn, num_stages=st, num_warps=nw)
+
+    def _run_iq_i8w(self, x: torch.Tensor, ids: torch.Tensor, shared: bool) -> torch.Tensor:
+        """KAILLM_INKLING_IQ_I8W (default on sm_86 above iq_mmq.max_rows()): the IQ experts decoded to exact int8 codes
+        + float32 scales (ops.ggml_iq_codes, I8W_CHUNK experts at a time) and multiplied with Q8_1 activations on int8
+        tensor cores (triton/fused_moe/iq_mmq.py i8w_moe_gemm; iq_mmq's products)."""
+        from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+        from .. import ops
+        from ..triton.fused_moe import iq_mmq as Q
+        T, k = ids.shape
+        bm, bn, st, nw = Q.i8w_tile(T * k, self.type)
+        route = (ids if shared else ids.reshape(-1, 1)).to(torch.int32)
+        sorted_ids, expert_ids, _ = moe_align_block_size(route, bm, self.E)
+        q, s = Q.quantize_q8(x)
+        out = torch.empty(T * k, self.rows, dtype=torch.float32, device=x.device)    # every routed row written once
+        ch = max(1, min(Q.I8W_CHUNK, self.E))
+        for c0 in range(0, self.E, ch):
+            c1 = min(self.E, c0 + ch)
+            n = c1 - c0
+            codes, scales = ops.ggml_iq_codes(self.data[c0:c1].reshape(n * self.rows, -1), self.type, n * self.rows,
+                                              self.cols)
+            ec = torch.where((expert_ids >= c0) & (expert_ids < c1), expert_ids - c0, torch.full_like(expert_ids, -1))
+            Q.i8w_moe_gemm(q, s, codes.view(n, self.rows, self.cols), scales.view(n, self.rows, -1), sorted_ids, ec,
+                           self.rows, k if shared else 1, x.shape[0], out, block_m=bm, block_n=bn, num_stages=st,
+                           num_warps=nw)
+        return out
+
+    def _run_nt_mmq(self, x: torch.Tensor, ids: torch.Tensor, shared: bool) -> torch.Tensor:
+        """KAILLM_INKLING_NT_MMQ (default on sm_86): Q2_0 / Q1_0 / NVFP4 experts x Q8_1 activations on int8 tensor
+        cores (triton/fused_moe/iq_mmq.py nt_mmq), the activation codes stored in the weights' code order."""
+        from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+        from ..triton.fused_moe import iq_mmq as Q
+        T, k = ids.shape
+        bm, bn, st, nw = Q.tile(self.type, T * k)
+        route = (ids if shared else ids.reshape(-1, 1)).to(torch.int32)
+        sorted_ids, expert_ids, _ = moe_align_block_size(route, bm, self.E)
+        q, s = Q.quantize_q8(x, Q.NT_PERM[self.type])
+        out = torch.empty(T * k, self.rows, dtype=torch.float32, device=x.device)    # every routed row written
+        return Q.nt_mmq(q, s, self.data, sorted_ids, expert_ids, self.type, self.rows, k if shared else 1,
+                        x.shape[0], out=out, block_m=bm, block_n=bn, num_stages=st, num_warps=nw)
 
 
 def _stream_experts() -> bool:
