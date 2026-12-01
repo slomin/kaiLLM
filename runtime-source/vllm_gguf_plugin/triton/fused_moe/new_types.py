@@ -382,6 +382,21 @@ def moe_block_m() -> int:
     return BLOCK_M
 
 
+_ARCH_DEFAULTS: dict = {}
+
+
+def sm86_default(name: str, value: int, device) -> int:
+    """An integer setting measured on sm_86 (RTX 30x0 / A40): the environment variable when set, else `value` on sm_86
+    and 0 (the earlier behaviour) on other GPUs until they are measured."""
+    env = os.environ.get(name)
+    if env is not None:
+        return int(env)
+    key = (name, str(device))
+    if key not in _ARCH_DEFAULTS:
+        _ARCH_DEFAULTS[key] = value if torch.cuda.get_device_capability(device) == (8, 6) else 0
+    return _ARCH_DEFAULTS[key]
+
+
 def _grid(expert_ids, row, block_n):
     return (expert_ids.shape[0], triton.cdiv(row, block_n))
 
@@ -406,20 +421,45 @@ def moe_new_type(X, W, sorted_token_ids, expert_ids, num_tokens_post_padded, qua
         raise ValueError(f"expert width {num_k_blocks * qk} != activation width {X.shape[1]}")
     out = torch.zeros((tokens * top_k, row), device=X.device, dtype=out_dtype or X.dtype)
     sorted_token_ids = _pad_sorted(sorted_token_ids, expert_ids, block_m)
-    kernel[_grid(expert_ids, row, BLOCK_N)](
+    bn, nw = BLOCK_N, 4
+    tile = _decode_tile(quant_type, tokens * top_k, X.device) if block_m == BLOCK_M else None
+    if tile is not None:
+        bn, bkb, nw = tile
+    kernel[_grid(expert_ids, row, bn)](
         X, W, out, sorted_token_ids, expert_ids.reshape(-1), num_tokens_post_padded, tokens * top_k, top_k, row,
         num_k_blocks, X.stride(0), X.stride(1), W.stride(0), W.stride(1), W.stride(2), out.stride(0), out.stride(1),
-        BLOCK_M=block_m, BLOCK_N=BLOCK_N, BLOCK_K_BLOCKS=bkb, num_warps=4, num_stages=2)
+        BLOCK_M=block_m, BLOCK_N=bn, BLOCK_K_BLOCKS=bkb, num_warps=nw, num_stages=2)
     return out
 
 
-def moe_dense(X, W, sorted_token_ids, expert_ids, row: int, top_k: int, tokens: int, scale=None, out_dtype=None):
-    """W [E, row, K] float or int8; scale [E] (per-expert multiplier, int8 ITQ prefill) -> [tokens * top_k, row]."""
-    out = torch.zeros((tokens * top_k, row), device=X.device, dtype=out_dtype or X.dtype)
-    sorted_token_ids = _pad_sorted(sorted_token_ids, expert_ids, BLOCK_M)
-    dense_moe_kernel[_grid(expert_ids, row, BLOCK_N)](
+# Decode-size grouped calls on sm_86 (RTX 3060 sweep in CUDA graphs, outputs bit-identical): Q1_0 (no GEMV) with a
+# 32-wide N tile, 2 K blocks per step and 2 warps: 8 / 64 / 128 routed rows 203 / 1,055 / 1,817 -> 114 / 646 / 1,109 us.
+# KAILLM_INKLING_GROUPED_DECODE_TILES=0: the default launch everywhere.
+_DECODE_TILES_SM86 = {41: (32, 2, 2)}
+_DECODE_TILE_ROWS = 128
+_DECODE_TILES_ON = os.environ.get("KAILLM_INKLING_GROUPED_DECODE_TILES", "1") != "0"
+
+
+def _decode_tile(quant_type: int, routed_rows: int, device):
+    if not _DECODE_TILES_ON or routed_rows > _DECODE_TILE_ROWS or quant_type not in _DECODE_TILES_SM86:
+        return None
+    return _DECODE_TILES_SM86[quant_type] if sm86_default("KAILLM_INKLING_GROUPED_DECODE_SM86", 1, device) else None
+
+
+def moe_dense(X, W, sorted_token_ids, expert_ids, row: int, top_k: int, tokens: int, scale=None, out_dtype=None,
+              out=None, block_m: int | None = None, block_n: int | None = None, num_stages: int | None = None):
+    """W [E, row, K] float or int8; scale [E] (per-expert multiplier, int8 ITQ prefill) -> [tokens * top_k, row].
+    out: an existing [tokens * top_k, row] output; only the rows routed to experts whose expert_ids entry is >= 0 are
+    written (expert-chunked calls share one output).  block_m: the M tile the routing was aligned to (default
+    BLOCK_M); block_n / num_stages: launch tile overrides (same arithmetic; defaults BLOCK_N / 2)."""
+    bm = block_m or BLOCK_M
+    bn = block_n or BLOCK_N
+    if out is None:
+        out = torch.zeros((tokens * top_k, row), device=X.device, dtype=out_dtype or X.dtype)
+    sorted_token_ids = _pad_sorted(sorted_token_ids, expert_ids, bm)
+    dense_moe_kernel[_grid(expert_ids, row, bn)](
         X, W, out, scale if scale is not None else out, sorted_token_ids, expert_ids.reshape(-1), tokens * top_k,
         top_k, row, X.shape[1], X.stride(0), X.stride(1), W.stride(0), W.stride(1), W.stride(2), out.stride(0),
-        out.stride(1), HAS_SCALE=scale is not None, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=64, num_warps=4,
-        num_stages=2)
+        out.stride(1), HAS_SCALE=scale is not None, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=64, num_warps=4,
+        num_stages=num_stages or 2)
     return out

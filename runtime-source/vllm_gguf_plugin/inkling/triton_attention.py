@@ -26,11 +26,24 @@ from . import blackwell
 
 
 @triton.jit
+def _e4m3_soft(b):
+    """E4M3FN cache bytes (uint8) -> float32, bit for bit torch's float8_e4m3fn -> float32 cast (all 256 codes,
+    checked exhaustively): sign / exponent / mantissa placed into an F16 (E4M3 subnormals land on F16 subnormals),
+    times 2^8; the NaN codes S.1111.111 -> the float32 NaN (sign << 31) | 0x7FF00000.  For GPUs whose Triton has no
+    fp8e4nv (sm < 8.9, e.g. the RTX 3060); the kernels' BF16 operands are then the hardware conversion's."""
+    x = b.to(tl.int32)
+    bits = ((x & 0x80) << 8) | ((x & 0x7F) << 7)
+    val = bits.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32) * 256.0
+    nan = (((x & 0x80) << 24) | 0x7FF00000).to(tl.float32, bitcast=True)
+    return tl.where((x & 0x7F) == 0x7F, nan, val)
+
+
+@triton.jit
 def _rel_attn_kernel(Q, CACHE, BT, SEQ, QSL, TILES, P, OUT,
                      stride_qt, stride_qh, stride_cb, stride_ch, stride_cn, stride_bt, stride_ot, stride_oh,
                      scale, window, E, first_kv_head,
                      BIAS_HEADS: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
-                     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+                     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FP8_SOFT: tl.constexpr = False):
     tile = tl.program_id(0)
     local_kvh = tl.program_id(1)
     kvh = first_kv_head + local_kvh
@@ -72,6 +85,9 @@ def _rel_attn_kernel(Q, CACHE, BT, SEQ, QSL, TILES, P, OUT,
         base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
+        if FP8_SOFT:                                       # uint8 E4M3 bytes: widened in software
+            k = _e4m3_soft(k)
+            v = _e4m3_soft(v)
         s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale       # FP8 K widened exactly
         d = qpos[:, None] - kpos[None, :]
         vis = (d >= 0) & k_ok[None, :] & row_ok[:, None]
@@ -96,7 +112,8 @@ def _rel_attn_split_kernel(Q, CACHE, BT, SEQ, QSL, P, ML, ACC,
                            stride_qt, stride_qh, stride_cb, stride_ch, stride_cn, stride_bt,
                            scale, window, E,
                            H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr, S: tl.constexpr,
-                           BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, WIDTH: tl.constexpr = 1):
+                           BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, WIDTH: tl.constexpr = 1,
+                           FP8_SOFT: tl.constexpr = False):
     """Decode (one query token per request, 0 for padding): keys of request pid0 / KV head pid1 split in S chunks;
     chunk pid2 writes its unnormalised softmax state (m, l, acc) for the G heads; the sink enters in the reduce."""
     req = tl.program_id(0) // WIDTH
@@ -142,6 +159,9 @@ def _rel_attn_split_kernel(Q, CACHE, BT, SEQ, QSL, P, ML, ACC,
         base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
+        if FP8_SOFT:                                       # uint8 E4M3 bytes: widened in software
+            k = _e4m3_soft(k)
+            v = _e4m3_soft(v)
         s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale
         d = ctx - kpos
         vis = (d >= 0) & k_ok
@@ -313,6 +333,20 @@ PREFILL_BIAS_BYTES = 64 << 20
 SPLITS = int(os.environ.get("KAILLM_INKLING_SPLITS", "16"))
 SPARK_VERIFY_ROW_BIAS = os.environ.get("KAILLM_SPARK_DSPARK5_ROW_BIAS") == "1"
 FP8_QUERIES = os.environ.get("KAILLM_INKLING_FP8_QUERIES") == "1"
+# FP8 E4M3 caches: Triton's fp8e4nv needs sm >= 8.9; below it (sm_80 / sm_86) the kernels read the cache bytes as uint8
+# and widen them in software (_e4m3_soft, the same values).  KAILLM_INKLING_FP8_SOFT=1 forces that path on any GPU
+# (A / B checks against the hardware conversion), 0 never uses it.
+_FP8_SOFT_ENV = os.environ.get("KAILLM_INKLING_FP8_SOFT", "auto")
+_FP8_SOFT: dict = {}
+
+
+def fp8_soft(device) -> bool:
+    if _FP8_SOFT_ENV in ("0", "1"):
+        return _FP8_SOFT_ENV == "1"
+    key = str(device)
+    if key not in _FP8_SOFT:
+        _FP8_SOFT[key] = torch.cuda.get_device_capability(device) < (8, 9)
+    return _FP8_SOFT[key]
 
 
 def tiles_for(md, G: int, tokens: int):
@@ -367,8 +401,10 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
     T, H, D = q.shape
     Hkv = cache.shape[1]
     G = H // Hkv
-    if cache.dtype == torch.uint8:
-        cache = cache.view(torch.float8_e4m3fn)
+    fp8 = cache.dtype in (torch.uint8, torch.float8_e4m3fn)
+    soft = fp8 and fp8_soft(q.device)
+    if fp8:
+        cache = cache.view(torch.uint8 if soft else torch.float8_e4m3fn)
     if (blackwell.enabled(q) and getattr(md, "tiles", None) is not None and getattr(md, "verify_width", 1) == 1
             and H == 24 and Hkv == 8 and D == 128 and extent == 1024
             and cache.dtype == torch.bfloat16 and cache.shape[2] == 16
@@ -379,7 +415,9 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
         return flash_decode_g3(q, rel, sink, bias, cache, md, float(scale), window, extent)
     # queries, scores and probabilities in BF16 (an FP8 cache is widened exactly in the kernel);
     # KAILLM_INKLING_FP8_QUERIES=1 rounds them to E4M3 instead
-    qdt = torch.bfloat16 if cache.dtype == torch.float8_e4m3fn and not FP8_QUERIES else cache.dtype
+    if soft and FP8_QUERIES:
+        raise ValueError("KAILLM_INKLING_FP8_QUERIES=1 needs Triton's fp8e4nv (sm >= 8.9)")
+    qdt = torch.bfloat16 if fp8 and not FP8_QUERIES else (torch.float8_e4m3fn if fp8 else cache.dtype)
     q = q.contiguous()
     if q.dtype != qdt:
         q = q.to(qdt)
@@ -408,7 +446,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
             q.stride(0), q.stride(1), cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
             float(scale), int(window or 0), int(extent),
             H=H, G=G, D=D, PAGE=cache.shape[2], S=S, BLOCK_M=block_m, BLOCK_N=BLOCK_N, WIDTH=width,
-            num_warps=4, num_stages=2)
+            FP8_SOFT=soft, num_warps=4, num_stages=2)
         _rel_attn_split_reduce[(requests * width, H)](ml, acc, md.query_start_loc, out, out.stride(0), out.stride(1),
                                                       H=H, D=D, S=S, WIDTH=width, num_warps=4)
         return out
@@ -447,6 +485,6 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
             q.stride(0), q.stride(1), cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
             out.stride(0), out.stride(1), float(scale), int(window or 0), int(extent), first,
             BIAS_HEADS=count * G, G=G, D=D, PAGE=cache.shape[2], BLOCK_M=block_m, BLOCK_N=BLOCK_N,
-            num_warps=4, num_stages=2)
+            FP8_SOFT=soft, num_warps=4, num_stages=2)
         del P  # The next GEMM can reuse this group's workspace on the same CUDA stream.
     return out

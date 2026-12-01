@@ -190,6 +190,20 @@ def ggml_dequantize(
     return ggml_dequantize_triton(W, quant_type, m, n, dtype)
 
 
+def ggml_iq_codes(W: torch.Tensor, quant_type: int, m: int, n: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Exact int8 codes [m, n] and float32 sub-block scales [m, n / group] of IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S
+    rows (csrc/gguf/dequantize_codes.cuh; group 32 for IQ1_S / IQ2_XXS, 16 for the others): code * scale ==
+    ggml_dequantize's float value.  None when the build lacks the op or the type has no codes."""
+    namespace = getattr(torch.ops, "_C_gguf", None)
+    group = {16: 32, 19: 32, 17: 16, 22: 16, 29: 16}.get(int(quant_type))
+    if namespace is None or not hasattr(namespace, "ggml_iq_codes") or group is None:
+        return None
+    buf = namespace.ggml_iq_codes(W, quant_type, m, n)
+    codes = buf[:m * n].view(torch.int8).view(m, n)
+    scales = buf[m * n:].view(torch.float32).view(m, n // group)
+    return codes, scales
+
+
 def ggml_mul_mat_vec_a8(
     W: torch.Tensor,
     X: torch.Tensor,

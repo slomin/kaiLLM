@@ -16,6 +16,7 @@
 #include "mmq.cuh"
 #include "moe.cuh"
 #include "moe_vec.cuh"
+#include "dequantize_codes.cuh"
 
 using torch::headeronly::ScalarType;
 using torch::stable::Tensor;
@@ -99,6 +100,21 @@ Tensor ggml_dequantize(Tensor W,  // quant weight
   });
 
   return DW;
+}
+
+// int8 codes + float32 sub-block scales of IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S weights (dequantize_codes.cuh):
+// one uint8 buffer, the m x n codes then the m x (n / group) scales (group 32 or 16 values).  Other types: an empty
+// tensor (the caller checks).
+Tensor ggml_iq_codes(Tensor W, int64_t type, int64_t m, int64_t n) {
+  const int group = ggml_iq_codes_group(type);
+  const int32_t device_idx = W.get_device_index();
+  const DeviceGuard device_guard(device_idx);
+  if (group == 0) return torch::stable::new_empty(W, {0}, ScalarType::Byte);
+  Tensor B = torch::stable::new_empty(W, {m * n + m * (n / group) * 4}, ScalarType::Byte);
+  cudaStream_t stream = get_current_cuda_stream(device_idx);
+  int8_t* cc = (int8_t*)B.data_ptr();
+  ggml_iq_codes_cuda(type, W.data_ptr(), cc, (float*)(cc + m * n), m * n, stream);
+  return B;
 }
 
 Tensor ggml_mul_mat_vec_a8(Tensor W,  // quant weight

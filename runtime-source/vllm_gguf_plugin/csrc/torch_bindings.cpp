@@ -10,6 +10,7 @@ using torch::stable::Tensor;
 
 Tensor ggml_dequantize(Tensor W, int64_t type, int64_t m, int64_t n,
                        std::optional<ScalarType> dtype);
+Tensor ggml_iq_codes(Tensor W, int64_t type, int64_t m, int64_t n);
 Tensor ggml_mul_mat_vec_a8(Tensor W, Tensor X, int64_t type, int64_t row);
 Tensor ggml_mul_mat_a8(Tensor W, Tensor X, int64_t type, int64_t row);
 Tensor ggml_moe_a8(Tensor X, Tensor W, Tensor sorted_token_ids,
@@ -23,6 +24,7 @@ STABLE_TORCH_LIBRARY(_C_gguf, ops) {
   ops.def(
       "ggml_dequantize(Tensor W, int type, SymInt m, SymInt n, ScalarType? "
       "dtype) -> Tensor");
+  ops.def("ggml_iq_codes(Tensor W, int type, SymInt m, SymInt n) -> Tensor");
   ops.def(
       "ggml_mul_mat_vec_a8(Tensor W, Tensor X, int type, SymInt row) "
       "-> Tensor");
@@ -42,6 +44,7 @@ STABLE_TORCH_LIBRARY(_C_gguf, ops) {
 
 STABLE_TORCH_LIBRARY_IMPL(_C_gguf, CUDA, ops) {
   ops.impl("ggml_dequantize", TORCH_BOX(&ggml_dequantize));
+  ops.impl("ggml_iq_codes", TORCH_BOX(&ggml_iq_codes));
   ops.impl("ggml_mul_mat_vec_a8", TORCH_BOX(&ggml_mul_mat_vec_a8));
   ops.impl("ggml_mul_mat_a8", TORCH_BOX(&ggml_mul_mat_a8));
   ops.impl("ggml_moe_a8", TORCH_BOX(&ggml_moe_a8));
