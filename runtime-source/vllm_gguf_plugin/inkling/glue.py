@@ -135,7 +135,9 @@ def _fn(name: str, x: torch.Tensor):
         import torch._dynamo
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
         torch._dynamo.config.accumulated_cache_size_limit = max(torch._dynamo.config.accumulated_cache_size_limit, 512)
-        f = _COMPILED[name] = torch.compile(_REF[name], dynamic=True, fullgraph=True)
+        # deterministic: Inductor keeps one reduction config per kernel instead of timing several on the device, so
+        # the glue's reductions (RMS / clip norms) sum in the same order on every machine and cache
+        f = _COMPILED[name] = torch.compile(_REF[name], dynamic=True, fullgraph=True, options={"deterministic": True, "triton.autotune_pointwise": False})
     return f
 
 
