@@ -26,6 +26,16 @@ import torch
 DECODE_ROWS = int(os.getenv("KAILLM_ITQ_MOE_DECODE_ROWS", "512"))
 # decode GEMV: every format of a tensor in one launch (0: one launch per format code present, the earlier path)
 ONE_LAUNCH = os.getenv("KAILLM_ITQ_MOE_ONE_LAUNCH", "1") == "1"
+# the stage epilogues' scale gathers / multiplies (and the hybrid NVFP4 merge) as one compiled glue kernel each
+# (inkling/glue.py, KAILLM_INKLING_COMPILE; bitwise equal to the eager ops): KAILLM_ITQ_GLUE=1 / 0, default on sm_86
+# (RTX 3060, chimachima 6.5 GB: decode B1 47.8 -> 48.9 tok/s, prefill 2,048 tokens 727 -> 806; card set bit-identical)
+
+
+def _itq_glue(device) -> bool:
+    from ..triton.fused_moe.new_types import sm86_default
+    return sm86_default("KAILLM_ITQ_GLUE", 1, device) > 0
+
+
 # prefill grouped GEMM tiles (see _run_prefill): routed rows from which the large tiles are used (RTX 3060, chimachima
 # 6.5 GB: prefill 2,048 tokens 690 -> 727 tok/s, 512 level; card set bit-identical); 0: off
 PREFILL_TILE_ROWS = 4096          # sm_86 default (KAILLM_ITQ_PREFILL_TILE_ROWS overrides; other GPUs: 0 until measured)
@@ -167,12 +177,16 @@ class ITQExpertStage:
         stream = torch.cuda.current_stream(y.device).cuda_stream
         _check(lib.itq_post(y.data_ptr(), self.sv.data_ptr(), None, None, out.data_ptr(), R, self.m, self.m, self.m,
                             self.block_out, stream), "post")
+        ps = self.pass_scale[pass_index] if self.pass_scale is not None and pass_index is not None else None
+        if _itq_glue(y.device):          # one compiled kernel (glue.itq_scales: the same ops in the same order)
+            from . import glue as G
+            return G.itq_scales(out, self.pos, ps, ids.reshape(-1))
         res = out.float()
         flat = ids.reshape(-1)
         if self.pos is not None:
             res = res * self.pos[flat]
-        if self.pass_scale is not None and pass_index is not None:
-            res = res * self.pass_scale[pass_index][flat]
+        if ps is not None:
+            res = res * ps[flat]
         return res
 
     def _run_decode(self, x, ids, shared, pass_index):
@@ -276,11 +290,15 @@ class ITQExpertStage:
             y_itq = self._run_prefill(x, ids_itq, shared, pass_index)
         y_nv = self._run_nvfp4(x, ids, shared)
         flat = ids.reshape(-1).long()
+        ps = self.pass_scale[pass_index] if self.pass_scale is not None and pass_index is not None else None
+        if _itq_glue(x.device):          # one compiled kernel (glue.hybrid_merge: the same ops in the same order)
+            from . import glue as G
+            return G.hybrid_merge(y_itq, y_nv, self.wscale, self.pos, ps, flat, is_nv)
         y_nv = y_nv * self.wscale[flat][:, None]
         if self.pos is not None:
             y_nv = y_nv * self.pos[flat]
-        if self.pass_scale is not None and pass_index is not None:
-            y_nv = y_nv * self.pass_scale[pass_index][flat]
+        if ps is not None:
+            y_nv = y_nv * ps[flat]
         return torch.where(is_nv.reshape(-1, 1), y_nv, y_itq)
 
     def _run_nvfp4(self, x, ids, shared):

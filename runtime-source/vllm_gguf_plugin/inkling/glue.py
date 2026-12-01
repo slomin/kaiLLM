@@ -120,9 +120,32 @@ def _combine(y, weights, scale, ids, out_dtype: torch.dtype):
     return y.sum(1).to(out_dtype)
 
 
+def _itq_scales(out, pos, ps, flat):
+    """ITQ stage epilogue (itq_moe.ITQExpertStage._finish): the post-rotation BF16 rows [R, m] widened, x
+    post_output_scale[e], x pass_output_scale[p][e] (None: skipped); the eager ops' order."""
+    res = out.float()
+    if pos is not None:
+        res = res * pos[flat]
+    if ps is not None:
+        res = res * ps[flat]
+    return res
+
+
+def _hybrid_merge(y_itq, y_nv, wscale, pos, ps, flat, is_nv):
+    """Hybrid itq-moe stages (_run_hybrid): NVFP4 rows x wscale[e], x post_output_scale[e], x pass_output_scale[p][e],
+    merged with the ITQ rows; the eager ops' order."""
+    y = y_nv * wscale[flat][:, None]
+    if pos is not None:
+        y = y * pos[flat]
+    if ps is not None:
+        y = y * ps[flat]
+    return torch.where(is_nv.reshape(-1, 1), y, y_itq)
+
+
 _REF = {"mix": R.mix, "control": R.control, "rms": R.rms, "rms_to": _rms_to, "rms_pair": _rms_pair, "router_tail": _router_tail,
         "clip_rows": R.clip_rows, "route": _route, "route_gpu": _route_gpu, "post_projection": _post_projection,
-        "gate_attn": _gate_attn, "gate_up_epilogue": _gate_up_epilogue, "combine": _combine}
+        "gate_attn": _gate_attn, "gate_up_epilogue": _gate_up_epilogue, "combine": _combine,
+        "itq_scales": _itq_scales, "hybrid_merge": _hybrid_merge}
 _COMPILED: dict = {}
 
 
@@ -248,3 +271,11 @@ def combine(y, weights, scale, ids, out_dtype):
         result = combine_fma4(y, weights, scale, ids)
         return result
     return _fn("combine", y)(y, weights, scale, ids, out_dtype)
+
+
+def itq_scales(out, pos, ps, flat):
+    return _fn("itq_scales", out)(out, pos, ps, flat)
+
+
+def hybrid_merge(y_itq, y_nv, wscale, pos, ps, flat, is_nv):
+    return _fn("hybrid_merge", y_nv)(y_itq, y_nv, wscale, pos, ps, flat, is_nv)
