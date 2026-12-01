@@ -41,6 +41,10 @@ MIX_MAX_T = int(os.environ.get("KAILLM_INKLING_MIX_MAX_T", "64"))
 # functions kept eager up to a token count where the compiled kernel measured slower (name:T,...; e.g. gate_attn:1)
 EAGER_MAX_T = {k: int(v) for k, v in (item.split(":") for item in
                                          os.environ.get("KAILLM_INKLING_EAGER_MAX_T", "").split(",") if item)}
+# the MoE combine runs its eager ops at every size unless KAILLM_INKLING_EAGER_MAX_T names it (combine:0 compiles it):
+# compiled with deterministic=True, Inductor's fixed config for its k-slot sum (XBLOCK=2, R0_BLOCK=8, 2 warps) took
+# 1.2 ms per call at 512 tokens on the RTX 3060, 7-9 % of the prefill (autotuned: 0.14 ms, but not reproducible)
+EAGER_MAX_T.setdefault("combine", 1 << 62)
 
 
 def _post_projection(q, k, v, rel, q_clip, rel_clip, tau, qk_clip: float, rel_clip_thr: float, eps: float,

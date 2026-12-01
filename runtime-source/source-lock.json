@@ -518,7 +518,7 @@
     "vllm_gguf_plugin/inkling/attention.py": "175ac7a1cd3000fc5db9647a7aeb5ce09798f772ade30329a86694ba6035627c",
     "vllm_gguf_plugin/inkling/conv.py": "d330c80eb5d8851009a420a3f09e2b113f7f4e148f543e0ce82dd2dc462e6128",
     "vllm_gguf_plugin/inkling/ggml_types.py": "26f839357103a076537c1437c280c8b0e64fd04ca1f8d3b277ab4ec7e26aa858",
-    "vllm_gguf_plugin/inkling/glue.py": "23f56268f84932309179043833202bf35de215c77dc0ec7339f06258d9b35f0f",
+    "vllm_gguf_plugin/inkling/glue.py": "5daf6c4c22930de85d91de0d226552b8689e52c986477513aafe32ec5a8a826a",
     "vllm_gguf_plugin/inkling/itq_moe.py": "84a9efc967620fb56b0ba512de50aaef97457d90cc8554d7be9027d477a005b3",
     "vllm_gguf_plugin/inkling/loading.py": "51dd42201d9071a59d0c8c8d336def76ba6a021d40d991ab60f417d587c76586",
     "vllm_gguf_plugin/inkling/moe.py": "d517ff1a632d708d67c18e5be4f509e48aa3641c76ac8645364574221c0ffb20",
