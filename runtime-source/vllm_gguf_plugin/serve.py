@@ -64,6 +64,12 @@ def parser():
         help="comma-separated layer indices or attention types kept at the model dtype (e.g. sliding_window)",
     )
     result.add_argument(
+        "--inkling-kv-mode", choices=("per_loop", "last_loop", "global_only"),
+        help="Inkling 2 KV cache of the loop layers: per_loop (default, as trained), last_loop (one KV cache per loop "
+             "layer, shared by its passes) or global_only (shared on the global-attention loop layers only); "
+             "last_loop and global_only change outputs (docs/inkling-kv-modes.md)",
+    )
+    result.add_argument(
         "--extra-vllm-args", metavar="JSON",
         help='raw vLLM arguments appended to the command, as a JSON list (e.g. ["--reasoning-parser", "qwen3"])',
     )
@@ -289,6 +295,11 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         environment["CUDA_VISIBLE_DEVICES"] = args.device
     if args.cpu_cache_dir is not None:
         environment["VLLM_GGUF_YAQA_PREFILL_CPU_CACHE_DIR"] = args.cpu_cache_dir
+    kv_mode = getattr(args, "inkling_kv_mode", None)
+    if kv_mode is not None:
+        if family.get("architecture") not in ("inkling2_loop", "inkling2"):
+            raise ValueError("--inkling-kv-mode requires an Inkling 2 GGUF")
+        environment["KAILLM_INKLING_KV_MODE"] = kv_mode
     return {
         "command": command, "environment": environment,
         "num_speculative_tokens": tokens, "capture_sizes": captures,

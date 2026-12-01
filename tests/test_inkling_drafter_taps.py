@@ -30,6 +30,8 @@ class InklingDrafterTapTest(unittest.TestCase):
         taps = (5, 23, 41, 48)
         model = SimpleNamespace(config=config, layers=[Layer(i) for i in range(config.num_hidden_layers)],
                                 slots=[SimpleNamespace(attn=None, conv=None) for _ in range(config.num_slots)],
+                                kv_slots={(il, p): config.kv_slot(il, p) for il in range(config.num_hidden_layers)
+                                          for p in range(config.loop_count)},
                                 aux_hidden_state_layers=taps, embed_norm=torch.ones(4), norm=torch.ones(4),
                                 output_res_query=torch.ones(1, 4), model_dtype=torch.float32)
         x = torch.tensor([[1., 2., -3., -1.], [-.3, .1, .6, -.7]])

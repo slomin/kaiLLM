@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Inkling 2 attention for kaiLLM: one paged KV cache per layer visit (48 cache slots for 24 physical layers),
-relative-position bias + per-query sink (llama.cpp semantics, see ref.attention), sliding window on the SWA layers.
+"""Inkling 2 attention for kaiLLM: one paged KV cache per layer visit (48 cache slots for 24 physical layers; fewer
+with recurrent_kv_cache_mode=last_loop / global_only, where the passes of a shared loop layer use one), relative-
+position bias + per-query sink (llama.cpp semantics, see ref.attention), sliding window on the SWA layers. attend()
+writes the scheduled tokens' K / V, then reads every key from the cache: a pass sharing the cache sees the past as
+the last writer left it and its own K / V for the scheduled tokens.
 
 Full-attention slots are FullAttentionSpec layers, sliding ones SlidingWindowSpec layers (vLLM frees the blocks
 below the window; the kernels never read them). Decode-only batches replay as full CUDA graphs. The cache view is

@@ -5,7 +5,9 @@ Semantics: llama.cpp master src/models/inkling2{,-loop}.cpp, mirrored op for op 
 (checked against llama.cpp on toy GGUFs). 24 physical layers; layers [loop_start, loop_end) run loop_count passes
 with shared weights, every pass restarting from the prelude output and, after the first, blending messages from the
 previous pass into the q / k / v / ffn inputs. Each layer visit owns a KV cache (`model.slots.<slot>.attn`) and a
-conv state (`model.slots.<slot>.conv`): 48 slots, numbered like llama.cpp's cache slots.
+conv state (`model.slots.<slot>.conv`): 48 slots, numbered like llama.cpp's cache slots. With
+recurrent_kv_cache_mode=last_loop or global_only (opt-in, configs/inkling2_loop.py) the passes of a shared loop
+layer use the KV cache of its first slot; the 48 conv states stay.
 
 The residual stream, mixes, norms, controllers, convs, router and attention softmax run in float32 (as llama.cpp);
 linears and experts take the model dtype: the norms in front of them write it directly, and their outputs are
@@ -211,13 +213,24 @@ class InklingModel(nn.Module, EagleModelMixin):
             dtype = torch.float8_e4m3fn
         elif kv_dtype in ("bfloat16", "float16", "float32"):
             dtype = getattr(torch, kv_dtype)
+        # recurrent_kv_cache_mode (config docstring): per_loop = a KV cache per layer visit (48); last_loop / global_only
+        # = the shared loop layers' passes use one KV cache (every pass writes the scheduled tokens' K / V, then
+        # attends; the last pass's write persists). Conv states: one per visit in every mode.
+        self.kv_mode = c.kv_mode
+        if self.kv_mode != "per_loop" and getattr(cache_config, "enable_prefix_caching", False):
+            raise ValueError(f"Inkling recurrent_kv_cache_mode={self.kv_mode} needs --no-enable-prefix-caching (the "
+                             "passes before the last write transient K / V into the scheduled tokens' slots)")
+        # (layer, pass) -> slot owning its KV cache
+        self.kv_slots = {(il, p): c.kv_slot(il, p) for il in range(c.num_hidden_layers) for p in range(c.loop_count)}
+        kv_owners = set(self.kv_slots.values())
         self.slots = nn.ModuleList()
         for s in range(c.num_slots):
             slot = nn.Module()
             phys = s if s < c.num_hidden_layers else c.loop_start + (s - c.num_hidden_layers) % (c.loop_end - c.loop_start)
             window = c.sliding_window if c.sliding_window_pattern[phys] else None
-            slot.attn = make_kv_cache(c.num_key_value_heads, c.head_dim, dtype, f"{prefix}.slots.{s}.attn",
-                                      cache_config, window=window)
+            if s in kv_owners:
+                slot.attn = make_kv_cache(c.num_key_value_heads, c.head_dim, dtype, f"{prefix}.slots.{s}.attn",
+                                          cache_config, window=window)
             slot.conv = make_conv_state(c.conv_channels, c.conv_L_cache, f"{prefix}.slots.{s}.conv",
                                         vllm_config.model_config, cache_config)
             self.slots.append(slot)
@@ -233,6 +246,7 @@ class InklingModel(nn.Module, EagleModelMixin):
         blocks: list = []
         aux = []
         visit_index = 0
+        kv_of = self.kv_slots
 
         def visit(layer, pass_index, x, blocks, messages=None):
             nonlocal visit_index
@@ -240,8 +254,8 @@ class InklingModel(nn.Module, EagleModelMixin):
                 aux.append(x.to(self.model_dtype))
             visit_index += 1
             s = c.slot(layer, pass_index)
-            return self.layers[layer](x, blocks, positions, tau, self.slots[s].attn, self.slots[s].conv, messages,
-                                      pass_index)
+            return self.layers[layer](x, blocks, positions, tau, self.slots[kv_of[(layer, pass_index)]].attn,
+                                      self.slots[s].conv, messages, pass_index)
 
         for il in range(c.loop_start):
             x = visit(il, 0, x, blocks)

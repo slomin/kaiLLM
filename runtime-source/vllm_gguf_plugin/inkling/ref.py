@@ -234,9 +234,17 @@ class SlotState:
 
 
 class InklingReference:
-    def __init__(self, hp: InklingHParams, weights: dict):
-        self.hp, self.w = hp, weights
+    """kv_mode "per_loop": every layer visit keeps its own keys / values (llama.cpp, the trained model).
+    "last_loop" (transformers PR #51161, `recurrent_kv_cache_mode`): the loop layers keep ONE key / value store each,
+    written only by the last pass; a pass attends over that store (the past as the last pass left it) concatenated
+    with its own keys / values of the current call's tokens, without writing (the PR's Inkling2LoopPastReader).
+    "global_only": last_loop's sharing on the global-attention loop layers only. Conv states stay per visit."""
+
+    def __init__(self, hp: InklingHParams, weights: dict, kv_mode: str = "per_loop"):
+        assert kv_mode in ("per_loop", "last_loop", "global_only"), kv_mode
+        self.hp, self.w, self.kv_mode = hp, weights, kv_mode
         self.slots = [SlotState() for _ in range(hp.n_slots)]
+        self.shared = [SlotState() for _ in range(hp.n_layer)]       # shared loop layers: the committed K / V
         self.trace = None            # dict: intermediates named like llama.cpp's graph callbacks ("Qcur-<slot>")
 
     def _t(self, name, slot, value):
@@ -245,6 +253,15 @@ class InklingReference:
 
     def reset(self):
         self.slots = [SlotState() for _ in range(self.hp.n_slots)]
+        self.shared = [SlotState() for _ in range(self.hp.n_layer)]
+
+    def shares_kv(self, ip: int) -> bool:
+        """The passes of physical layer ip share one key / value store (last_loop: every loop layer; global_only:
+        the global-attention loop layers)."""
+        hp = self.hp
+        if self.kv_mode == "per_loop" or not hp.loop_start <= ip < hp.loop_end:
+            return False
+        return self.kv_mode == "last_loop" or not hp.swa[ip]
 
     def W(self, name):
         return self.w[name]
@@ -252,8 +269,8 @@ class InklingReference:
     def has(self, name):
         return name in self.w
 
-    def layer(self, il: int, ip: int, slot: int, cur, blocks, positions, tau, messages=None):
-        """llama.cpp build_layer(il = slot, ip = physical layer)."""
+    def layer(self, il: int, ip: int, slot: int, cur, blocks, positions, tau, messages=None, pass_index: int = 0):
+        """llama.cpp build_layer(il = slot, ip = physical layer); pass_index: the loop pass (shared K / V)."""
         hp, p = self.hp, f"blk.{ip}."
         s = self.slots[slot]
         T = cur.shape[0]
@@ -298,10 +315,19 @@ class InklingReference:
         sinks = lin("attn_sink_proj.weight", inputs[0])                    # [T, H]
         for name, value in (("Qcur", Q), ("Kcur", K), ("Vcur", V), ("Rcur", R), ("sinks", sinks)):
             self._t(name, slot, value)
-        s.keys.append(K)
-        s.values.append(V)
-        s.positions.append(positions)
-        Kall, Vall, Pall = torch.cat(s.keys), torch.cat(s.values), torch.cat(s.positions)
+        if self.shares_kv(ip):
+            sh = self.shared[ip]
+            Kall, Vall = torch.cat(sh.keys + [K]), torch.cat(sh.values + [V])
+            Pall = torch.cat(sh.positions + [positions])
+            if pass_index == hp.passes - 1:                  # only the last pass writes the store
+                sh.keys.append(K)
+                sh.values.append(V)
+                sh.positions.append(positions)
+        else:
+            s.keys.append(K)
+            s.values.append(V)
+            s.positions.append(positions)
+            Kall, Vall, Pall = torch.cat(s.keys), torch.cat(s.values), torch.cat(s.positions)
         att = attention(Q, Kall, Vall, R, self.W(p + "attn_rel_bias.weight"), sinks, positions, Pall,
                         1.0 / math.sqrt(hp.head_dim), hp.n_swa if swa else None, hp.n_swa if swa else hp.rel_extent)
         att = att.reshape(T, -1) * torch.sigmoid(lin("attn_gate.weight", inputs[0]))
@@ -353,7 +379,7 @@ class InklingReference:
             for ip in range(hp.loop_start, hp.loop_end):
                 if p > 0:
                     messages = mix(bank, bank_out, self.W(f"blk.{ip}.loop_msg_query.weight").view(4, hp.n_embd))
-                cur = self.layer(hp.slot(ip, p), ip, hp.slot(ip, p), cur, blocks, positions, tau, messages)
+                cur = self.layer(hp.slot(ip, p), ip, hp.slot(ip, p), cur, blocks, positions, tau, messages, p)
         for il in range(hp.loop_end, hp.n_layer):
             cur = self.layer(il, il, il, cur, blocks, positions, tau)
         x = mix(blocks, cur, self.W("output_res_query.weight").view(1, hp.n_embd))[:, 0]

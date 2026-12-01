@@ -1,9 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inkling 2 Mini (`inkling2_loop`, text model) config for kaiLLM, built from llama.cpp master GGUF metadata
 (vllm_gguf_plugin/inkling_metadata.py). Field names follow the GGUF keys; the official checkpoint's config.json
-(`Inkling2LoopForConditionalGeneration`) is not read by this runtime."""
+(`Inkling2LoopForConditionalGeneration`) is not read by this runtime.
+
+KV cache of the loop layers (`recurrent_kv_cache_mode`, docs/inkling-kv-modes.md):
+- "per_loop" (default): every pass over the loop layers keeps its own KV cache (48 KV caches for 24 layers), as the
+  model was trained.
+- "last_loop" (transformers PR #51161): one KV cache per loop layer, shared by its passes. Each pass attends over the
+  cached past (written by the last pass of earlier steps) plus its own keys / values of the scheduled tokens; only
+  the last pass's write persists. Conv states stay per pass. A single-chunk prefill is exact; decode and chunked
+  prefill approximate the trained model.
+- "global_only": last_loop's sharing on the global-attention loop layers only (11 and 17 in Inkling 2 Mini); the
+  sliding-window loop layers keep a KV cache per pass.
+Set with --hf-overrides '{"recurrent_kv_cache_mode": "last_loop"}', KAILLM_INKLING_KV_MODE=last_loop, or
+`kaillm serve --inkling-kv-mode last_loop`."""
+
+import os
 
 from transformers.configuration_utils import PretrainedConfig
+
+KV_MODES = ("per_loop", "last_loop", "global_only")
 
 
 class Inkling2LoopConfig(PretrainedConfig):
@@ -61,9 +77,32 @@ class Inkling2LoopConfig(PretrainedConfig):
         return self.num_hidden_layers + (self.loop_count - 1) * (self.loop_end - self.loop_start)
 
     def slot(self, layer: int, pass_index: int) -> int:
+        """Cache slot of a layer visit (llama.cpp numbering): its conv state, and its KV cache in per_loop."""
         if pass_index == 0 or not (self.loop_start <= layer < self.loop_end):
             return layer
         return self.num_hidden_layers + (pass_index - 1) * (self.loop_end - self.loop_start) + (layer - self.loop_start)
+
+    @property
+    def kv_mode(self) -> str:
+        """recurrent_kv_cache_mode: the config field (--hf-overrides), else KAILLM_INKLING_KV_MODE, else per_loop."""
+        mode = getattr(self, "recurrent_kv_cache_mode", None) or os.environ.get("KAILLM_INKLING_KV_MODE") or "per_loop"
+        if mode not in KV_MODES:
+            raise ValueError(f"recurrent_kv_cache_mode / KAILLM_INKLING_KV_MODE {mode!r}: use one of {KV_MODES}")
+        return mode
+
+    @property
+    def kv_shared_layers(self) -> tuple:
+        """Loop layers whose passes share one KV cache: none (per_loop), every loop layer (last_loop), the
+        global-attention loop layers (global_only)."""
+        mode = self.kv_mode
+        if mode == "per_loop":
+            return ()
+        loops = range(self.loop_start, self.loop_end)
+        return tuple(l for l in loops if mode == "last_loop" or not self.sliding_window_pattern[l])
+
+    def kv_slot(self, layer: int, pass_index: int) -> int:
+        """KV cache slot of a layer visit: its own slot, or the physical layer's when the layer's passes share one."""
+        return layer if layer in self.kv_shared_layers else self.slot(layer, pass_index)
 
     @property
     def conv_channels(self) -> int:
