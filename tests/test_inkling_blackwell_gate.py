@@ -38,6 +38,14 @@ class BlackwellGate(unittest.TestCase):
             with self.subTest(capability=capability):
                 self.assertEqual(self.check(capability, {blackwell.ENV: "1"}), expected)
 
+    def test_off_while_a_row_stable_verifier_mode_is_enabled(self):
+        for name in blackwell.VERIFIER_ENVS:
+            for mode in ("auto", "1"):
+                with self.subTest(name=name, mode=mode):
+                    self.assertFalse(self.check((12, 0), {blackwell.ENV: mode, name: "1"}))
+        self.assertTrue(self.check((12, 0), {"KAILLM_INKLING_CHIMA_XS_ROW_STABLE_DS5": "0"}))
+        self.assertTrue(self.check((12, 0), {"KAILLM_SPARK_DSPARK5_DRAFT_WINDOW": "1"}))
+
     def test_off_without_a_cuda_device(self):
         self.assertFalse(blackwell.enabled(torch.zeros(1)))
         self.assertFalse(blackwell.enabled(torch.device("cpu")))

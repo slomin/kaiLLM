@@ -575,6 +575,6 @@
     "vllm_gguf_plugin/native/kernels/inkling_glue_cuda.cu": "36b10aeed0f7c06b8625df8a800190870b84b9966ef1ec21c8dbbc0229fd708d",
     "vllm_gguf_plugin/native/kernels/inkling_iq_moe.cu": "3d98f5294253dfe0f383d374439293f961c3b860e0b1fabd4e42004dcf66d6f2",
     "vllm_gguf_plugin/native/kernels/inkling_itq_moe_fast.cu": "f2d967b7f0152970aa21e454110c513c41e636b8d3f61f2d9d6160ec301985d6",
-    "vllm_gguf_plugin/inkling/blackwell.py": "355746c9d600d32b969f17955db42453ecda668d2ddab7e7bec97b45232e21d0"
+    "vllm_gguf_plugin/inkling/blackwell.py": "a83e26b8fab93c183cd9ef9ed2e33ed8f5dd766996eb0c19cfd5716508e2b4d5"
   }
 }
