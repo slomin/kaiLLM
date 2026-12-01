@@ -26,6 +26,9 @@ import torch
 DECODE_ROWS = int(os.getenv("KAILLM_ITQ_MOE_DECODE_ROWS", "512"))
 # decode GEMV: every format of a tensor in one launch (0: one launch per format code present, the earlier path)
 ONE_LAUNCH = os.getenv("KAILLM_ITQ_MOE_ONE_LAUNCH", "1") == "1"
+# prefill grouped GEMM tiles (see _run_prefill): routed rows from which the large tiles are used (RTX 3060, chimachima
+# 6.5 GB: prefill 2,048 tokens 690 -> 727 tok/s, 512 level; card set bit-identical); 0: off
+PREFILL_TILE_ROWS = 4096          # sm_86 default (KAILLM_ITQ_PREFILL_TILE_ROWS overrides; other GPUs: 0 until measured)
 _WORKSPACE: dict = {}
 
 
@@ -231,14 +234,19 @@ class ITQExpertStage:
                                      w8[e].data_ptr(), self.m, self.n, self.codes_host[e], stream), "decode_i8")
         route = ids if shared else ids.reshape(-1, 1)
         route = route.to(torch.int32)
+        # prefill-size calls (KAILLM_ITQ_PREFILL_TILE_ROWS routed rows and more): the grouped GEMM's 64-row M tile,
+        # 128-wide N tile and 3-stage pipeline (launch shape only; outputs bit-identical); 0: the default tiles
+        tile_rows = N.sm86_default("KAILLM_ITQ_PREFILL_TILE_ROWS", PREFILL_TILE_ROWS, dev)
+        big = tile_rows > 0 and ids.numel() >= tile_rows
+        bm = 64 if big else N.moe_block_m()
         if self.nv_experts:                                   # rows of NVFP4 experts (-1): a dummy expert, skipped
             route = torch.where(route < 0, torch.full_like(route, self.E), route)
-            sorted_ids, expert_ids, n_post = moe_align_block_size(route, N.moe_block_m(), self.E + 1)
+            sorted_ids, expert_ids, n_post = moe_align_block_size(route, bm, self.E + 1)
             expert_ids = torch.where(expert_ids == self.E, torch.full_like(expert_ids, -1), expert_ids)
         else:
-            sorted_ids, expert_ids, n_post = moe_align_block_size(route, N.moe_block_m(), self.E)
+            sorted_ids, expert_ids, n_post = moe_align_block_size(route, bm, self.E)
         y = N.moe_dense(xr, w8, sorted_ids, expert_ids, self.m, k if shared else 1, rows_act, scale=self.wscale,
-                        out_dtype=torch.float32)
+                        out_dtype=torch.float32, block_m=bm, block_n=128 if big else None, num_stages=3 if big else None)
         return self._finish(y, ids, pass_index)
 
     def run(self, x, ids, shared: bool, pass_index=None) -> torch.Tensor:
