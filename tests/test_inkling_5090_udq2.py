@@ -25,7 +25,7 @@ class Original5090Schedules(unittest.TestCase):
 
     def test_qualified_operations(self):
         self.assertTrue(udq2_5090.supported(self.serving, self.gpu, 1))
-        self.assertTrue(projection_streams.supported(self.serving, self.gpu, 1))
+        self.assertFalse(projection_streams.supported(self.serving, self.gpu, 1))
         for obj, name, value in ((self.serving.scheduler_config, 'max_num_seqs', 2),
                                  (self.serving.parallel_config, 'world_size_across_dp', 2),
                                  (self.serving, 'speculative_config', Namespace()),
@@ -50,7 +50,7 @@ class Original5090Schedules(unittest.TestCase):
     def test_published_dondon_xs_packed_gate_scope(self):
         self.model.model_weights = Path('/models/Inkling-2-Mini-dondon-Q2_K_XS.gguf')
         self.assertFalse(udq2_5090.supported(self.serving, self.gpu, 1))
-        self.assertTrue(projection_streams.supported(self.serving, self.gpu, 1))
+        self.assertFalse(projection_streams.supported(self.serving, self.gpu, 1))
         for kind, tiles in udq2_5090.GATE_TILES.items():
             with self.subTest(ggml_type=kind):
                 size = 9 * BLOCKS[kind][0]

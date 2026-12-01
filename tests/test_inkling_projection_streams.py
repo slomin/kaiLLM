@@ -17,17 +17,13 @@ class IndependentProjections(unittest.TestCase):
             self.assertFalse(ps.supported(run,'NVIDIA GeForce RTX 5080',1))
             self.assertFalse(ps.supported(run,gpu,2))
             model.model_weights='Inkling-2-Mini-UD-Q2_K_XL.gguf'
-            self.assertTrue(ps.supported(run,gpu,1))
-            with patch.dict(ps.os.environ,{'KAILLM_INKLING_PROJ_STREAMS':'0'}):
-                self.assertFalse(ps.supported(run,gpu,1))
+            self.assertFalse(ps.supported(run,gpu,1))
             model.model_weights='Inkling-2-Mini-IQ4_NL.gguf'
             run.scheduler_config.max_num_seqs=2
             self.assertTrue(ps.supported(run,gpu,1))
             run.scheduler_config.max_num_seqs=4
             self.assertTrue(ps.supported(run,gpu,1))
             run.scheduler_config.max_num_seqs=8
-            self.assertTrue(ps.supported(run,gpu,1))
-            run.scheduler_config.max_num_seqs=9
             self.assertFalse(ps.supported(run,gpu,1))
             run.scheduler_config.max_num_seqs=1;run.speculative_config=o()
             self.assertFalse(ps.supported(run,gpu,1))
@@ -38,13 +34,65 @@ class IndependentProjections(unittest.TestCase):
                                          hf_config=SimpleNamespace(model_type="inkling2_loop")),
             parallel_config=SimpleNamespace(world_size_across_dp=1),
             scheduler_config=SimpleNamespace(max_num_seqs=1), speculative_config=None)
-        qualified = {"NVIDIA GeForce RTX 5090": {1, 2, 4, 8}, ps.PRO_6000: {1}, "NVIDIA GeForce RTX 3090": set(),
+        qualified = {"NVIDIA GeForce RTX 5090": {1, 2, 4}, ps.PRO_6000: {1}, "NVIDIA GeForce RTX 3090": set(),
                      "NVIDIA GeForce RTX 5080": set(), "NVIDIA GeForce RTX 5070 Ti": set()}
         for card, sizes in qualified.items():
             for size in (1, 2, 4, 8):
                 config.scheduler_config.max_num_seqs = size
                 with self.subTest(card=card, batch=size):
                     self.assertEqual(ps.supported(config, card, 1), size in sizes)
+
+    def test_blackwell_rule_is_for_chimachima_on_the_rtx_5090(self):
+        o=SimpleNamespace
+        model=o(model_weights='/models/Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_XS.gguf',model='metadata',
+                hf_config=o(model_type='inkling2_loop'))
+        run=o(speculative_config=None,scheduler_config=o(max_num_seqs=1),model_config=model,parallel_config=o(world_size_across_dp=1))
+        gpu='NVIDIA GeForce RTX 5090'
+        self.assertFalse(ps.supported(run,gpu,1))                       # main's rule does not cover chimachima
+        with patch.object(ps.blackwell,'enabled',return_value=True):
+            for slots in (1,2,3,4,8):
+                run.scheduler_config.max_num_seqs=slots
+                with self.subTest(slots=slots):
+                    self.assertTrue(ps.supports_blackwell_chimachima(run,gpu,1))
+            run.scheduler_config.max_num_seqs=9
+            self.assertFalse(ps.supports_blackwell_chimachima(run,gpu,1))
+            run.scheduler_config.max_num_seqs=4
+            self.assertFalse(ps.supports_blackwell_chimachima(run,'NVIDIA GeForce RTX 5080',1))
+            self.assertFalse(ps.supports_blackwell_chimachima(run,ps.PRO_6000,1))
+            self.assertFalse(ps.supports_blackwell_chimachima(run,gpu,2))
+            with patch.dict(ps.os.environ,{'KAILLM_INKLING_PROJ_STREAMS':'0'}):
+                self.assertFalse(ps.supports_blackwell_chimachima(run,gpu,1))
+            run.speculative_config=o()
+            self.assertFalse(ps.supports_blackwell_chimachima(run,gpu,1))
+            run.speculative_config=None
+            for name in ('Inkling-2-Mini-IQ4_NL.gguf','Inkling-2-Mini-UD-Q2_K_XL.gguf','Inkling-2-Mini-dondon-Q2_K_XS.gguf',
+                         'Inkling-2-Mini-dondon-Q3_K_M.gguf'):
+                model.model_weights=name
+                with self.subTest(name=name):
+                    self.assertFalse(ps.supports_blackwell_chimachima(run,gpu,1))
+            model.model_weights='/models/Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_XXS.gguf'
+            self.assertTrue(ps.supports_blackwell_chimachima(run,gpu,1))
+        with patch.object(ps.blackwell,'enabled',return_value=False):
+            self.assertFalse(ps.supports_blackwell_chimachima(run,gpu,1))
+
+    def test_blackwell_chimachima_plan_runs_up_to_the_request_count(self):
+        config=SimpleNamespace(speculative_config=None,scheduler_config=SimpleNamespace(max_num_seqs=4),
+                               parallel_config=SimpleNamespace(world_size_across_dp=1),
+                               model_config=SimpleNamespace(model_weights='Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_XS.gguf',
+                                                            hf_config=SimpleNamespace(model_type='inkling2_loop')))
+        import sys
+        mod=SimpleNamespace(get_current_vllm_config_or_none=lambda:config)
+        projections=SimpleNamespace(**{name: object() for name in ps.OWNERS})
+        with patch.dict(sys.modules,{'vllm.config':mod}),patch.object(ps.torch.cuda,'is_available',return_value=True), \
+             patch.object(ps.torch.cuda,'get_device_name',return_value='NVIDIA GeForce RTX 5090'), \
+             patch.object(ps.torch.cuda,'device_count',return_value=1),patch.object(ps.torch.cuda,'current_device',return_value=0), \
+             patch.object(ps,'pool',return_value=('s1','s2','s3')):
+            with patch.object(ps.blackwell,'enabled',return_value=True):
+                slots,(groups,streams),upto=ps.prepare(projections)
+                self.assertEqual((slots,streams,upto),(4,('s1','s2','s3'),True))
+                self.assertEqual(tuple(tuple(n for n,_,_ in g) for g in groups),ps.SCHEDULE)
+            with patch.object(ps.blackwell,'enabled',return_value=False):
+                self.assertIsNone(ps.prepare(projections))
 
     def test_original_calls_and_stream_lifetimes(self):
         ledger=[]

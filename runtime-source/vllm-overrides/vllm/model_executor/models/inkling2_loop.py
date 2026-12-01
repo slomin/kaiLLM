@@ -159,8 +159,9 @@ class InklingLayer(nn.Module):
             inputs = [G.attention_rms(t, norm, self.eps, dt, chima_rows=True)
                       for t, norm in zip(inputs, (self.q_norm, self.k_norm, self.v_norm), strict=True)]
         plan = self.projection_streams
-        parallel = (plan[1] if plan and 1 <= T <= plan[0] and inputs[0].is_cuda and inputs[0].dtype == torch.bfloat16
-                    and not chima_verifier.active() else None)
+        parallel = (plan[1] if plan and (1 <= T <= plan[0] if len(plan) > 2 and plan[2] else T == plan[0])
+                    and inputs[0].is_cuda and inputs[0].dtype == torch.bfloat16 and not chima_verifier.active()
+                    else None)
         release = self.release_projection_inputs
         if parallel:
             values = projection_streams.project(parallel, self._lin, inputs)

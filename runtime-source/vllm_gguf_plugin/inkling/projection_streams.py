@@ -5,6 +5,8 @@ from pathlib import Path
 
 import torch
 
+from . import blackwell
+
 
 # Each group runs sequentially on one stream. Full-attention layers also have the two conv projections.
 PRO_6000 = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
@@ -22,6 +24,24 @@ def is_iq4_nl_donor(model):
     source = getattr(model, 'model_weights', None) or getattr(model, 'model', None)
     return (isinstance(source, (str, Path)) and Path(source).name == 'Inkling-2-Mini-IQ4_NL.gguf'
             and getattr(model.hf_config, 'model_type', None) == 'inkling2_loop')
+
+
+def is_chimachima(model):
+    source = getattr(model, 'model_weights', None) or getattr(model, 'model', None)
+    return (isinstance(source, (str, Path)) and Path(source).name.startswith('Inkling-2-Mini-chimachima-')
+            and getattr(getattr(model, 'hf_config', None), 'model_type', None) == 'inkling2_loop')
+
+
+def supports_blackwell_chimachima(serving, gpu_name, count):
+    """The RTX 5090 rule of the Blackwell kernels (measured on chimachima Q2_K_XS): every request count up to 8,
+    streams for every decode batch up to it.  Chimachima files only (the rules below keep every file they handle) and
+    only where inkling/blackwell.py enables the Blackwell paths; KAILLM_INKLING_PROJ_STREAMS=0 turns it off."""
+    if (serving is None or count != 1 or gpu_name != 'NVIDIA GeForce RTX 5090'
+            or serving.speculative_config is not None or serving.parallel_config.world_size_across_dp != 1
+            or os.getenv("KAILLM_INKLING_PROJ_STREAMS", "1") == "0" or not is_chimachima(serving.model_config)
+            or not 1 <= serving.scheduler_config.max_num_seqs <= 8):
+        return False
+    return blackwell.enabled(torch.device("cuda"))
 
 
 def supports_5080_b2(serving, gpu_name, count):
@@ -64,15 +84,7 @@ def supports_gb10_b1(serving, gpu_name, count):
 
 def supported(serving, gpu_name, count):
     if (serving is None or count != 1 or serving.speculative_config is not None
-            or serving.parallel_config.world_size_across_dp != 1):
-        return False
-    model = getattr(serving, "model_config", None)
-    if (os.getenv("KAILLM_INKLING_PROJ_STREAMS", "1") != "0"
-            and gpu_name == 'NVIDIA GeForce RTX 5090'
-            and getattr(getattr(model, "hf_config", None), "model_type", None) == 'inkling2_loop'
-            and 1 <= serving.scheduler_config.max_num_seqs <= 8):
-        return True
-    if not is_iq4_nl_donor(serving.model_config):
+            or serving.parallel_config.world_size_across_dp != 1 or not is_iq4_nl_donor(serving.model_config)):
         return False
     slots = serving.scheduler_config.max_num_seqs
     return ((gpu_name == 'NVIDIA GeForce RTX 5090' and slots in (1, 2, 4))
@@ -98,6 +110,12 @@ def prepare(attn):
     from .dondon_5090 import is_dondon_m
 
     gpu, count = torch.cuda.get_device_name(), torch.cuda.device_count()
+    if supports_blackwell_chimachima(serving, gpu, count):
+        groups = tuple(tuple((name, getattr(attn, name), OWNERS[name]) for name in group if hasattr(attn, name))
+                       for group in SCHEDULE)
+        # third item True: the streams run for every decode batch of 1 .. max_num_seqs rows (main's rules: exactly
+        # max_num_seqs rows)
+        return serving.scheduler_config.max_num_seqs, (groups, pool(torch.cuda.current_device(), len(groups) - 1)), True
     if (supports_5080_b2(serving, gpu, count) or is_dondon_m(serving, gpu, count)
             or supports_gb10_b1(serving, gpu, count)):
         from vllm import envs
