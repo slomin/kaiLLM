@@ -2947,6 +2947,7 @@ itq_moe_gemv_all_kernel(const uint32_t* __restrict__ words, const long long* __r
   if (table2_g)
     for (int i = threadIdx.x; i < 1024; i += WARPS * 32) t2[i] = table2_g[i];
   __syncthreads();
+  pdl_wait();   // launched with PDL: ids / xq / xs come from the previous kernels (prep triggers at its start)
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int rt = m >> 4, ct = n >> 4;
   const int items = rows * rt;
@@ -3102,6 +3103,7 @@ itq_prep_blk128_i8_kernel(const T* __restrict__ x, const float* __restrict__ pis
   const int blk = blockIdx.x;
   const int lane = threadIdx.x;
   const int n_kblk = n >> 7;
+  pdl_wait();   // launched with PDL: x comes from the previous kernel
 
   if constexpr (RB == 256) {
     // 1 warp = 256 elements = two 128-element blocks (lanes 0..15 and lanes 16..31)
@@ -3182,6 +3184,7 @@ itq_prep_fast_bf16_kernel(const T* __restrict__ x, const float* __restrict__ pis
   const int b = blockIdx.y;
   const int blk = blockIdx.x;
   const int lane = threadIdx.x;
+  pdl_wait();   // launched with PDL: x comes from the previous kernel
   if constexpr (RB == 256) {
     const int e0 = blk * 256 + lane * 8;
     float v[8];
