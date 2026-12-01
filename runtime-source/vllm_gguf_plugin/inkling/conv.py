@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+from . import blackwell
 from .ref import convolve
 
 # "batched": decode-only batches in one Triton kernel per conv (inkling/triton_conv.py), others batched in torch;
@@ -154,6 +155,11 @@ def conv_step_batched(state: InklingConvState, x: torch.Tensor, weight: torch.Te
     H1 = n_conv - 1
     plan = batch_plan(md, T, n_conv, x.device)
     st = state.states()
+    if (blackwell.enabled(x) and st.shape[-1] <= H1 and n_conv == 4 and st.is_cuda
+            and st.dtype in (torch.bfloat16, torch.float32)
+            and os.getenv("KAILLM_INKLING_CUDA_CONV_PREFILL", "1") != "0"):
+        from .conv_prefill_cuda import conv_prefill_cuda
+        return conv_prefill_cuda(st, x, weight, offset, plan, T, dynamic, n_heads, out_dtype)
     storage = st[plan["sidx"], offset:offset + C, :].transpose(1, 2)
     extended = storage.shape[1] > H1
     if extended:
@@ -211,6 +217,8 @@ def conv_step(state: InklingConvState, x: torch.Tensor, weight: torch.Tensor, of
     odt = out_dtype or x.dtype
     md = state.metadata()
     if md is None:                                       # profile run: one sequence from zeros
+        if x.is_cuda and T > 512 and blackwell.enabled(x):     # Blackwell: no [T, C, n_conv] windows to profile
+            return torch.zeros_like(x, dtype=odt)
         hist = torch.zeros(state.n_conv - 1, C, dtype=torch.float32, device=x.device)
         return convolve(x, weight, hist, dynamic, n_heads)[0].to(odt)
     from .conv_graph import ConvGraphMetadata, conv_mixed

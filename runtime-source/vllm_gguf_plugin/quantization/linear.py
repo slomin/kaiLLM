@@ -50,6 +50,13 @@ def _fused_mul_mat_gguf(
     if x.shape[0] == 0:
         return torch.empty(x.shape[0], qweight.shape[0], dtype=x.dtype, device=x.device)
     if qweight_type in UNQUANTIZED_TYPES:
+        if (x.is_cuda and x.dtype == torch.bfloat16 and qweight.dtype == torch.bfloat16
+                and x.ndim == 2 and 1 <= x.shape[0] <= 16 and x.shape[1] == 2304
+                and qweight.shape[0] <= 64):
+            from ..inkling import blackwell
+            if blackwell.enabled(x):                     # Inkling's skinny BF16 projections on Blackwell
+                from ..inkling.glue_cuda import skinny_bf16_gemv
+                return skinny_bf16_gemv(x, qweight)
         return x @ qweight.T
     if x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
         y = ops.ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])

@@ -1,0 +1,354 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Fast Blackwell sm_120 CUDA kernels for Inkling glue ops and skinny BF16 projections."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+from functools import lru_cache
+from pathlib import Path
+
+import torch
+
+from ..native.cuda_architecture import bind_library_architecture, device_architecture
+from ..quantization.yaqa_cuda import build_cuda_library
+
+SOURCE = Path(__file__).parents[1] / "native/kernels/inkling_glue_cuda.cu"
+BUILD_CONTRACT = "sm86-inkling-glue-cuda-v4"
+
+_LIBRARIES: dict[str, ctypes.CDLL] = {}
+_SCRATCH: dict[int, dict[str, torch.Tensor]] = {}
+
+
+@lru_cache(maxsize=4)
+def _build(architecture=None):
+    return build_cuda_library(SOURCE, BUILD_CONTRACT, "inkling_glue_cuda", architecture=architecture)
+
+
+def library(device: torch.device) -> ctypes.CDLL:
+    dev = torch.device(device)
+    architecture = device_architecture(torch.cuda.get_device_capability(dev))
+    if architecture is None:
+        raise RuntimeError("inkling_glue_cuda requires a supported CUDA architecture")
+    identity = _build(architecture)
+    key = json.dumps(identity, sort_keys=True)
+    bind_library_architecture(key, architecture)
+    if key not in _LIBRARIES:
+        lib = ctypes.CDLL(identity["library"])
+        p, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+        lib.inkling_skinny_bf16_gemv.argtypes = [p, p, p, i, i, i, i, p]
+        lib.inkling_skinny_bf16_gemv.restype = i
+        lib.inkling_ctrl_fused.argtypes = [
+            i, i,
+            p, p, p, p,
+            p, p, p, p, p, p, p, p, p,
+            p, p, p, p,
+            i, i, i, i, i, i, f, p,
+        ]
+        lib.inkling_ctrl_fused.restype = i
+        lib.inkling_mix_fused.argtypes = [p, p, i, p, i, p, i, p]
+        lib.inkling_mix_fused.restype = i
+        lib.inkling_rms_pair_route.argtypes = [p, p, i, f, p, p, f, p, p, p, p, p, p, i, p]
+        lib.inkling_rms_pair_route.restype = i
+        ll = ctypes.c_longlong
+        lib.inkling_gate_attn.argtypes = [p, i, p, p, i, p]
+        lib.inkling_gate_attn.restype = i
+        lib.inkling_rms_pair_2304.argtypes = [p, p, i, f, p, p, i, p]
+        lib.inkling_rms_pair_2304.restype = i
+        lib.inkling_router_logits_topk8_128.argtypes = [p, p, f, p, p, i, p]
+        lib.inkling_router_logits_topk8_128.restype = i
+        lib.inkling_inv_rms_rows_2304.argtypes = [p, p, ll, f, i, p]
+        lib.inkling_inv_rms_rows_2304.restype = i
+        lib.inkling_ctrl_up_blend_f32.argtypes = [p, p, p, p, p, p, ll, ll, i, p]
+        lib.inkling_ctrl_up_blend_f32.restype = i
+        _LIBRARIES[key] = lib
+    return _LIBRARIES[key]
+
+
+def _check(code: int, what: str):
+    if code:
+        raise RuntimeError(f"inkling_glue_cuda {what} failed with CUDA error {code}")
+
+
+def _scratch(device: torch.device) -> dict[str, torch.Tensor]:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    s = _SCRATCH.get(idx)
+    if s is None:
+        s = {
+            "g_ws": torch.empty(3 * 64 * 64, dtype=torch.float32, device=device),
+            "h_f32": torch.empty((16, 2304), dtype=torch.float32, device=device),
+            "probs": torch.empty((16, 128), dtype=torch.float32, device=device),
+            "sel": torch.empty((16, 128), dtype=torch.float32, device=device),
+        }
+        _SCRATCH[idx] = s
+    return s
+
+
+def skinny_bf16_gemv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """x [M, 2304] bf16, w [N, 2304] bf16 -> [M, N] bf16 (1 <= M <= 16)."""
+    M, K = x.shape
+    N = w.shape[0]
+    dev = x.device
+    lib = library(dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    xin = x if x.stride(-1) == 1 else x.contiguous()
+    win = w if w.is_contiguous() else w.contiguous()
+    out = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+    _check(lib.inkling_skinny_bf16_gemv(
+        xin.data_ptr(), win.data_ptr(), out.data_ptr(), M, N, K, xin.stride(0), stream
+    ), "skinny_bf16_gemv")
+    return out
+
+
+def _ensure_ctrl_weights(layer, use_bf16: bool):
+    tag = "_ctrl_bf16_ready" if use_bf16 else "_ctrl_f32_ready"
+    if getattr(layer, tag, False):
+        return
+    for name in ("q", "k", "v", "ffn"):
+        for kind in ("down", "gain", "forget"):
+            attr = f"ctrl_{name}_{kind}"
+            p = getattr(layer, attr)
+            if use_bf16:
+                t = p.detach().to(torch.bfloat16).contiguous()
+                setattr(layer, f"_{attr}_bf16", t)
+            else:
+                t = p.detach() if (p.dtype == torch.float32 and p.is_contiguous()) else p.detach().float().contiguous()
+                setattr(layer, f"_{attr}_f32", t)
+    if use_bf16 and os.getenv("KAILLM_CTRL_FREE_F32", "1") != "0":
+        # Free FP32 duplicate weights on GPU (~113 MiB saved across 12 looped layers)
+        for name in ("q", "k", "v", "ffn"):
+            for kind in ("down", "gain", "forget"):
+                p = getattr(layer, f"ctrl_{name}_{kind}")
+                if p.is_cuda and p.dtype == torch.float32:
+                    p.data = torch.empty(0, dtype=torch.float32, device=p.device)
+    setattr(layer, tag, True)
+
+
+def _inv_rms_rows(x: torch.Tensor, eps: float) -> torch.Tensor:
+    T = x.shape[0]
+    dev = x.device
+    xin = x if (x.dtype == torch.float32 and x.stride(-1) == 1) else x.float().contiguous()
+    out = torch.empty(T, dtype=torch.float32, device=dev)
+    lib = library(dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    _check(lib.inkling_inv_rms_rows_2304(xin.data_ptr(), out.data_ptr(), int(xin.stride(0)), float(eps), T, stream),
+           "inv_rms_rows_2304")
+    return out
+
+
+def _ctrl_up_blend_f32(cur: torch.Tensor, msg: torch.Tensor, g: torch.Tensor,
+                       gain: torch.Tensor, forget: torch.Tensor) -> torch.Tensor:
+    T, D = cur.shape
+    dev = cur.device
+    c = cur if (cur.dtype == torch.float32 and cur.stride(-1) == 1) else cur.float().contiguous()
+    m = msg if (msg.dtype == torch.float32 and msg.stride(-1) == 1) else msg.float().contiguous()
+    gg = g if (g.dtype == torch.float32 and g.is_contiguous()) else g.float().contiguous()
+    out = torch.empty((T, D), dtype=torch.float32, device=dev)
+    lib = library(dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    _check(lib.inkling_ctrl_up_blend_f32(
+        c.data_ptr(), m.data_ptr(), gg.data_ptr(), gain.data_ptr(), forget.data_ptr(), out.data_ptr(),
+        int(c.stride(0)), int(m.stride(0)), T, stream,
+    ), "ctrl_up_blend_f32")
+    return out
+
+
+def _ctrl_prefill_f32(cur: torch.Tensor, msg: torch.Tensor, down: torch.Tensor, gain: torch.Tensor,
+                      forget: torch.Tensor, eps: float, inv_c: torch.Tensor | None = None,
+                      g_c: torch.Tensor | None = None) -> torch.Tensor:
+    """Exact-FP32 fused controller for prefill (T > 8): linearity eliminates rms/cat + fused up_blend eliminates ga/fo."""
+    D = cur.shape[-1]
+    c = cur if (cur.dtype == torch.float32 and cur.stride(-1) == 1) else cur.float().contiguous()
+    m = msg if (msg.dtype == torch.float32 and msg.stride(-1) == 1) else msg.float().contiguous()
+    if inv_c is None:
+        inv_c = _inv_rms_rows(c, eps)
+    inv_m = _inv_rms_rows(m, eps)
+    if g_c is None:
+        g_c = torch.mm(c, down[:, :D].t())
+    g_m = torch.mm(m, down[:, D:].t())
+    g = g_c * inv_c.unsqueeze(1) + g_m * inv_m.unsqueeze(1)
+    return _ctrl_up_blend_f32(c, m, g, gain, forget)
+
+
+def ctrl_fused_qkv(inputs: list[torch.Tensor], messages: torch.Tensor, layer, eps: float = 1e-6) -> list[torch.Tensor]:
+    """Fused q/k/v loop controllers (weight-reusing CUDA for T<=8, fast GEMM for T>8)."""
+    T, D = inputs[0].shape
+    dev = inputs[0].device
+    use_bf16 = os.getenv("KAILLM_CTRL_BF16", "0") == "1"
+    _ensure_ctrl_weights(layer, use_bf16)
+    suf = "_bf16" if use_bf16 else "_f32"
+    if T > 8:
+        if not use_bf16 and inputs[0].data_ptr() == inputs[1].data_ptr() == inputs[2].data_ptr():
+            c0 = inputs[0] if (inputs[0].dtype == torch.float32 and inputs[0].stride(-1) == 1) else inputs[0].float().contiguous()
+            inv_c = _inv_rms_rows(c0, eps)
+            qkv_dc = getattr(layer, "_ctrl_qkv_down_c_f32", None)
+            if qkv_dc is None:
+                qkv_dc = torch.cat([
+                    layer._ctrl_q_down_f32[:, :D],
+                    layer._ctrl_k_down_f32[:, :D],
+                    layer._ctrl_v_down_f32[:, :D],
+                ], dim=0).contiguous()
+                layer._ctrl_qkv_down_c_f32 = qkv_dc
+            g_all_c = torch.mm(c0, qkv_dc.t())
+            return [
+                _ctrl_prefill_f32(c0, messages[:, j],
+                                  getattr(layer, f"_ctrl_{nm}_down_f32"),
+                                  getattr(layer, f"_ctrl_{nm}_gain_f32"),
+                                  getattr(layer, f"_ctrl_{nm}_forget_f32"),
+                                  eps, inv_c=inv_c, g_c=g_all_c[:, j * 64:(j + 1) * 64])
+                for j, nm in enumerate(("q", "k", "v"))
+            ]
+        return [
+            _ctrl_prefill_f32(inputs[j], messages[:, j],
+                              getattr(layer, f"_ctrl_{nm}_down{suf}"),
+                              getattr(layer, f"_ctrl_{nm}_gain{suf}"),
+                              getattr(layer, f"_ctrl_{nm}_forget{suf}"), eps)
+            for j, nm in enumerate(("q", "k", "v"))
+        ]
+    c0 = inputs[0] if inputs[0].stride(-1) == 1 else inputs[0].contiguous()
+    c1 = inputs[1] if inputs[1].stride(-1) == 1 else inputs[1].contiguous()
+    c2 = inputs[2] if inputs[2].stride(-1) == 1 else inputs[2].contiguous()
+    msg = messages if messages.is_contiguous() else messages.contiguous()
+    g_ws = _scratch(dev)["g_ws"]
+    if g_ws.numel() < 3 * T * 64:
+        g_ws = torch.empty(3 * T * 64, dtype=torch.float32, device=dev)
+    o0 = torch.empty((T, D), dtype=torch.float32, device=dev)
+    o1 = torch.empty((T, D), dtype=torch.float32, device=dev)
+    o2 = torch.empty((T, D), dtype=torch.float32, device=dev)
+    lib = library(dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    _check(lib.inkling_ctrl_fused(
+        3, 1 if use_bf16 else 0,
+        c0.data_ptr(), c1.data_ptr(), c2.data_ptr(), msg.data_ptr(),
+        getattr(layer, f"_ctrl_q_down{suf}").data_ptr(),
+        getattr(layer, f"_ctrl_k_down{suf}").data_ptr(),
+        getattr(layer, f"_ctrl_v_down{suf}").data_ptr(),
+        getattr(layer, f"_ctrl_q_gain{suf}").data_ptr(),
+        getattr(layer, f"_ctrl_k_gain{suf}").data_ptr(),
+        getattr(layer, f"_ctrl_v_gain{suf}").data_ptr(),
+        getattr(layer, f"_ctrl_q_forget{suf}").data_ptr(),
+        getattr(layer, f"_ctrl_k_forget{suf}").data_ptr(),
+        getattr(layer, f"_ctrl_v_forget{suf}").data_ptr(),
+        g_ws.data_ptr(), o0.data_ptr(), o1.data_ptr(), o2.data_ptr(),
+        T, c0.stride(0), c1.stride(0), c2.stride(0), msg.stride(0), 0, float(eps), stream,
+    ), "ctrl_fused_qkv")
+    return [o0, o1, o2]
+
+
+def ctrl_fused_ffn(cur: torch.Tensor, messages: torch.Tensor, layer, eps: float = 1e-6) -> torch.Tensor:
+    """Fused FFN loop controller (weight-reusing CUDA for T<=8, fast GEMM for T>8)."""
+    T, D = cur.shape
+    dev = cur.device
+    use_bf16 = os.getenv("KAILLM_CTRL_BF16", "0") == "1"
+    _ensure_ctrl_weights(layer, use_bf16)
+    suf = "_bf16" if use_bf16 else "_f32"
+    if T > 8:
+        return _ctrl_prefill_f32(cur, messages[:, 3],
+                                 getattr(layer, f"_ctrl_ffn_down{suf}"),
+                                 getattr(layer, f"_ctrl_ffn_gain{suf}"),
+                                 getattr(layer, f"_ctrl_ffn_forget{suf}"), eps)
+    c0 = cur if cur.stride(-1) == 1 else cur.contiguous()
+    msg = messages if messages.is_contiguous() else messages.contiguous()
+    g_ws = _scratch(dev)["g_ws"]
+    if g_ws.numel() < T * 64:
+        g_ws = torch.empty(T * 64, dtype=torch.float32, device=dev)
+    out = torch.empty((T, D), dtype=torch.float32, device=dev)
+    lib = library(dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    _check(lib.inkling_ctrl_fused(
+        1, 1 if use_bf16 else 0,
+        c0.data_ptr(), c0.data_ptr(), c0.data_ptr(), msg.data_ptr(),
+        getattr(layer, f"_ctrl_ffn_down{suf}").data_ptr(), None, None,
+        getattr(layer, f"_ctrl_ffn_gain{suf}").data_ptr(), None, None,
+        getattr(layer, f"_ctrl_ffn_forget{suf}").data_ptr(), None, None,
+        g_ws.data_ptr(), out.data_ptr(), None, None,
+        T, c0.stride(0), c0.stride(0), c0.stride(0), msg.stride(0), 3, float(eps), stream,
+    ), "ctrl_fused_ffn")
+    return out
+
+
+def mix_fused(blocks: list[torch.Tensor], cur: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
+    """Single-launch depth mix for D=2304, S<=8, nq<=4."""
+    states = [b if (b.dtype == torch.float32 and b.stride(-1) == 1) else b.float().contiguous() for b in blocks]
+    c = cur if (cur.dtype == torch.float32 and cur.stride(-1) == 1) else cur.float().contiguous()
+    states.append(c)
+    S = len(states)
+    T, D = c.shape
+    q = query if (query.dtype == torch.float32 and query.is_contiguous()) else query.float().contiguous()
+    nq = q.shape[0]
+    dev = c.device
+    out = torch.empty((T, nq, D), dtype=torch.float32, device=dev)
+    ptrs = (ctypes.c_void_p * S)(*(s.data_ptr() for s in states))
+    strides = (ctypes.c_int * S)(*(s.stride(0) for s in states))
+    lib = library(dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    _check(lib.inkling_mix_fused(ptrs, strides, S, q.data_ptr(), nq, out.data_ptr(), T, stream), "mix_fused")
+    return out
+
+
+def rms_pair_route(x: torch.Tensor, norm_w: torch.Tensor, eps: float,
+                   router: torch.Tensor, bias: torch.Tensor | None, w_scale: float):
+    """Fused rms_pair + router GEMV + sigmoid + exact topk-8 for T<=16, D=2304, E=128."""
+    T, D = x.shape
+    dev = x.device
+    sc = _scratch(dev)
+    xin = x if (x.dtype == torch.float32 and x.stride(-1) == 1) else x.float().contiguous()
+    nw = norm_w if (norm_w.dtype == torch.float32 and norm_w.is_contiguous()) else norm_w.float().contiguous()
+    rw = router if (router.dtype == torch.float32 and router.is_contiguous()) else router.float().contiguous()
+    bw = None if bias is None else (bias if (bias.dtype == torch.float32 and bias.is_contiguous()) else bias.float().contiguous())
+    h_bf16 = torch.empty((T, D), dtype=torch.bfloat16, device=dev)
+    ids = torch.empty((T, 8), dtype=torch.int32, device=dev)
+    weights = torch.empty((T, 8), dtype=torch.float32, device=dev)
+    lib = library(dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    _check(lib.inkling_rms_pair_route(
+        xin.data_ptr(), nw.data_ptr(), xin.stride(0), float(eps),
+        rw.data_ptr(), None if bw is None else bw.data_ptr(), float(w_scale),
+        sc["h_f32"].data_ptr(), h_bf16.data_ptr(), sc["probs"].data_ptr(), sc["sel"].data_ptr(),
+        ids.data_ptr(), weights.data_ptr(), T, stream,
+    ), "rms_pair_route")
+    return h_bf16, ids, weights
+
+
+def gate_attn_cuda(att: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    T = gate.shape[0]
+    dev = gate.device
+    a = att.reshape(T, -1)
+    if not a.is_contiguous() or a.dtype not in (torch.bfloat16, torch.float32):
+        a = a.float().contiguous()
+    g = gate if (gate.dtype == torch.bfloat16 and gate.is_contiguous()) else gate.to(torch.bfloat16).contiguous()
+    out = torch.empty((T, 3072), dtype=torch.bfloat16, device=dev)
+    lib = library(dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    _check(lib.inkling_gate_attn(
+        a.data_ptr(), 1 if a.dtype == torch.bfloat16 else 0, g.data_ptr(), out.data_ptr(), T, stream
+    ), "gate_attn")
+    return out
+
+
+def rms_pair_route_prefill(x: torch.Tensor, norm_w: torch.Tensor, eps: float,
+                           router: torch.Tensor, bias: torch.Tensor | None, w_scale: float):
+    """Exact-FP32 fused rms_pair + cuBLAS FP32 router mm + warp top-8 for prefill (T > 16, D=2304, E=128)."""
+    T, D = x.shape
+    dev = x.device
+    xin = x if (x.dtype == torch.float32 and x.stride(-1) == 1) else x.float().contiguous()
+    nw = norm_w if (norm_w.dtype == torch.float32 and norm_w.is_contiguous()) else norm_w.float().contiguous()
+    rw = router if (router.dtype == torch.float32 and router.is_contiguous()) else router.float().contiguous()
+    bw = None if bias is None else (bias if (bias.dtype == torch.float32 and bias.is_contiguous()) else bias.float().contiguous())
+    h_f32 = torch.empty((T, D), dtype=torch.float32, device=dev)
+    h_bf16 = torch.empty((T, D), dtype=torch.bfloat16, device=dev)
+    lib = library(dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    _check(lib.inkling_rms_pair_2304(
+        xin.data_ptr(), nw.data_ptr(), int(xin.stride(0)), float(eps),
+        h_f32.data_ptr(), h_bf16.data_ptr(), T, stream,
+    ), "rms_pair_2304")
+    logits = torch.mm(h_f32, rw.t())
+    ids = torch.empty((T, 8), dtype=torch.int32, device=dev)
+    weights = torch.empty((T, 8), dtype=torch.float32, device=dev)
+    _check(lib.inkling_router_logits_topk8_128(
+        logits.data_ptr(), None if bw is None else bw.data_ptr(), float(w_scale),
+        ids.data_ptr(), weights.data_ptr(), T, stream,
+    ), "router_logits_topk8_128")
+    return h_bf16, ids, weights

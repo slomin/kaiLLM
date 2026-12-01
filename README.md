@@ -12,6 +12,14 @@ inference, and exposes an OpenAI-compatible API. [vLLM](https://github.com/vllm-
 
 ## Updates
 
+- **December 1, 2026 · Available on `main`.** Faster Inkling 2 Mini kernels for
+  GPUs with compute capability 12.0 (RTX 5090, RTX PRO 6000): CUDA kernels for
+  IQ1_S, IQ2_S, IQ3_XXS, and IQ4_NL experts, faster ITQ expert kernels, and fused
+  attention and glue kernels. Other GPUs keep the previous code paths, and
+  `KAILLM_INKLING_BLACKWELL_FAST=0` turns the new ones off. On an RTX 5090 with
+  Chimachima `Q2_K_XS` (greedy, 8,192 input and 65,536 output tokens per sequence,
+  `--max-num-batched-tokens 4096`), prefill reached 12,143.5–12,493.8 tok/s.
+  Decode reached 176.6–177.0 tok/s at batch 1 and 461.7–463.4 tok/s at batch 8.
 - **November 30, 2026 · Available on `main`.** Support for the new Inkling 2 Mini
   files: [Chimachima](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ)
   and [Dondon](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) `Q2_K_XXS`
