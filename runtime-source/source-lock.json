@@ -522,7 +522,7 @@
     "vllm_gguf_plugin/inkling/loading.py": "51dd42201d9071a59d0c8c8d336def76ba6a021d40d991ab60f417d587c76586",
     "vllm_gguf_plugin/inkling/moe.py": "666fa57c8d346c60eedf2e270ec5efd5f38cab661beafe607c290fc54f813712",
     "vllm_gguf_plugin/inkling/ref.py": "11329391e12be8efa2700f7ca041257d57099bb35b2fe8486752b96d192bb786",
-    "vllm_gguf_plugin/inkling/triton_attention.py": "a2178cc977498beb4bf888a6e7742ea5872eb5dc826572f3fe908b1fc395ddc5",
+    "vllm_gguf_plugin/inkling/triton_attention.py": "e09093d64dc8b767341e92274364f2b038115fde8957b4b7db308bfcf57ad198",
     "vllm_gguf_plugin/inkling/triton_conv.py": "4df9679abea05f0002c5f56e6ec9b83daeff950f9fae13e9bfe759bf11df6cc2",
     "vllm_gguf_plugin/inkling/triton_glue.py": "ac2984cbde7ab49da1dedc9409e43bf1f352048b079b361b6fd8f5b0a3bbabe1",
     "vllm_gguf_plugin/inkling_metadata.py": "c07ef4c5cac9cafae6eef9a072c6454ec26dcc0032c42a862c99907f427daf3d",
