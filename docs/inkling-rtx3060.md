@@ -1,16 +1,16 @@
 # Inkling 2 Mini on 12 GB RTX 30-series GPUs
 
-Branch `inkling-rtx3060-speed` makes Inkling 2 Mini faster on GPUs with compute
+Since December 1, 2026, `main` runs Inkling 2 Mini faster on GPUs with compute
 capability 8.6, such as the RTX 30-series. It was measured on an RTX 3060 12 GB.
-The new kernels and defaults apply to sm_86 only for now. Other GPUs keep the
-paths of `main`, except for the changes listed at the end.
+The new kernels and defaults apply to sm_86 only for now. Other GPUs keep their
+earlier paths, except for the changes listed at the end.
 
 ## What changed on sm_86
 
 - **Prefill.** The IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS and IQ2_S gate/up experts and
   the Q2_0, Q1_0 and NVFP4 down experts run as grouped GEMMs on int8 tensor
   cores, with llama.cpp's MMQ products: Q8_1 activations and the weights'
-  exact int8 codes. `main` runs these IQ experts one routed row at a time.
+  exact int8 codes. Before, these IQ experts ran one routed row at a time.
 - **Decode.** The IQ MoE dot-product kernels handle 4 rows per warp and 4 warps
   per block, Q1_0 experts get their own decode tile, and the Chimachima ITQ
   experts get a compiled epilogue and an occupancy-sized GEMV grid.
@@ -44,14 +44,14 @@ servers used 2,048-token prefill chunks and a BF16 KV cache for Dondon
 chunks and a BF16 KV cache for Chimachima. For the 76,000-token cell, kaiLLM's
 FP8 KV cache holds 77,787 tokens, llama.cpp used a q8_0 KV cache, and the card
 still had 1 GiB free with a desktop running on it. llama.cpp can't load
-Chimachima. On the same card, `main` prefills Dondon `Q2_K_XXS` at about 208
-tok/s at both lengths, and Chimachima at 485 / 584 tok/s with decode at 47.5 /
-122.2 tok/s.
+Chimachima. On the same card, `main` before this update prefilled Dondon
+`Q2_K_XXS` at about 208 tok/s at both lengths, and Chimachima at 485 / 584
+tok/s with decode at 47.5 / 122.2 tok/s.
 
 Accuracy on 64 held-out text windows against the BF16 model (KL divergence over
 the top-10 tokens, lower is better):
 
-| File | llama.cpp | `main` | This branch |
+| File | llama.cpp | Before | After |
 |---|---:|---:|---:|
 | Dondon `Q2_K_XXS` (6.5 GB) | 0.0993 | 0.0996 | 0.0998 |
 | Dondon `Q2_K_S` (8 GB) | 0.0689 | 0.0693 | 0.0690 |
