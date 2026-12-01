@@ -255,10 +255,15 @@ static __global__ void dequantize_block_q6_K(const void * __restrict__ vx, dst_t
     y[96] = convert_from_half<dst_t>(__hmul(d, __int2half_rn(sc[6] * ((int8_t)((ql[32]  >> 4) | (((qh >> 6) & 3) << 4)) - 32))));
 }
 
-template<typename dst_t>
-static __global__ void dequantize_block_iq2_xxs(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+// IQ dequantize kernels: DQ_IQ_ROWS 256-value blocks (one warp each) per CUDA block (one-warp blocks capped an sm_86
+// SM at 16 resident warps; same per-thread work and outputs)
+#define DQ_IQ_ROWS 8
 
-    const auto i   = blockIdx.x;
+template<typename dst_t>
+static __global__ void dequantize_block_iq2_xxs(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
+
+    const int64_t i = (int64_t)blockIdx.x * blockDim.y + threadIdx.y;  // DQ_IQ_ROWS 256-value blocks per CUDA block
+    if (i >= nb) return;
     const block_iq2_xxs * x = (const block_iq2_xxs  *) vx;
 
     const auto tid = threadIdx.x;
@@ -275,9 +280,10 @@ static __global__ void dequantize_block_iq2_xxs(const void * __restrict__ vx, ds
 }
 
 template<typename dst_t>
-static __global__ void dequantize_block_iq2_xs(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+static __global__ void dequantize_block_iq2_xs(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
 
-    const auto i   = blockIdx.x;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.y + threadIdx.y;  // DQ_IQ_ROWS 256-value blocks per CUDA block
+    if (i >= nb) return;
     const block_iq2_xs * x = (const block_iq2_xs *) vx;
 
     const auto tid = threadIdx.x;
@@ -293,9 +299,10 @@ static __global__ void dequantize_block_iq2_xs(const void * __restrict__ vx, dst
 }
 
 template<typename dst_t>
-static __global__ void dequantize_block_iq2_s(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+static __global__ void dequantize_block_iq2_s(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
 
-    const auto i   = blockIdx.x;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.y + threadIdx.y;  // DQ_IQ_ROWS 256-value blocks per CUDA block
+    if (i >= nb) return;
     const block_iq2_s * x = (const block_iq2_s *) vx;
 
     const auto tid = threadIdx.x;
@@ -353,9 +360,10 @@ static __global__ void dequantize_block_iq3_s(const void * __restrict__ vx, dst_
 }
 
 template<typename dst_t>
-static __global__ void dequantize_block_iq1_s(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+static __global__ void dequantize_block_iq1_s(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
 
-    const int64_t i   = blockIdx.x;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.y + threadIdx.y;  // DQ_IQ_ROWS 256-value blocks per CUDA block
+    if (i >= nb) return;
     const block_iq1_s * x = (const block_iq1_s  *) vx;
 
     const int64_t tid = threadIdx.x;
@@ -374,9 +382,10 @@ static __global__ void dequantize_block_iq1_s(const void * __restrict__ vx, dst_
 }
 
 template<typename dst_t>
-static __global__ void dequantize_block_iq1_m(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+static __global__ void dequantize_block_iq1_m(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
 
-    const int64_t i   = blockIdx.x;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.y + threadIdx.y;  // DQ_IQ_ROWS 256-value blocks per CUDA block
+    if (i >= nb) return;
     const block_iq1_m * x = (const block_iq1_m  *) vx;
 
     const int64_t tid = threadIdx.x;
@@ -473,19 +482,19 @@ static void dequantize_row_q6_K_cuda(const void * vx, dst_t * y, const int64_t k
 template<typename dst_t>
 static void dequantize_row_iq2_xxs_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
-    dequantize_block_iq2_xxs<<<nb, 32, 0, stream>>>(vx, y);
+    dequantize_block_iq2_xxs<<<(nb + DQ_IQ_ROWS - 1) / DQ_IQ_ROWS, dim3(32, DQ_IQ_ROWS), 0, stream>>>(vx, y, nb);
 }
 
 template<typename dst_t>
 static void dequantize_row_iq2_xs_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
-    dequantize_block_iq2_xs<<<nb, 32, 0, stream>>>(vx, y);
+    dequantize_block_iq2_xs<<<(nb + DQ_IQ_ROWS - 1) / DQ_IQ_ROWS, dim3(32, DQ_IQ_ROWS), 0, stream>>>(vx, y, nb);
 }
 
 template<typename dst_t>
 static void dequantize_row_iq2_s_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
-    dequantize_block_iq2_s<<<nb, 32, 0, stream>>>(vx, y);
+    dequantize_block_iq2_s<<<(nb + DQ_IQ_ROWS - 1) / DQ_IQ_ROWS, dim3(32, DQ_IQ_ROWS), 0, stream>>>(vx, y, nb);
 }
 
 template<typename dst_t>
@@ -503,13 +512,13 @@ static void dequantize_row_iq3_s_cuda(const void * vx, dst_t * y, const int64_t 
 template<typename dst_t>
 static void dequantize_row_iq1_s_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
-    dequantize_block_iq1_s<<<nb, 32, 0, stream>>>(vx, y);
+    dequantize_block_iq1_s<<<(nb + DQ_IQ_ROWS - 1) / DQ_IQ_ROWS, dim3(32, DQ_IQ_ROWS), 0, stream>>>(vx, y, nb);
 }
 
 template<typename dst_t>
 static void dequantize_row_iq1_m_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
-    dequantize_block_iq1_m<<<nb, 32, 0, stream>>>(vx, y);
+    dequantize_block_iq1_m<<<(nb + DQ_IQ_ROWS - 1) / DQ_IQ_ROWS, dim3(32, DQ_IQ_ROWS), 0, stream>>>(vx, y, nb);
 }
 
 template<typename dst_t>
