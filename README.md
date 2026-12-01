@@ -12,6 +12,16 @@ inference, and exposes an OpenAI-compatible API. [vLLM](https://github.com/vllm-
 
 ## Updates
 
+- **Branch `inkling-rtx3060-speed` · experimental.** Faster Inkling 2 Mini on
+  RTX 30-series GPUs: int8 tensor-core prefill for the IQ, Q2_0, Q1_0 and NVFP4
+  experts, faster MoE decode kernels, an FP8 KV cache below sm_89, and less
+  start-up memory. On an RTX 3060 12 GB, Dondon `Q2_K_XXS` (6.5 GB) prefills
+  512 / 2,048 tokens at 731 / 987 tok/s (llama.cpp b12870: 649 / 674) and
+  decodes at 57.6 / 144 / 164 tok/s at batch 1 / 8 / 16 (b12870: 52.1 / 102 /
+  105). `Q2_K_S` (8 GB) prefills at 616 / 705 tok/s (b12870: 686 / 692),
+  decodes at 53.6 / 103 / 125 tok/s at batch 1 / 4 / 8 (b12870: 47.0 / 82.2 /
+  91.0), and fits a 76,000-token prompt. The new paths are on for sm_86 only
+  for now. [Inkling on RTX 30-series GPUs](docs/inkling-rtx3060.md)
 - **November 30, 2026 · Available on `main`.** Support for the new Inkling 2 Mini
   files: [Chimachima](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ)
   and [Dondon](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) `Q2_K_XXS`
