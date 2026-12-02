@@ -15,9 +15,9 @@ import triton.language as tl
 
 
 @triton.jit
-def _conv_decode_kernel(X, W, DYN, ST, SIDX, SEQ, QSL, OUT, C, offset, scale,
-                        stride_x, stride_dyn, stride_sb, stride_sc, stride_sk, stride_sidx, stride_out,
-                        NC: tl.constexpr, HAS_DYN: tl.constexpr, LIVE_METADATA: tl.constexpr, CH: tl.constexpr, BLOCK_C: tl.constexpr):
+def _conv_decode_kernel(X, W, DYN, ST, SIDX, SEQ, QSL, RES, OUT, C, offset, scale,
+                        stride_x, stride_dyn, stride_sb, stride_sc, stride_sk, stride_sidx, stride_res, stride_out,
+                        NC: tl.constexpr, HAS_DYN: tl.constexpr, LIVE_METADATA: tl.constexpr, HAS_RES: tl.constexpr, CH: tl.constexpr, BLOCK_C: tl.constexpr):
     t = tl.program_id(0)
     c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     cm = c < C
@@ -44,11 +44,15 @@ def _conv_decode_kernel(X, W, DYN, ST, SIDX, SEQ, QSL, OUT, C, offset, scale,
         # shift: column NC - 2 - j takes the newer value (the token for the last column)
         tl.store(st + (NC - 2 - j) * stride_sk, prev.to(ST.dtype.element_ty), mask=live)
         prev = h
-    tl.store(OUT + t * stride_out + c, ((x + out) * scale).to(OUT.dtype.element_ty), mask=cm)
+    val = (x + out) * scale
+    if HAS_RES:
+        val = val + tl.load(RES + t * stride_res + c, mask=cm, other=0.0).to(tl.float32)
+    tl.store(OUT + t * stride_out + c, val.to(OUT.dtype.element_ty), mask=cm)
 
 
 def conv_decode(states: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, offset: int, sidx: torch.Tensor,
-                dynamic: torch.Tensor | None = None, n_heads: int = 1, out_dtype=None, *, seq_lens=None, offsets=None) -> torch.Tensor:
+                dynamic: torch.Tensor | None = None, n_heads: int = 1, out_dtype=None, *, seq_lens=None, offsets=None,
+                residual: torch.Tensor | None = None) -> torch.Tensor:
     """states [slots, channels, n_conv - 1] (oldest first, any strides), x [T, C] (T rows = T requests; bf16 / f16 /
     f32, widened in the kernel), weight [C, n_conv] float32, sidx [T] state index of each row, dynamic
     [T, n_heads * n_conv] (any float dtype) -> [T, C] out_dtype (default x.dtype)."""
@@ -62,12 +66,14 @@ def conv_decode(states: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, off
     xin = x if x.stride(-1) == 1 else x.contiguous()
     scale = 1.0 / math.sqrt((2 if dynamic is not None else 1) * n_conv + 1)
     BLOCK_C = 256
+    res = residual if (residual is None or residual.stride(-1) == 1) else residual.contiguous()
     _conv_decode_kernel[(T, triton.cdiv(C, BLOCK_C))](
         xin, w, dyn if dyn is not None else w, states, sidx, seq_lens if seq_lens is not None else sidx,
-        offsets if offsets is not None else sidx, out, C, int(offset), scale,
+        offsets if offsets is not None else sidx, res if res is not None else out, out, C, int(offset), scale,
         xin.stride(0), dyn.stride(0) if dyn is not None else 0, states.stride(0), states.stride(1), states.stride(2),
-        sidx.stride(0), out.stride(0),
-        NC=n_conv, HAS_DYN=dynamic is not None, LIVE_METADATA=seq_lens is not None, CH=max(C // max(n_heads, 1), 1), BLOCK_C=BLOCK_C, num_warps=4)
+        sidx.stride(0), res.stride(0) if res is not None else 0, out.stride(0),
+        NC=n_conv, HAS_DYN=dynamic is not None, LIVE_METADATA=seq_lens is not None, HAS_RES=res is not None,
+        CH=max(C // max(n_heads, 1), 1), BLOCK_C=BLOCK_C, num_warps=4)
     return out
 
 
@@ -93,9 +99,9 @@ def store_conv_history(states, offset, slots, lengths, history):
 
 
 @triton.jit
-def _conv_verify_kernel(X, W, DYN, ST, SIDX, STARTS, ACCEPTED, VERIFY, SEQ, OUT, C, offset, scale,
-                        stride_x, stride_dyn, stride_sb, stride_sc, stride_sk, stride_sidx, stride_out,
-                        NC: tl.constexpr, WIDTH: tl.constexpr, HAS_DYN: tl.constexpr, CH: tl.constexpr,
+def _conv_verify_kernel(X, W, DYN, ST, SIDX, STARTS, ACCEPTED, VERIFY, SEQ, RES, OUT, C, offset, scale,
+                        stride_x, stride_dyn, stride_sb, stride_sc, stride_sk, stride_sidx, stride_res, stride_out,
+                        NC: tl.constexpr, WIDTH: tl.constexpr, HAS_DYN: tl.constexpr, HAS_RES: tl.constexpr, CH: tl.constexpr,
                         HAS_STARTS: tl.constexpr, HAS_ACCEPTED: tl.constexpr, LIVE: tl.constexpr, BLOCK_C: tl.constexpr):
     request = tl.program_id(0)
     c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
@@ -133,7 +139,10 @@ def _conv_verify_kernel(X, W, DYN, ST, SIDX, STARTS, ACCEPTED, VERIFY, SEQ, OUT,
             out = tl.fma(h, tl.load(W + c * NC + NC - 1 - lag, mask=mask, other=0.0), out)
             if HAS_DYN:
                 out = tl.fma(h, tl.load(DYN + t * stride_dyn + (c // CH) * NC + lag, mask=mask, other=0.0).to(tl.float32), out)
-        tl.store(OUT + t * stride_out + c, (x + out) * scale, mask=mask)
+        val = (x + out) * scale
+        if HAS_RES:
+            val = val + tl.load(RES + t * stride_res + c, mask=mask, other=0.0).to(tl.float32)
+        tl.store(OUT + t * stride_out + c, val.to(OUT.dtype.element_ty), mask=mask)
     # The anchor always commits. Preserve every following candidate so the next
     # scheduler step can start after the accepted prefix. Ascending columns keep
     # the previous history readable while it shifts left in place.
@@ -146,7 +155,7 @@ def _conv_verify_kernel(X, W, DYN, ST, SIDX, STARTS, ACCEPTED, VERIFY, SEQ, OUT,
         tl.store(state + col * stride_sk, value, mask=mask)
 
 
-def conv_verify(states, x, weight, offset, metadata, dynamic=None, n_heads=1, out_dtype=None):
+def conv_verify(states, x, weight, offset, metadata, dynamic=None, n_heads=1, out_dtype=None, residual=None):
     channels, taps = weight.shape
     requests = int(metadata.num_decodes)
     indices = metadata.state_indices_tensor_d.reshape(requests, -1)[:, 0]
@@ -155,32 +164,340 @@ def conv_verify(states, x, weight, offset, metadata, dynamic=None, n_heads=1, ou
     xin = x if x.stride(-1) == 1 else x.contiguous()
     if dynamic is not None and dynamic.stride(-1) != 1:
         dynamic = dynamic.contiguous()
+    res = residual if (residual is None or residual.stride(-1) == 1) else residual.contiguous()
     out = torch.empty(x.shape, dtype=out_dtype or x.dtype, device=x.device)
     if int(metadata.num_decode_tokens) < x.shape[0]:
-        out[int(metadata.num_decode_tokens):].zero_()
+        if res is None:
+            out[int(metadata.num_decode_tokens):].zero_()
+        else:
+            out[int(metadata.num_decode_tokens):].copy_(res[int(metadata.num_decode_tokens):])
     scale = 1.0 / math.sqrt((2 if dynamic is not None else 1) * taps + 1)
     _conv_verify_kernel[(requests, triton.cdiv(channels, 256))](
         xin, weight.float().contiguous(), dynamic if dynamic is not None else xin, states, indices,
         starts if starts is not None else indices, accepted if accepted is not None else indices, indices, indices,
-        out, channels, int(offset), scale, xin.stride(0), dynamic.stride(0) if dynamic is not None else 0,
-        states.stride(0), states.stride(1), states.stride(2), indices.stride(0), out.stride(0),
-        NC=taps, WIDTH=states.shape[-1], HAS_DYN=dynamic is not None, CH=channels // n_heads,
+        res if res is not None else out, out, channels, int(offset), scale,
+        xin.stride(0), dynamic.stride(0) if dynamic is not None else 0,
+        states.stride(0), states.stride(1), states.stride(2), indices.stride(0),
+        res.stride(0) if res is not None else 0, out.stride(0),
+        NC=taps, WIDTH=states.shape[-1], HAS_DYN=dynamic is not None, HAS_RES=res is not None, CH=channels // n_heads,
         HAS_STARTS=starts is not None, HAS_ACCEPTED=accepted is not None, LIVE=False, BLOCK_C=256, num_warps=4)
     return out
 
 
-def conv_verify_graph(states, x, weight, offset, md, out, dynamic, heads):
+def conv_verify_graph(states, x, weight, offset, md, out, dynamic, heads, residual=None):
     """Overwrite only verify rows, retaining the accepted prefix of the previous step."""
     channels, taps = weight.shape
     slots = md.slots()
     x = x if x.stride(-1) == 1 else x.contiguous()
     if dynamic is not None and dynamic.stride(-1) != 1:
         dynamic = dynamic.contiguous()
+    res = residual if (residual is None or residual.stride(-1) == 1) else residual.contiguous()
     scale = 1.0 / math.sqrt((2 if dynamic is not None else 1) * taps + 1)
     _conv_verify_kernel[(slots.shape[0], triton.cdiv(channels, 256))](
         x, weight.float().contiguous(), dynamic if dynamic is not None else x, states, slots,
-        md.offsets, md.accepted, md.verify, md.seq_lens, out, channels, offset, scale,
-        x.stride(0), dynamic.stride(0) if dynamic is not None else 0,
-        *states.stride(), slots.stride(0), out.stride(0), NC=taps, WIDTH=states.shape[-1],
-        HAS_DYN=dynamic is not None, CH=channels // heads, HAS_STARTS=True, HAS_ACCEPTED=True,
+        md.offsets, md.accepted, md.verify, md.seq_lens, res if res is not None else out, out,
+        channels, offset, scale, x.stride(0), dynamic.stride(0) if dynamic is not None else 0,
+        *states.stride(), slots.stride(0), res.stride(0) if res is not None else 0, out.stride(0),
+        NC=taps, WIDTH=states.shape[-1], HAS_DYN=dynamic is not None, HAS_RES=res is not None,
+        CH=channels // heads, HAS_STARTS=True, HAS_ACCEPTED=True,
         LIVE=True, BLOCK_C=256, num_warps=4)
+
+
+@triton.jit
+def _conv_prefill_kernel(
+    X, W, DYN, ST, TOK_LP, TOK_SIDX, TOK_INIT, RES, OUT,
+    T, C, offset, scale,
+    stride_x, stride_dyn, stride_sb, stride_sc, stride_sk, stride_res, stride_out,
+    NC: tl.constexpr, HAS_DYN: tl.constexpr, HAS_RES: tl.constexpr, CH: tl.constexpr,
+    BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    pid_t = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+    c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    tm = t < T
+    cm = c < C
+    mask = tm[:, None] & cm[None, :]
+
+    lp = tl.load(TOK_LP + t, mask=tm, other=NC)
+    need_hist = tl.min(lp, axis=0) < (NC - 1)
+
+    x0 = tl.load(X + t[:, None] * stride_x + c[None, :], mask=mask, other=0.0).to(tl.float32)
+    w0 = tl.load(W + c * NC + (NC - 1), mask=cm, other=0.0)
+    acc = x0 * w0[None, :]
+    if HAS_DYN:
+        head = c // CH
+        d0 = tl.load(DYN + t[:, None] * stride_dyn + head[None, :] * NC, mask=mask, other=0.0).to(tl.float32)
+        acc = tl.fma(x0, d0, acc)
+
+    if need_hist:
+        sidx = tl.load(TOK_SIDX + t, mask=tm, other=0).to(tl.int64)
+        has_init = tl.load(TOK_INIT + t, mask=tm, other=0) != 0
+        for lag in tl.static_range(1, NC):
+            wl = tl.load(W + c * NC + (NC - 1 - lag), mask=cm, other=0.0)
+            from_x = (lp >= lag) & tm
+            t_src = tl.where(from_x, t - lag, 0)
+            xv = tl.load(X + t_src[:, None] * stride_x + c[None, :], mask=from_x[:, None] & cm[None, :], other=0.0).to(tl.float32)
+            from_h = (~from_x) & tm & has_init
+            h_col = tl.where(from_h, (NC - 1) + lp - lag, 0).to(tl.int64)
+            hv = tl.load(
+                ST + sidx[:, None] * stride_sb + (offset + c[None, :]) * stride_sc + h_col[:, None] * stride_sk,
+                mask=from_h[:, None] & cm[None, :], other=0.0,
+            ).to(tl.float32)
+            xl = tl.where(from_x[:, None], xv, hv)
+            acc = tl.fma(xl, wl[None, :], acc)
+            if HAS_DYN:
+                dl = tl.load(DYN + t[:, None] * stride_dyn + head[None, :] * NC + lag, mask=mask, other=0.0).to(tl.float32)
+                acc = tl.fma(xl, dl, acc)
+    else:
+        for lag in tl.static_range(1, NC):
+            wl = tl.load(W + c * NC + (NC - 1 - lag), mask=cm, other=0.0)
+            xl = tl.load(X + (t[:, None] - lag) * stride_x + c[None, :], mask=mask, other=0.0).to(tl.float32)
+            acc = tl.fma(xl, wl[None, :], acc)
+            if HAS_DYN:
+                dl = tl.load(DYN + t[:, None] * stride_dyn + head[None, :] * NC + lag, mask=mask, other=0.0).to(tl.float32)
+                acc = tl.fma(xl, dl, acc)
+
+    val = (x0 + acc) * scale
+    if HAS_RES:
+        val = val + tl.load(RES + t[:, None] * stride_res + c[None, :], mask=mask, other=0.0).to(tl.float32)
+    tl.store(OUT + t[:, None] * stride_out + c[None, :], val.to(OUT.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _conv_prefill_update_state_kernel(
+    X, ST, START, QLEN, SIDX, INIT, C, offset,
+    stride_x, stride_sb, stride_sc, stride_sk,
+    H1: tl.constexpr, WIDTH: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    r = tl.program_id(0)
+    c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    cm = c < C
+    start = tl.load(START + r).to(tl.int64)
+    qlen = tl.load(QLEN + r).to(tl.int64)
+    sidx = tl.load(SIDX + r).to(tl.int64)
+    has_init = tl.load(INIT + r) != 0
+    st = ST + sidx * stride_sb + (offset + c) * stride_sc
+    for col in tl.static_range(H1):
+        ntime = qlen - H1 + col
+        if ntime >= 0:
+            v = tl.load(X + (start + ntime) * stride_x + c, mask=cm, other=0.0).to(ST.dtype.element_ty)
+        else:
+            src_col = H1 + ntime
+            v = tl.load(st + src_col * stride_sk, mask=cm & has_init, other=0.0).to(ST.dtype.element_ty)
+        tl.store(st + col * stride_sk, v, mask=cm)
+    for col in tl.static_range(H1, WIDTH):
+        tl.store(st + col * stride_sk, tl.zeros([BLOCK_C], dtype=ST.dtype.element_ty), mask=cm)
+
+
+def conv_prefill(
+    states: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, offset: int,
+    start: torch.Tensor, qlen: torch.Tensor, sidx: torch.Tensor, init: torch.Tensor,
+    tok_lp: torch.Tensor, tok_sidx: torch.Tensor, tok_init: torch.Tensor,
+    T: int, dynamic: torch.Tensor | None = None, n_heads: int = 1, out_dtype=None,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-pass Triton prefill short-conv (fuses optional dynamic taps + residual add) + state update."""
+    C = x.shape[1]
+    n_conv = weight.shape[-1]
+    H1 = n_conv - 1
+    width = states.shape[-1]
+    odt = out_dtype or x.dtype
+    out = torch.empty_like(x, dtype=odt)
+    if T == 0:
+        if residual is None:
+            out.zero_()
+        else:
+            out.copy_(residual)
+        return out
+    xin = x if x.stride(-1) == 1 else x.contiguous()
+    w = weight if (weight.dtype == torch.float32 and weight.is_contiguous()) else weight.float().contiguous()
+    dyn = dynamic
+    if dyn is not None and dyn.stride(-1) != 1:
+        dyn = dyn.contiguous()
+    res = residual
+    if res is not None and res.stride(-1) != 1:
+        res = res.contiguous()
+    scale = 1.0 / math.sqrt((2 if dyn is not None else 1) * n_conv + 1)
+    BLOCK_T, BLOCK_C = 64, 64
+    _conv_prefill_kernel[(triton.cdiv(T, BLOCK_T), triton.cdiv(C, BLOCK_C))](
+        xin, w, dyn if dyn is not None else w, states, tok_lp, tok_sidx, tok_init,
+        res if res is not None else out, out,
+        T, C, int(offset), scale,
+        xin.stride(0), dyn.stride(0) if dyn is not None else 0,
+        states.stride(0), states.stride(1), states.stride(2),
+        res.stride(0) if res is not None else 0, out.stride(0),
+        NC=n_conv, HAS_DYN=dyn is not None, HAS_RES=res is not None,
+        CH=max(C // max(n_heads, 1), 1), BLOCK_T=BLOCK_T, BLOCK_C=BLOCK_C, num_warps=4,
+    )
+    if x.shape[0] > T:
+        if res is None:
+            out[T:].zero_()
+        else:
+            out[T:].copy_(res[T:])
+    npf = start.shape[0]
+    _conv_prefill_update_state_kernel[(npf, triton.cdiv(C, 256))](
+        xin, states, start, qlen, sidx, init, C, int(offset),
+        xin.stride(0), states.stride(0), states.stride(1), states.stride(2),
+        H1=H1, WIDTH=width, BLOCK_C=256, num_warps=4,
+    )
+    return out
+
+
+@triton.jit
+def _conv_prefill_graph_kernel(
+    X, W, DYN, ST, TOK_LP, TOK_SIDX, TOK_INIT, TOK_PF, TOK_VALID, RES, OUT,
+    T, C, offset, scale,
+    stride_x, stride_dyn, stride_sb, stride_sc, stride_sk, stride_res, stride_out,
+    NC: tl.constexpr, HAS_DYN: tl.constexpr, HAS_RES: tl.constexpr, CH: tl.constexpr,
+    BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    pid_t = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+    c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    tm = t < T
+    cm = c < C
+
+    is_pf = (tl.load(TOK_PF + t, mask=tm, other=0) != 0) & tm
+    is_valid = (tl.load(TOK_VALID + t, mask=tm, other=0) != 0) & tm
+    is_pad = tm & (~is_valid)
+
+    any_pf = tl.max(is_pf.to(tl.int32), axis=0)
+    if any_pf == 0:
+        any_pad = tl.max(is_pad.to(tl.int32), axis=0)
+        if any_pad != 0:
+            pad_mask = is_pad[:, None] & cm[None, :]
+            if HAS_RES:
+                rv = tl.load(RES + t[:, None] * stride_res + c[None, :], mask=pad_mask, other=0.0).to(tl.float32)
+            else:
+                rv = tl.zeros([BLOCK_T, BLOCK_C], dtype=tl.float32)
+            tl.store(OUT + t[:, None] * stride_out + c[None, :], rv.to(OUT.dtype.element_ty), mask=pad_mask)
+        return
+
+    pf_mask = is_pf[:, None] & cm[None, :]
+    lp = tl.load(TOK_LP + t, mask=is_pf, other=NC)
+    need_hist = tl.min(lp, axis=0) < (NC - 1)
+
+    x0 = tl.load(X + t[:, None] * stride_x + c[None, :], mask=pf_mask, other=0.0).to(tl.float32)
+    w0 = tl.load(W + c * NC + (NC - 1), mask=cm, other=0.0)
+    acc = x0 * w0[None, :]
+    if HAS_DYN:
+        head = c // CH
+        d0 = tl.load(DYN + t[:, None] * stride_dyn + head[None, :] * NC, mask=pf_mask, other=0.0).to(tl.float32)
+        acc = tl.fma(x0, d0, acc)
+
+    if need_hist:
+        sidx = tl.load(TOK_SIDX + t, mask=is_pf, other=0).to(tl.int64)
+        has_init = tl.load(TOK_INIT + t, mask=is_pf, other=0) != 0
+        for lag in tl.static_range(1, NC):
+            wl = tl.load(W + c * NC + (NC - 1 - lag), mask=cm, other=0.0)
+            from_x = (lp >= lag) & is_pf
+            t_src = tl.where(from_x, t - lag, 0)
+            xv = tl.load(X + t_src[:, None] * stride_x + c[None, :], mask=from_x[:, None] & cm[None, :], other=0.0).to(tl.float32)
+            from_h = (~from_x) & is_pf & has_init
+            h_col = tl.where(from_h, (NC - 1) + lp - lag, 0).to(tl.int64)
+            hv = tl.load(
+                ST + sidx[:, None] * stride_sb + (offset + c[None, :]) * stride_sc + h_col[:, None] * stride_sk,
+                mask=from_h[:, None] & cm[None, :], other=0.0,
+            ).to(tl.float32)
+            xl = tl.where(from_x[:, None], xv, hv)
+            acc = tl.fma(xl, wl[None, :], acc)
+            if HAS_DYN:
+                dl = tl.load(DYN + t[:, None] * stride_dyn + head[None, :] * NC + lag, mask=pf_mask, other=0.0).to(tl.float32)
+                acc = tl.fma(xl, dl, acc)
+    else:
+        for lag in tl.static_range(1, NC):
+            wl = tl.load(W + c * NC + (NC - 1 - lag), mask=cm, other=0.0)
+            xl = tl.load(X + (t[:, None] - lag) * stride_x + c[None, :], mask=pf_mask, other=0.0).to(tl.float32)
+            acc = tl.fma(xl, wl[None, :], acc)
+            if HAS_DYN:
+                dl = tl.load(DYN + t[:, None] * stride_dyn + head[None, :] * NC + lag, mask=pf_mask, other=0.0).to(tl.float32)
+                acc = tl.fma(xl, dl, acc)
+
+    val = (x0 + acc) * scale
+    if HAS_RES:
+        val = val + tl.load(RES + t[:, None] * stride_res + c[None, :], mask=pf_mask, other=0.0).to(tl.float32)
+    tl.store(OUT + t[:, None] * stride_out + c[None, :], val.to(OUT.dtype.element_ty), mask=pf_mask)
+
+    any_pad = tl.max(is_pad.to(tl.int32), axis=0)
+    if any_pad != 0:
+        pad_mask = is_pad[:, None] & cm[None, :]
+        if HAS_RES:
+            rv = tl.load(RES + t[:, None] * stride_res + c[None, :], mask=pad_mask, other=0.0).to(tl.float32)
+        else:
+            rv = tl.zeros([BLOCK_T, BLOCK_C], dtype=tl.float32)
+        tl.store(OUT + t[:, None] * stride_out + c[None, :], rv.to(OUT.dtype.element_ty), mask=pad_mask)
+
+
+@triton.jit
+def _conv_prefill_graph_update_state_kernel(
+    X, ST, OFFSETS, SLOTS, SEQ, VERIFY, C, offset,
+    stride_x, stride_sb, stride_sc, stride_sk,
+    H1: tl.constexpr, WIDTH: tl.constexpr, HAS_VERIFY: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    r = tl.program_id(0)
+    if HAS_VERIFY and tl.load(VERIFY + r) != 0:
+        return
+    slot = tl.load(SLOTS + r).to(tl.int64)
+    if slot <= 0:
+        return
+    start = tl.load(OFFSETS + r).to(tl.int64)
+    qlen = tl.load(OFFSETS + r + 1).to(tl.int64) - start
+    if qlen <= 0:
+        return
+    has_init = tl.load(SEQ + r) > qlen
+    c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    cm = c < C
+    st = ST + slot * stride_sb + (offset + c) * stride_sc
+    for col in tl.static_range(H1):
+        ntime = qlen - H1 + col
+        if ntime >= 0:
+            v = tl.load(X + (start + ntime) * stride_x + c, mask=cm, other=0.0).to(ST.dtype.element_ty)
+        else:
+            src_col = H1 + ntime
+            v = tl.load(st + src_col * stride_sk, mask=cm & has_init, other=0.0).to(ST.dtype.element_ty)
+        tl.store(st + col * stride_sk, v, mask=cm)
+    for col in tl.static_range(H1, WIDTH):
+        tl.store(st + col * stride_sk, tl.zeros([BLOCK_C], dtype=ST.dtype.element_ty), mask=cm)
+
+
+def conv_prefill_graph(
+    states: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, offset: int,
+    md, slots: torch.Tensor, tok_lp: torch.Tensor, tok_sidx: torch.Tensor,
+    tok_init: torch.Tensor, tok_pf: torch.Tensor, tok_valid: torch.Tensor,
+    out: torch.Tensor, dynamic: torch.Tensor | None = None, n_heads: int = 1,
+    residual: torch.Tensor | None = None, skip_verify: bool = True,
+) -> None:
+    """Single-pass CUDA-graph-safe Triton prefill conv over ConvGraphMetadata (zero 3D allocs)."""
+    T, C = x.shape
+    n_conv = weight.shape[-1]
+    H1 = n_conv - 1
+    width = states.shape[-1]
+    xin = x if x.stride(-1) == 1 else x.contiguous()
+    w = weight if (weight.dtype == torch.float32 and weight.is_contiguous()) else weight.float().contiguous()
+    dyn = dynamic
+    if dyn is not None and dyn.stride(-1) != 1:
+        dyn = dyn.contiguous()
+    res = residual
+    if res is not None and res.stride(-1) != 1:
+        res = res.contiguous()
+    scale = 1.0 / math.sqrt((2 if dyn is not None else 1) * n_conv + 1)
+    BLOCK_T = 32 if T <= 48 else 64
+    BLOCK_C = 64
+    _conv_prefill_graph_kernel[(triton.cdiv(T, BLOCK_T), triton.cdiv(C, BLOCK_C))](
+        xin, w, dyn if dyn is not None else w, states, tok_lp, tok_sidx, tok_init, tok_pf, tok_valid,
+        res if res is not None else out, out,
+        T, C, int(offset), scale,
+        xin.stride(0), dyn.stride(0) if dyn is not None else 0,
+        states.stride(0), states.stride(1), states.stride(2),
+        res.stride(0) if res is not None else 0, out.stride(0),
+        NC=n_conv, HAS_DYN=dyn is not None, HAS_RES=res is not None,
+        CH=max(C // max(n_heads, 1), 1), BLOCK_T=BLOCK_T, BLOCK_C=BLOCK_C, num_warps=4,
+    )
+    has_v = skip_verify and md.verify is not None
+    _conv_prefill_graph_update_state_kernel[(slots.shape[0], triton.cdiv(C, 256))](
+        xin, states, md.offsets, slots, md.seq_lens, md.verify if has_v else slots, C, int(offset),
+        xin.stride(0), states.stride(0), states.stride(1), states.stride(2),
+        H1=H1, WIDTH=width, HAS_VERIFY=has_v, BLOCK_C=256, num_warps=4,
+    )

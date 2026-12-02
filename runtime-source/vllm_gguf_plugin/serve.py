@@ -92,6 +92,10 @@ def parser():
         "--compute-capability",
         help="Explicit target for a CPU-only dry run, for example 12.0",
     )
+    result.add_argument(
+        "--trust-me-bro", action="store_true",
+        help="Enable opt-in approximate optimizations (Quest BF16 sparse global attention, FP8 prefill MoE, mixed54 dense weights; strict no-op without this flag, never quantizes KV cache)",
+    )
     return result
 
 
@@ -166,10 +170,20 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         tokens = 5 if args.spec_tokens is None else args.spec_tokens
         if not 1 <= tokens < config['block_size']:
             raise ValueError(f"Inkling DSpark requires between 1 and {config['block_size'] - 1} draft tokens")
+        from .inkling import chima_verifier as _cv
+        adaptive_v = os.getenv('KAILLM_DSPARK_ADAPTIVE', '1') != '0' and not _cv.enabled()
+        draft_sm = 'greedy' if _cv.enabled() else os.getenv('KAILLM_DSPARK_SAMPLE', 'probabilistic')
         spec = {'method': 'dflash', 'model': str(directory), 'num_speculative_tokens': tokens,
-                'attention_backend': 'TRITON_ATTN', 'draft_load_config': {'load_format': 'auto'}, 'kv_cache_dtype': 'auto'}
-        family = {**family, 'cudagraph_mode': 'FULL',
-                  'environment': {**family.get('environment', {}), 'KAILLM_INKLING_FULL_GRAPHS': '1'}}
+                'attention_backend': 'TRITON_ATTN', 'draft_load_config': {'load_format': 'auto'}, 'kv_cache_dtype': 'auto',
+                'draft_sample_method': draft_sm,
+                'enable_adaptive_verification': adaptive_v}
+        dspark_cg_mode = 'FULL_DECODE_ONLY' if (adaptive_v and args.max_num_batched_tokens > 512) else 'FULL'
+        dspark_env = {**family.get('environment', {}), 'KAILLM_INKLING_FULL_GRAPHS': '1'}
+        if adaptive_v:
+            dspark_env['VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN'] = os.getenv(
+                'VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN', '32768'
+            )
+        family = {**family, 'cudagraph_mode': dspark_cg_mode, 'environment': dspark_env}
     elif getattr(args, "dspine", None):
         spec, tokens = dspine_speculative_config(args)
     elif speculation == "mtp":
@@ -204,7 +218,8 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         if family.get('eager') or graph_mode == 'FULL_DECODE_ONLY' or os.getenv('KAILLM_PREFILL_GRAPHS', '1') == '0':
             raise ValueError('This model configuration does not provide full prefill and decode CUDA graphs')
         graph_mode = 'FULL'
-    prefill_graphs = os.getenv("KAILLM_PREFILL_GRAPHS", "1") != "0" and graph_mode != "FULL_DECODE_ONLY"
+    default_pf_graphs = "0" if (getattr(args, "dspark", None) and args.max_num_batched_tokens > 512) else "1"
+    prefill_graphs = os.getenv("KAILLM_PREFILL_GRAPHS", default_pf_graphs) != "0" and graph_mode != "FULL_DECODE_ONLY"
     from .inkling import chima_verifier
 
     chima_xs_verifier = chima_verifier.enabled()
@@ -222,8 +237,14 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         # decode / verification graphs only: prefill chunks run eagerly (their graphs hold the largest activation
         # pool; ~1 % of a chunk's time on an RTX 3060), which leaves that memory to the KV cache
         rows = args.max_num_seqs * (tokens + 1)
-        captures = [c for c in captures if c <= 2 * rows] or [rows]
-        if graph_mode == "FULL_DECODE_ONLY":
+        if getattr(args, "dspark", None) and tokens > 0:
+            if spec and spec.get("enable_adaptive_verification"):
+                captures = sorted({c for c in range(1, min(rows, 8) + 1)} | {c for c in range(8, rows + 1, 2)} | {rows})
+            else:
+                captures = sorted({c for c in captures if c <= rows} | {q * (tokens + 1) for q in range(1, args.max_num_seqs + 1)})
+        else:
+            captures = [c for c in captures if c <= 2 * rows] or [rows]
+        if graph_mode == "FULL_DECODE_ONLY" and not (spec and spec.get("enable_adaptive_verification")):
             # decode graphs only: finer sizes (a step runs in the next captured size, padded rows cost MoE reads)
             captures = sorted({c for c in range(1, min(rows, 8) + 1)} | set(range(8, rows + 1, 4)) | {rows})
     graph = {
@@ -274,7 +295,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     command += chat_options(args, family, forwarded) + forwarded
     environment = dict(selected["environment"])
     environment.update(family.get("environment", {}))
-    if getattr(args, "dspark", None):
+    if getattr(args, "dspark", None) and chima_xs_verifier:
         environment["KAILLM_HUMMING_DETERMINISTIC"] = "1"
     if chima_xs_verifier:
         environment["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
@@ -289,6 +310,8 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         environment["CUDA_VISIBLE_DEVICES"] = args.device
     if args.cpu_cache_dir is not None:
         environment["VLLM_GGUF_YAQA_PREFILL_CPU_CACHE_DIR"] = args.cpu_cache_dir
+    if getattr(args, "trust_me_bro", False):
+        environment["KAILLM_TRUST_ME_BRO"] = "1"
     return {
         "command": command, "environment": environment,
         "num_speculative_tokens": tokens, "capture_sizes": captures,

@@ -146,18 +146,27 @@ def _mix_rows_ok(blocks, cur) -> bool:
 
 
 def mix(blocks, cur, query):
-    if (MIX_KERNEL and cur.is_cuda and cur.shape[0] <= MIX_MAX_T and R.DT == torch.float32
-            and _mix_rows_ok(blocks, cur)):
-        from .triton_glue import mix_fused
-        return mix_fused(blocks, cur, query)
+    if (MIX_KERNEL and cur.is_cuda and R.DT == torch.float32 and _mix_rows_ok(blocks, cur)):
+        if cur.shape[0] <= MIX_MAX_T:
+            from .triton_glue import mix_fused
+            return mix_fused(blocks, cur, query)
+        if cur.shape[1] == 2304 and query.shape[0] <= 4:
+            from .glue_cuda import depth_mix_cuda
+            res = depth_mix_cuda(blocks, cur, query)
+            if res is not None:
+                return res
     return _fn("mix", cur)(blocks, cur, query)
 
 
 def control(cur, message, down, gain, forget):
-    if (CONTROL_KERNEL and cur.is_cuda and cur.shape[0] <= CONTROL_MAX_T and R.DT == torch.float32
+    if (CONTROL_KERNEL and cur.is_cuda and R.DT == torch.float32
             and cur.dtype == torch.float32 and message.dtype == torch.float32):
-        from .triton_glue import control_fused
-        return control_fused(cur, message, down, gain, forget)
+        if cur.shape[0] <= CONTROL_MAX_T:
+            from .triton_glue import control_fused
+            return control_fused(cur, message, down, gain, forget)
+        if cur.shape[1] == 2304 and down.shape[0] == 64:
+            from .triton_glue import control_prefill_fused
+            return control_prefill_fused(cur, message, down, gain, forget)
     return _fn("control", cur)(cur, message, down, gain, forget)
 
 

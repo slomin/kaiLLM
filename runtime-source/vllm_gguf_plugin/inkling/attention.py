@@ -44,9 +44,11 @@ def write_kv(cache: torch.Tensor, k: torch.Tensor, v: torch.Tensor, slot_mapping
         one = _UNIT_SCALE.get(cache.device)
         if one is None:
             one = _UNIT_SCALE[cache.device] = torch.ones(1, dtype=torch.float32, device=cache.device)
-        ops.reshape_and_cache_flash(k.to(src_dtype).contiguous(), v.to(src_dtype).contiguous(), page[..., :D],
+        kc = k if (k.dtype == src_dtype and k.is_contiguous()) else k.to(src_dtype).contiguous()
+        vc = v if (v.dtype == src_dtype and v.is_contiguous()) else v.to(src_dtype).contiguous()
+        ops.reshape_and_cache_flash(kc, vc, page[..., :D],
                                     page[..., D:], slot_mapping[:T], "fp8_e4m3" if fp8 else "auto", one, one)
-        return
+        return kc, vc
     bs = cache.shape[2]
     s = slot_mapping[:T].long()
     ok = s >= 0
@@ -105,6 +107,7 @@ class InklingAttnMetadata:
     tiles: torch.Tensor | None = None        # decode-only batches: persistent (request, 0) tiles (CUDA graphs)
     verify_width: int = 1
     one_pass_decode: bool = False
+    all_zero_ctx: bool = False
 
 
 def _backend_classes():
@@ -123,6 +126,10 @@ def _backend_classes():
         def __init__(self, kv_cache_spec: AttentionSpec, layer_names, vllm_config: VllmConfig, device):
             self.kv_cache_spec = kv_cache_spec
             self.max_verify_width = vllm_config.num_speculative_tokens + 1
+            self.adaptive_verification = bool(
+                vllm_config.speculative_config is not None
+                and getattr(vllm_config.speculative_config, "enable_adaptive_verification", False)
+            )
             n = max(int(vllm_config.scheduler_config.max_num_seqs), 1)
             self.decode_tiles = torch.stack([torch.arange(n, dtype=torch.int32), torch.zeros(n, dtype=torch.int32)],
                                             dim=1).to(device)
@@ -135,12 +142,34 @@ def _backend_classes():
             tiles = None
             if m.max_query_len <= 1 and m.num_reqs <= self.decode_tiles.shape[0]:
                 tiles = self.decode_tiles[:max(m.num_reqs, 1)]
+            all_zero_ctx = False
+            if tiles is None and m.max_query_len > 1:
+                if m.num_reqs == 1:
+                    all_zero_ctx = (m.max_seq_len == m.max_query_len)
+                elif seq_cpu is not None and m.query_start_loc_cpu is not None:
+                    q_lens_cpu = m.query_start_loc_cpu[1:m.num_reqs + 1] - m.query_start_loc_cpu[:m.num_reqs]
+                    all_zero_ctx = bool((seq_cpu[:m.num_reqs] == q_lens_cpu).all())
+            vw = m.max_query_len if 1 < m.max_query_len <= self.max_verify_width else 1
+            if self.adaptive_verification and 1 < m.max_query_len <= self.max_verify_width:
+                vw = self.max_verify_width
             return InklingAttnMetadata(
                 num_reqs=m.num_reqs, num_actual_tokens=m.num_actual_tokens, max_query_len=m.max_query_len,
                 max_seq_len=m.max_seq_len, query_start_loc=m.query_start_loc,
                 query_start_loc_cpu=m.query_start_loc_cpu, seq_lens=m.seq_lens, seq_lens_cpu=seq_cpu,
                 block_table=m.block_table_tensor, slot_mapping=m.slot_mapping, tiles=tiles,
-                verify_width=m.max_query_len if 1 < m.max_query_len <= self.max_verify_width else 1)
+                verify_width=vw, all_zero_ctx=all_zero_ctx)
+
+        def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata):
+            md = self.build(0, common_attn_metadata)
+            md.all_zero_ctx = False
+            if self.adaptive_verification:
+                t_act = int(common_attn_metadata.num_actual_tokens)
+                if t_act == 1:
+                    md.tiles = self.decode_tiles[:1]
+                    md.verify_width = 1
+                elif 1 < t_act < md.verify_width:
+                    md.verify_width = t_act
+            return md
 
     class InklingAttnImpl(AttentionImplBase):
         def __init__(self, *args, **kwargs):
@@ -153,6 +182,10 @@ def _backend_classes():
         @staticmethod
         def get_name() -> str:
             return "INKLING_REL"
+
+        @classmethod
+        def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+            return True
 
         @staticmethod
         def get_builder_cls():
@@ -203,6 +236,8 @@ class InklingKVCache(nn.Module):
         if AttentionLayerBase not in type(self).__mro__:
             raise TypeError("use make_kv_cache()")
         self.kv_cache = torch.tensor([])
+        self.quest_kmin: torch.Tensor | None = None
+        self.quest_kmax: torch.Tensor | None = None
         self.num_kv_heads, self.head_dim, self.dtype = num_kv_heads, head_dim, dtype
         self.prefix, self.cache_config = prefix, cache_config
         ctx = get_current_vllm_config().compilation_config.static_forward_context
@@ -227,6 +262,25 @@ class InklingKVCache(nn.Module):
         md = get_forward_context().attn_metadata
         return None if md is None else (md[self.prefix] if isinstance(md, dict) else md)
 
+    def ensure_quest_buffers(self):
+        """Lazily allocate BF16 per-page K min/max metadata for Quest sparse global attention."""
+        if self.window is not None:
+            return None, None
+        if os.environ.get("KAILLM_TRUST_ME_BRO") != "1" or os.environ.get("KAILLM_T2_QUEST", "1") == "0":
+            return None, None
+        c = self.kv_cache
+        if not c.is_cuda or c.numel() == 0 or c.dtype != torch.bfloat16 or c.shape[2] != 16:
+            return None, None
+        num_blocks, hkv = c.shape[0], c.shape[1]
+        d = self.head_dim
+        if (self.quest_kmin is None or self.quest_kmin.shape != (num_blocks, hkv, d)
+                or self.quest_kmin.device != c.device):
+            if torch.cuda.is_current_stream_capturing():
+                return None, None
+            self.quest_kmin = torch.zeros((num_blocks, hkv, d), dtype=torch.bfloat16, device=c.device)
+            self.quest_kmax = torch.zeros((num_blocks, hkv, d), dtype=torch.bfloat16, device=c.device)
+        return self.quest_kmin, self.quest_kmax
+
 
 _KV_CLS = None
 
@@ -244,15 +298,32 @@ def attend(cache_layer: InklingKVCache, q, k, v, rel, sink, bias, positions, sca
     run) the call attends within the batch as one sequence (the result is unused)."""
     md = cache_layer.metadata()
     if md is None:
+        if q.is_cuda and (cache_layer.kv_cache.numel() == 0 or q.shape[0] > 512):
+            return torch.zeros_like(q)
         from .ref import attention
         pos = torch.arange(q.shape[0], device=q.device)
         return attention(q, k, v, rel, bias, sink, pos, pos, scale, window, extent).to(q.dtype)
-    write_kv(cache_layer.kv_cache, k, v, md.slot_mapping)
+    kv_written = write_kv(cache_layer.kv_cache, k, v, md.slot_mapping)
     use_triton = q.is_cuda and IMPL in ("auto", "triton")
     if use_triton:
         from .triton_attention import rel_attention_triton
-        return rel_attention_triton(q, rel, sink, bias, positions, cache_layer.kv_cache, md, scale, window, extent)
+        kc, vc = kv_written if isinstance(kv_written, tuple) else (None, None)
+        qkmin, qkmax = cache_layer.ensure_quest_buffers()
+        return rel_attention_triton(q, rel, sink, bias, positions, cache_layer.kv_cache, md, scale, window, extent,
+                                    k_contig=kc, v_contig=vc, quest_kmin=qkmin, quest_kmax=qkmax)
     return rel_attention_torch(q, rel, sink, bias, positions, cache_layer.kv_cache, md, scale, window, extent)
+
+
+def attend_prepped(cache_layer: InklingKVCache, q, rel, sink, bias, positions, scale, window, extent,
+                   k_contig=None, v_contig=None):
+    """Attend when k/v have already been written into cache_layer.kv_cache by post_proj_write_kv_cuda."""
+    md = cache_layer.metadata()
+    if md is None:
+        return torch.zeros_like(q, dtype=torch.float32)
+    from .triton_attention import rel_attention_triton
+    qkmin, qkmax = cache_layer.ensure_quest_buffers()
+    return rel_attention_triton(q, rel, sink, bias, positions, cache_layer.kv_cache, md, scale, window, extent,
+                                k_contig=k_contig, v_contig=v_contig, quest_kmin=qkmin, quest_kmax=qkmax)
 
 
 def triton_available() -> bool:
@@ -263,5 +334,5 @@ def triton_available() -> bool:
         return False
 
 
-__all__ = ["attend", "make_kv_cache", "inkling_attn_backend", "write_kv", "read_kv", "rel_attention_torch",
+__all__ = ["attend", "attend_prepped", "make_kv_cache", "inkling_attn_backend", "write_kv", "read_kv", "rel_attention_torch",
            "InklingAttnMetadata", "math"]

@@ -14,6 +14,9 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 class InklingDSparkSpeculator(DSparkSpeculator):
     _speculator_name = 'Inkling DSpark'
 
+    def draft_logits_spec(self, vllm_config):
+        return torch.float32, 0.0
+
     def __init__(self, vllm_config, device):
         super().__init__(vllm_config, device)
         c = self.draft_model_config.hf_config
@@ -82,6 +85,8 @@ class InklingDSparkSpeculator(DSparkSpeculator):
                     for layer in model.model.layers:
                         if layer.window == 1024:
                             layer.self_attn._inkling_prepare_window = prepare_window
+        from .dspark_quant import optimize_dspark_model
+        optimize_dspark_model(model)
         return model
 
     def prepare_context_anchor(self, num_reqs, query_start_loc, num_rejected):
@@ -104,18 +109,19 @@ class InklingDSparkSpeculator(DSparkSpeculator):
         positions = self.sample_pos[:n].reshape(num_reqs, steps)
         indices = self.sample_idx_mapping[:n].reshape(num_reqs, steps)
         head = self.model.markov
+        folded_bias = getattr(head, 'folded_bias', None)
         if head.folded:
+            from .dspark_quant import markov_logits_fused
             base = self.model.compute_logits(h.reshape(n, -1)).reshape(num_reqs, steps, -1)
         for i in range(steps):
             hidden = h[:, i]
             state, delta = head.step(prev, state, hidden, self.anchor_context[:num_reqs])
             if head.folded:
-                logits = base[:, i, :c.unpadded_vocab_size].float() + delta.float()
-                if head.softcap:
-                    logits = head.softcap * (logits / head.softcap).tanh()
+                logits = markov_logits_fused(base[:, i], delta, folded_bias, head.softcap,
+                                             c.unpadded_vocab_size, c.vocab_size)
             else:
                 logits = head.logits(hidden, delta, self.model.compute_logits)[:, :c.unpadded_vocab_size]
-            logits = F.pad(logits, (0, c.vocab_size - c.unpadded_vocab_size), value=-float('inf'))
+                logits = F.pad(logits, (0, c.vocab_size - c.unpadded_vocab_size), value=-float('inf'))
             prev = self._sample_logits(logits, indices[:, i], positions[:, i], i)
             self.draft_tokens[:num_reqs, i] = prev
         if self._capturing_query and torch.cuda.is_current_stream_capturing():

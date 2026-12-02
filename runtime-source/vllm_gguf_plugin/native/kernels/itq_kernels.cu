@@ -2947,6 +2947,8 @@ itq_moe_gemv_all_kernel(const uint32_t* __restrict__ words, const long long* __r
   if (table2_g)
     for (int i = threadIdx.x; i < 1024; i += WARPS * 32) t2[i] = table2_g[i];
   __syncthreads();
+  pdl_wait();
+  pdl_trigger();
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int rt = m >> 4, ct = n >> 4;
   const int items = rows * rt;
@@ -2986,12 +2988,11 @@ extern "C" int itq_moe_gemv_all(const void* words, const void* woff, const void*
   const int items = rows * (m >> 4);
   const int blocks = std::max(1, std::min(sm_count() * 4, (items + WARPS - 1) / WARPS));
 #define L(P) if (prefetch == P) { \
-    itq_moe_gemv_all_kernel<WARPS, P><<<blocks, WARPS * 32, smem, stream>>>( \
+    return launch_k(itq_moe_gemv_all_kernel<WARPS, P>, dim3(blocks), dim3(WARPS * 32), smem, stream, \
         reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff), \
         reinterpret_cast<const int*>(fmt), reinterpret_cast<const float*>(wscale), reinterpret_cast<const int*>(ids), \
         rows, act_div, reinterpret_cast<const int*>(table4), reinterpret_cast<const int*>(table2), \
-        reinterpret_cast<const int*>(xq), reinterpret_cast<const float*>(xs), nb, reinterpret_cast<float*>(y), m, n); \
-    return int(cudaGetLastError()); }
+        reinterpret_cast<const int*>(xq), reinterpret_cast<const float*>(xs), nb, reinterpret_cast<float*>(y), m, n); }
   L(1) L(2) L(4)
 #undef L
   return int(cudaErrorInvalidValue);
@@ -3016,4 +3017,504 @@ extern "C" int itq_prep_rows(const void* x, int x_is_bf16, const void* pis, cons
   P(32) P(64) P(128) P(256) P(512) P(1024) P(2048) P(4096)
 #undef P
   return int(cudaErrorInvalidValue);
+}
+
+// ====================================================================================================
+// Inkling-2-Mini ITQ MoE optimizations:
+//   1. itq_decode_bf16_all: 1-launch BF16 decode for all active experts (with wscale folded in)
+//   2. itq_prep_rows_fast128: register/half-warp FWHT-128 decode prep (zero smem, PDL)
+//   3. itq_moe_post_situ_prep_decode / _prefill: fuses gate_up post + pos + SiTu + down prep
+//   4. itq_moe_post_combine: fuses down post + pos + expert weights + sum over top-k
+// ====================================================================================================
+namespace {
+
+// Pure register + half-warp (16 lanes x 8 vals = 128) unnormalized FWHT.
+__device__ __forceinline__ void fwht128_halfwarp(float (&v)[8], unsigned mask) {
+#pragma unroll
+  for (int h = 1; h < 8; h <<= 1)
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+      if ((r & h) == 0) {
+        const float a = v[r], c = v[r + h];
+        v[r] = a + c;
+        v[r + h] = a - c;
+      }
+  const int hl = threadIdx.x & 15;
+#pragma unroll
+  for (int mk = 1; mk < 16; mk <<= 1) {
+    const bool upper = (hl & mk) != 0;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const float o = __shfl_xor_sync(mask, v[r], mk);
+      v[r] = upper ? o - v[r] : v[r] + o;
+    }
+  }
+}
+
+template <int BPS, int TB>
+__device__ __forceinline__ void decode_expert_bf16_body(
+    const uint32_t* __restrict__ words, const int* __restrict__ table,
+    __nv_bfloat16* __restrict__ out, int m, int n, float wscale, int blk_in_exp, int blks_per_exp) {
+  constexpr int TW = fmt_words(BPS);
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
+  const int r = lane & 15, half = lane >> 4, lane_base = lane & 16;
+  const int ct = n >> 4, tiles = (m >> 4) * ct;
+  const int total_pairs = (tiles + 1) >> 1;
+  const int start_pair = blk_in_exp * warps + warp;
+  const int step_pair = blks_per_exp * warps;
+  for (int pair = start_pair; pair < total_pairs; pair += step_pair) {
+    const int tile = pair * 2 + half;
+    const bool valid = tile < tiles;
+    const TileWords<BPS> myword = tile_words<BPS, direct_words<BPS, 1>()>(
+        words + size_t(valid ? tile : 0) * TW, r, valid);
+    int wd[4];
+    row_words<BPS, TB, direct_words<BPS, 1>()>(myword, r, lane_base, table, wd);
+    if (!valid) continue;
+    const int rb = tile / ct, cb = tile - rb * ct;
+    __nv_bfloat162 v[8];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int p = wd[k];
+      v[2 * k]     = __floats2bfloat162_rn(float(int8_t(p & 0xff)) * wscale,
+                                           float(int8_t((p >> 8) & 0xff)) * wscale);
+      v[2 * k + 1] = __floats2bfloat162_rn(float(int8_t((p >> 16) & 0xff)) * wscale,
+                                           float(int8_t(p >> 24)) * wscale);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(out + size_t(rb * 16 + r) * n + cb * 16);
+    dst[0] = *reinterpret_cast<const uint4*>(&v[0]);
+    dst[1] = *reinterpret_cast<const uint4*>(&v[4]);
+  }
+}
+
+__global__ void __launch_bounds__(256)
+itq_decode_bf16_all_kernel(const uint32_t* __restrict__ words, const long long* __restrict__ woff,
+                           const int* __restrict__ fmt, const float* __restrict__ wscale,
+                           const int* __restrict__ expert_offs,
+                           const int* __restrict__ table4_g, const int* __restrict__ table2_g,
+                           __nv_bfloat16* __restrict__ out, int E, int m, int n) {
+  const int e = blockIdx.y;
+  if (expert_offs) {
+    const int prev = e > 0 ? expert_offs[e - 1] : 0;
+    if (expert_offs[e] == prev) return;
+  }
+  const int code = __ldg(fmt + e);
+  const bool is_v2 = fmt_v2(code);
+  extern __shared__ int table[];
+  if (is_v2) {
+    for (int i = threadIdx.x; i < 1024; i += blockDim.x) table[i] = table2_g[i];
+  } else {
+    for (int i = threadIdx.x; i < 4096; i += blockDim.x) table[i] = table4_g[i];
+  }
+  __syncthreads();
+  const uint32_t* ebase = words + __ldg(woff + e);
+  __nv_bfloat16* eout = out + size_t(e) * m * n;
+  const float sc = __ldg(wscale + e);
+  switch (code) {
+#define D4(B) case B: decode_expert_bf16_body<B, 12>(ebase, table, eout, m, n, sc, blockIdx.x, gridDim.x); break;
+#define D2(B) case B: decode_expert_bf16_body<B, 10>(ebase, table, eout, m, n, sc, blockIdx.x, gridDim.x); break;
+    D4(4) D4(5) D4(6) D4(7) D4(8) D4(9) D4(10) D4(11) D4(12)
+    D2(35) D2(36) D2(37) D2(38) D2(39) D2(40)
+#undef D4
+#undef D2
+    default: break;
+  }
+}
+
+// Fast register FWHT-128 decode prep: grid (n / 128, rows), 16 threads? Use 2 blocks per warp or 32 threads for 256 cols!
+// Actually grid ((n / 128 + 1) / 2, rows) or 16 threads per block wastes half a warp -> launch dim3(rows) with (n/128)*16 threads!
+// For n=2304 (18 blocks of 128 = 288 threads = 9 warps) or n=1152 (9 blocks of 128 = 144 threads, pad to 160 = 5 warps)!
+template <typename T>
+__global__ void __launch_bounds__(288)
+itq_prep_rows_fast128_kernel(const T* __restrict__ x, const int8_t* __restrict__ su,
+                             int* __restrict__ xq, float* __restrict__ xs,
+                             int rows, int n, int x_stride, int nb) {
+  const int b = blockIdx.x;
+  const int blk128 = threadIdx.x >> 4;
+  const int n_blks = n >> 7;
+  if (b >= rows || blk128 >= n_blks) return;
+  const int hl = threadIdx.x & 15;
+  const int col = blk128 * 128 + hl * 8;
+  const uint2 sg = *reinterpret_cast<const uint2*>(su + col);
+  pdl_wait();
+  pdl_trigger();
+  float v[8];
+  load8(x + size_t(b) * x_stride + col, v);
+#pragma unroll
+  for (int r = 0; r < 8; ++r)
+    v[r] *= float(int8_t(((r < 4 ? sg.x : sg.y) >> (8 * (r & 3))) & 0xffu));
+  const unsigned mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
+  fwht128_halfwarp(v, mask);
+  const float norm = rsqrtf(128.f);
+  float amax = 0.f;
+#pragma unroll
+  for (int r = 0; r < 8; ++r) amax = fmaxf(amax, fabsf(v[r]));
+  amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
+  const float scale = amax > 0.f ? amax / 127.f : 1.f;
+  unsigned w0 = 0, w1 = 0;
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    w0 |= (unsigned(__float2int_rn(v[r] / scale)) & 0xffu) << (8 * r);
+    w1 |= (unsigned(__float2int_rn(v[r + 4] / scale)) & 0xffu) << (8 * r);
+  }
+  reinterpret_cast<uint2*>(xq)[pm_word(b, col, nb) >> 1] = make_uint2(w0, w1);
+  if ((hl & 3) == 0) xs[pm_scale(b, col, nb)] = scale * norm;
+}
+
+// Fast BF16 prefill prep for block128 (grid (rows), 288 threads for n=2304):
+__global__ void __launch_bounds__(288)
+itq_prep_bf16_fast128_kernel(const __nv_bfloat16* __restrict__ x, const int8_t* __restrict__ su,
+                             __nv_bfloat16* __restrict__ xr, int rows, int n, int x_stride) {
+  const int b = blockIdx.x;
+  const int blk128 = threadIdx.x >> 4;
+  const int n_blks = n >> 7;
+  if (b >= rows || blk128 >= n_blks) return;
+  const int hl = threadIdx.x & 15;
+  const int col = blk128 * 128 + hl * 8;
+  const uint2 sg = *reinterpret_cast<const uint2*>(su + col);
+  float v[8];
+  load8(x + size_t(b) * x_stride + col, v);
+#pragma unroll
+  for (int r = 0; r < 8; ++r)
+    v[r] *= float(int8_t(((r < 4 ? sg.x : sg.y) >> (8 * (r & 3))) & 0xffu));
+  const unsigned mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
+  fwht128_halfwarp(v, mask);
+  const float norm = rsqrtf(128.f);
+  __nv_bfloat162 h[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    h[i] = __floats2bfloat162_rn(v[2 * i] * norm, v[2 * i + 1] * norm);
+  *reinterpret_cast<uint4*>(xr + size_t(b) * n + col) = *reinterpret_cast<const uint4*>(h);
+}
+
+// Fused gate_up post (m=2304, block_out=256) + pos + SiTu(beta, lb) + down prep (n=1152, block_in=128)
+// Works for BOTH decode (IS_DECODE=true, T_IN=float -> xq/xs int8) and prefill (IS_DECODE=false, T_IN=__nv_bfloat16 -> xr BF16)
+// Grid: (R), Block: 288 threads (9 warps).
+template <typename T_IN, bool IS_DECODE>
+__global__ void __launch_bounds__(288)
+itq_moe_post_situ_prep_kernel(const T_IN* __restrict__ y, const int8_t* __restrict__ gu_sv,
+                              const float* __restrict__ gu_pos, const int* __restrict__ ids,
+                              const int8_t* __restrict__ dn_su,
+                              int* __restrict__ xq, float* __restrict__ xs, __nv_bfloat16* __restrict__ xr,
+                              int R, int nb, float beta, float lb) {
+  __shared__ __align__(16) float sm[2304];
+  const int row = blockIdx.x;
+  if (row >= R) return;
+  const int warp = threadIdx.x >> 5;   // 0..8 (9 blocks of 256)
+  const int lane = threadIdx.x & 31;
+  const int col256 = warp * 256 + lane * 8;
+
+  // Load constants before PDL wait
+  const uint2 sv_raw = *reinterpret_cast<const uint2*>(gu_sv + col256);
+  const int e = __ldg(ids + row);
+  float posv[8];
+  if (gu_pos && e >= 0) {
+    load8(gu_pos + size_t(e) * 2304 + col256, posv);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) posv[i] = 1.f;
+  }
+  uint2 su_raw = make_uint2(0, 0);
+  const int dn_col = warp * 128 + lane * 8;
+  if (lane < 16) su_raw = *reinterpret_cast<const uint2*>(dn_su + dn_col);
+
+  pdl_wait();
+  pdl_trigger();
+
+  // Stage 1: gate_up post (256-block register FWHT + sv + BF16 round + pos)
+  float v[8];
+  load8(y + size_t(row) * 2304 + col256, v);
+  fwht_regs<1>(v, nullptr, true);
+  const float norm256 = rsqrtf(256.f);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float sgn = float(int8_t(((i < 4 ? sv_raw.x : sv_raw.y) >> (8 * (i & 3))) & 0xffu));
+    float val = __bfloat162float(__float2bfloat16_rn(v[i] * norm256 * sgn));
+    v[i] = val * posv[i];
+  }
+  float4* sm_dst = reinterpret_cast<float4*>(sm + col256);
+  sm_dst[0] = make_float4(v[0], v[1], v[2], v[3]);
+  sm_dst[1] = make_float4(v[4], v[5], v[6], v[7]);
+  __syncthreads();
+
+  // Stage 2: lanes 0..15 of each of the 9 warps handle one 128-element block of down input (9 * 128 = 1152)
+  if (lane < 16) {
+    float g[8], u[8], h[8];
+    load8(sm + dn_col, g);
+    load8(sm + 1152 + dn_col, u);
+    const float inv_beta = 1.f / beta;
+    const float inv_lb = lb > 0.f ? (1.f / lb) : 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float act = beta * tanhf(g[i] * inv_beta) * (1.f / (1.f + __expf(-g[i])));
+      float up = lb > 0.f ? (lb * tanhf(u[i] * inv_lb)) : u[i];
+      float hv = __bfloat162float(__float2bfloat16_rn(act * up));
+      float sgn = float(int8_t(((i < 4 ? su_raw.x : su_raw.y) >> (8 * (i & 3))) & 0xffu));
+      h[i] = hv * sgn;
+    }
+    fwht128_halfwarp(h, 0x0000ffffu);
+    const float norm128 = rsqrtf(128.f);
+    if constexpr (IS_DECODE) {
+      float amax = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(h[i]));
+      amax = fmaxf(amax, __shfl_xor_sync(0x0000ffffu, amax, 1));
+      amax = fmaxf(amax, __shfl_xor_sync(0x0000ffffu, amax, 2));
+      const float scale = amax > 0.f ? amax / 127.f : 1.f;
+      unsigned w0 = 0, w1 = 0;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        w0 |= (unsigned(__float2int_rn(h[i] / scale)) & 0xffu) << (8 * i);
+        w1 |= (unsigned(__float2int_rn(h[i + 4] / scale)) & 0xffu) << (8 * i);
+      }
+      reinterpret_cast<uint2*>(xq)[pm_word(row, dn_col, nb) >> 1] = make_uint2(w0, w1);
+      if ((lane & 3) == 0) xs[pm_scale(row, dn_col, nb)] = scale * norm128;
+    } else {
+      __nv_bfloat162 out_h[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        out_h[i] = __floats2bfloat162_rn(h[2 * i] * norm128, h[2 * i + 1] * norm128);
+      *reinterpret_cast<uint4*>(xr + size_t(row) * 1152 + dn_col) = *reinterpret_cast<const uint4*>(out_h);
+    }
+  }
+}
+
+// Fused down post (m=2304, block_out=256) + pos + routing weights + sum over k=8 experts -> out [T, 2304] float32.
+// If inv_perm != nullptr, reads y at row = inv_perm[t*8 + j] (for prefill sorted output without un-sorting!).
+// Grid: (9, T), Block: 256 threads (8 warps = 1 warp per expert slot j=0..7).
+template <typename T_IN>
+__global__ void __launch_bounds__(256)
+itq_moe_post_combine_kernel(const T_IN* __restrict__ y, const int8_t* __restrict__ sv,
+                            const float* __restrict__ pos, const int* __restrict__ ids,
+                            const float* __restrict__ weights, const int* __restrict__ inv_perm,
+                            float* __restrict__ out, int T, int K_TOP) {
+  __shared__ __align__(16) float sm[8 * 256];
+  const int b256 = blockIdx.x;    // 0..8
+  const int t = blockIdx.y;       // 0..T-1
+  if (t >= T) return;
+  const int j = threadIdx.x >> 5; // 0..7 (expert slot)
+  const int lane = threadIdx.x & 31;
+  const int col = b256 * 256 + lane * 8;
+
+  const uint2 sv_raw = *reinterpret_cast<const uint2*>(sv + col);
+  int e = -1;
+  float wj = 0.f;
+  int y_row = 0;
+  float posv[8];
+  if (j < K_TOP) {
+    const int slot = t * K_TOP + j;
+    e = __ldg(ids + slot);
+    wj = __ldg(weights + slot);
+    y_row = inv_perm ? __ldg(inv_perm + slot) : slot;
+    if (pos && e >= 0) {
+      load8(pos + size_t(e) * 2304 + col, posv);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) posv[i] = 1.f;
+    }
+  }
+
+  pdl_wait();
+  pdl_trigger();
+
+  if (j < K_TOP) {
+    float v[8];
+    load8(y + size_t(y_row) * 2304 + col, v);
+    fwht_regs<1>(v, nullptr, true);
+    const float norm256 = rsqrtf(256.f);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float sgn = float(int8_t(((i < 4 ? sv_raw.x : sv_raw.y) >> (8 * (i & 3))) & 0xffu));
+      float val = __bfloat162float(__float2bfloat16_rn(v[i] * norm256 * sgn));
+      v[i] = val * posv[i] * wj;
+    }
+    float4* sm_dst = reinterpret_cast<float4*>(sm + j * 256 + lane * 8);
+    sm_dst[0] = make_float4(v[0], v[1], v[2], v[3]);
+    sm_dst[1] = make_float4(v[4], v[5], v[6], v[7]);
+  }
+  __syncthreads();
+
+  const int idx = threadIdx.x; // 0..255
+  float sum = 0.f;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    if (k < K_TOP) sum += sm[k * 256 + idx];
+  }
+  out[size_t(t) * 2304 + b256 * 256 + idx] = sum;
+}
+
+template <int BPS, int TB>
+__device__ __forceinline__ void decode_expert_i8_body(const uint32_t* __restrict__ words,
+                                                      const int* __restrict__ table,
+                                                      int8_t* __restrict__ out, int m, int n,
+                                                      int blk_idx, int blk_stride) {
+  constexpr int TW = fmt_words(BPS);
+  const int ct = n >> 4, rt = m >> 4, tiles = rt * ct;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int half = lane >> 4, r = lane & 15, lane_base = half * 16;
+  const int pairs = (tiles + 1) >> 1;
+  for (int pair = blk_idx * 8 + warp; pair < pairs; pair += blk_stride * 8) {
+    const int tile = pair * 2 + half;
+    const bool valid = tile < tiles;
+    const TileWords<BPS> myword = tile_words<BPS, direct_words<BPS, 1>()>(
+        words + size_t(valid ? tile : 0) * TW, r, valid);
+    int wd[4];
+    row_words<BPS, TB, direct_words<BPS, 1>()>(myword, r, lane_base, table, wd);
+    if (!valid) continue;
+    const int rb = tile / ct, cb = tile - rb * ct;
+    *reinterpret_cast<int4*>(out + size_t(rb * 16 + r) * n + cb * 16) = make_int4(wd[0], wd[1], wd[2], wd[3]);
+  }
+}
+
+__global__ void __launch_bounds__(256)
+itq_decode_i8_all_kernel(const uint32_t* __restrict__ words, const long long* __restrict__ woff,
+                         const int* __restrict__ fmt, const int* __restrict__ expert_offs,
+                         const int* __restrict__ table4_g, const int* __restrict__ table2_g,
+                         int8_t* __restrict__ out, int E, int m, int n) {
+  const int e = blockIdx.y;
+  if (expert_offs) {
+    const int prev = e > 0 ? expert_offs[e - 1] : 0;
+    if (expert_offs[e] == prev) return;
+  }
+  const int code = __ldg(fmt + e);
+  const bool is_v2 = fmt_v2(code);
+  extern __shared__ int table[];
+  if (is_v2) {
+    for (int i = threadIdx.x; i < 1024; i += blockDim.x) table[i] = table2_g[i];
+  } else {
+    for (int i = threadIdx.x; i < 4096; i += blockDim.x) table[i] = table4_g[i];
+  }
+  __syncthreads();
+  const uint32_t* ebase = words + __ldg(woff + e);
+  int8_t* eout = out + size_t(e) * m * n;
+  switch (code) {
+#define D4(B) case B: decode_expert_i8_body<B, 12>(ebase, table, eout, m, n, blockIdx.x, gridDim.x); break;
+#define D2(B) case B: decode_expert_i8_body<B, 10>(ebase, table, eout, m, n, blockIdx.x, gridDim.x); break;
+    D4(4) D4(5) D4(6) D4(7) D4(8) D4(9) D4(10) D4(11) D4(12)
+    D2(35) D2(36) D2(37) D2(38) D2(39) D2(40)
+#undef D4
+#undef D2
+    default: break;
+  }
+}
+
+}  // namespace
+
+extern "C" int itq_decode_i8_all(const void* words, const void* woff, const void* fmt,
+                                 const void* expert_offs, const void* table4, const void* table2,
+                                 void* out, int E, int m, int n, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (m % 16 || n % 16 || E < 1) return int(cudaErrorInvalidValue);
+  const size_t smem = sizeof(int) * (table4 ? 4096 : 1024);
+  const int blks_per_exp = 4;
+  dim3 grid(blks_per_exp, E);
+  itq_decode_i8_all_kernel<<<grid, 256, smem, stream>>>(
+      reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
+      reinterpret_cast<const int*>(fmt), reinterpret_cast<const int*>(expert_offs),
+      reinterpret_cast<const int*>(table4), reinterpret_cast<const int*>(table2),
+      reinterpret_cast<int8_t*>(out), E, m, n);
+  return int(cudaGetLastError());
+}
+
+extern "C" int itq_decode_bf16_all(const void* words, const void* woff, const void* fmt, const void* wscale,
+                                   const void* expert_offs, const void* table4, const void* table2,
+                                   void* out, int E, int m, int n, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (m % 16 || n % 16 || E < 1) return int(cudaErrorInvalidValue);
+  const size_t smem = sizeof(int) * (table4 ? 4096 : 1024);
+  const int blks_per_exp = 4;  // 4 * 128 = 512 blocks -> saturates 170 SMs with minimal table load overhead
+  dim3 grid(blks_per_exp, E);
+  itq_decode_bf16_all_kernel<<<grid, 256, smem, stream>>>(
+      reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
+      reinterpret_cast<const int*>(fmt), reinterpret_cast<const float*>(wscale),
+      reinterpret_cast<const int*>(expert_offs),
+      reinterpret_cast<const int*>(table4), reinterpret_cast<const int*>(table2),
+      reinterpret_cast<__nv_bfloat16*>(out), E, m, n);
+  return int(cudaGetLastError());
+}
+
+extern "C" int itq_prep_rows_fast128(const void* x, int x_is_bf16, const void* su, void* xq, void* xs,
+                                     int rows, int n, int x_stride, int nb, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (n % 128 || n > 2304 || rows < 1 || nb < rows) return int(cudaErrorInvalidValue);
+  const int threads = ((n >> 7) * 16 + 31) & ~31;  // 288 for 2304, 160 for 1152
+  if (x_is_bf16) {
+    return launch_k(itq_prep_rows_fast128_kernel<__nv_bfloat16>, dim3(rows), dim3(threads), 0, stream,
+                    reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const int8_t*>(su),
+                    reinterpret_cast<int*>(xq), reinterpret_cast<float*>(xs), rows, n, x_stride, nb);
+  }
+  return launch_k(itq_prep_rows_fast128_kernel<float>, dim3(rows), dim3(threads), 0, stream,
+                  reinterpret_cast<const float*>(x), reinterpret_cast<const int8_t*>(su),
+                  reinterpret_cast<int*>(xq), reinterpret_cast<float*>(xs), rows, n, x_stride, nb);
+}
+
+extern "C" int itq_prep_bf16_fast128(const void* x, const void* su, void* xr,
+                                     int rows, int n, int x_stride, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (n % 128 || n > 2304 || rows < 1) return int(cudaErrorInvalidValue);
+  const int threads = ((n >> 7) * 16 + 31) & ~31;
+  itq_prep_bf16_fast128_kernel<<<dim3(rows), dim3(threads), 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const int8_t*>(su),
+      reinterpret_cast<__nv_bfloat16*>(xr), rows, n, x_stride);
+  return int(cudaGetLastError());
+}
+
+extern "C" int itq_moe_post_situ_prep_decode(const void* y, const void* gu_sv, const void* gu_pos,
+                                             const void* ids, const void* dn_su,
+                                             void* xq, void* xs, int R, int nb,
+                                             float beta, float lb, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  return launch_k(itq_moe_post_situ_prep_kernel<float, true>, dim3(R), dim3(288), 0, stream,
+                  reinterpret_cast<const float*>(y), reinterpret_cast<const int8_t*>(gu_sv),
+                  reinterpret_cast<const float*>(gu_pos), reinterpret_cast<const int*>(ids),
+                  reinterpret_cast<const int8_t*>(dn_su),
+                  reinterpret_cast<int*>(xq), reinterpret_cast<float*>(xs), (__nv_bfloat16*) nullptr,
+                  R, nb, beta, lb);
+}
+
+extern "C" int itq_moe_post_situ_prep_prefill(const void* y_bf16, const void* gu_sv, const void* gu_pos,
+                                              const void* sorted_e, const void* dn_su,
+                                              void* xr_bf16, int R,
+                                              float beta, float lb, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  itq_moe_post_situ_prep_kernel<__nv_bfloat16, false><<<dim3(R), dim3(288), 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(y_bf16), reinterpret_cast<const int8_t*>(gu_sv),
+      reinterpret_cast<const float*>(gu_pos), reinterpret_cast<const int*>(sorted_e),
+      reinterpret_cast<const int8_t*>(dn_su),
+      (int*) nullptr, (float*) nullptr, reinterpret_cast<__nv_bfloat16*>(xr_bf16),
+      R, R, beta, lb);
+  return int(cudaGetLastError());
+}
+
+extern "C" int itq_moe_post_situ_prep_prefill_f32(const void* y_f32, const void* gu_sv, const void* gu_pos,
+                                                  const void* sorted_e, const void* dn_su,
+                                                  void* xr_bf16, int R,
+                                                  float beta, float lb, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  itq_moe_post_situ_prep_kernel<float, false><<<dim3(R), dim3(288), 0, stream>>>(
+      reinterpret_cast<const float*>(y_f32), reinterpret_cast<const int8_t*>(gu_sv),
+      reinterpret_cast<const float*>(gu_pos), reinterpret_cast<const int*>(sorted_e),
+      reinterpret_cast<const int8_t*>(dn_su),
+      (int*) nullptr, (float*) nullptr, reinterpret_cast<__nv_bfloat16*>(xr_bf16),
+      R, R, beta, lb);
+  return int(cudaGetLastError());
+}
+
+extern "C" int itq_moe_post_combine(const void* y, int y_is_bf16, const void* sv, const void* pos,
+                                    const void* ids, const void* weights, const void* inv_perm,
+                                    void* out, int T, int k_top, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (k_top < 1 || k_top > 8) return int(cudaErrorInvalidValue);
+  if (y_is_bf16) {
+    return launch_k(itq_moe_post_combine_kernel<__nv_bfloat16>, dim3(9, T), dim3(256), 0, stream,
+                    reinterpret_cast<const __nv_bfloat16*>(y), reinterpret_cast<const int8_t*>(sv),
+                    reinterpret_cast<const float*>(pos), reinterpret_cast<const int*>(ids),
+                    reinterpret_cast<const float*>(weights), reinterpret_cast<const int*>(inv_perm),
+                    reinterpret_cast<float*>(out), T, k_top);
+  }
+  return launch_k(itq_moe_post_combine_kernel<float>, dim3(9, T), dim3(256), 0, stream,
+                  reinterpret_cast<const float*>(y), reinterpret_cast<const int8_t*>(sv),
+                  reinterpret_cast<const float*>(pos), reinterpret_cast<const int*>(ids),
+                  reinterpret_cast<const float*>(weights), reinterpret_cast<const int*>(inv_perm),
+                  reinterpret_cast<float*>(out), T, k_top);
 }

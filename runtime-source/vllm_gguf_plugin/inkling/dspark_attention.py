@@ -16,8 +16,11 @@ def local_block_attention(q, k, v, positions, block_table, cache, window, block_
     requests = rows // block_length
     if requests * block_length != rows:
         raise ValueError('Inkling DSpark expects one complete query block per request')
-    if (prepare_window is not None and requests == 1 and k.shape[1:] == (8, 128)
-            and window == 1024 and block_length == 6 and cache.shape[2] in (16, 32, 64)
+    if prepare_window is None:
+        from .spark_draft_local_kv import prepare_window as _default_prepare_window
+        prepare_window = _default_prepare_window
+    if (prepare_window is not None and requests >= 1 and block_length >= 1
+            and cache.shape[2] in (16, 32, 64)
             and block_table.stride(1) == 1 and cache.dtype == k.dtype == torch.bfloat16):
         keys, values, keep = prepare_window(k, v, positions, block_table, cache, window, block_length, tile=512)
     else:

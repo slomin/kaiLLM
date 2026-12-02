@@ -20,7 +20,7 @@ from ..native.cuda_architecture import bind_library_architecture, device_archite
 from .yaqa_cuda import build_cuda_library
 
 SOURCE = Path(__file__).parents[1] / "native/kernels/itq_kernels.cu"
-BUILD_CONTRACT = "sm86-itq-v1-dp4a-gemv-prep-post-decode-vocab-bps12-r6-addnorm-v2b8-moe1"
+BUILD_CONTRACT = "sm86-itq-v1-dp4a-gemv-prep-post-decode-vocab-bps12-r6-addnorm-v2b8-moe2"
 _LIBRARIES: dict = {}
 MAX_DECODE_ROWS = 16          # dp4a decode kernels (and the vocabulary head's classes)
 MAX_MMA_ROWS = 64             # tensor-core decode GEMVs (sm_80+, ITQ_MMA != 0): MTP verification and larger batches

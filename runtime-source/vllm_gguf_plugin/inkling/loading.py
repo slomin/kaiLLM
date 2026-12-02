@@ -45,6 +45,7 @@ def load_inkling_weights(model, weights) -> set[str]:
         loaded.add(name)
     device = next(model.parameters()).device
     load_itq_experts(model, device)
+    load_native_controllers(model, device)
     for name, m in mods.items():
         if isinstance(m, InklingExperts):
             m.finalize(device)
@@ -89,3 +90,64 @@ def load_itq_experts(model, device) -> int:
         if ex.itq_down is not None and (ex.itq_down.rows != ex.D or ex.itq_down.n != ex.F):
             raise ValueError(f"layer {L}: itq-moe down shape does not match [{ex.D}, {ex.F}]")
     return len(found)
+
+
+def load_native_controllers(model, device) -> int:
+    """Repack native GGUF Q8_0 (int8 + fp16 scale) and BF16 loop controller weights losslessly onto GPU."""
+    import re
+    import gguf
+    import numpy as np
+    from .glue_cuda import NativeCtrlWeights
+
+    if not torch.cuda.is_available() or device.type != "cuda":
+        return 0
+    layers = model.model.layers
+    raw_by_layer: dict = {}
+    pat = re.compile(r"^blk\.(\d+)\.loop_(q|k|v|ffn)_ctrl_(down|gain|forget)\.weight$")
+    for path in getattr(model, "gguf_paths", []):
+        reader = gguf.GGUFReader(str(path))
+        for t in reader.tensors:
+            m = pat.match(t.name)
+            if m is None:
+                continue
+            qt = int(t.tensor_type)
+            if qt not in (8, 30):
+                continue
+            L, cc, part = int(m.group(1)), m.group(2), m.group(3)
+            cols, rows = int(t.shape[0]), int(t.shape[1])
+            if qt == 8:
+                raw = t.data.view(np.uint8).reshape(rows, cols // 32, 34)
+                d = torch.from_numpy(
+                    np.ascontiguousarray(raw[:, :, :2]).view(np.float16).reshape(rows, cols // 32).copy()
+                ).to(device)
+                qs = torch.from_numpy(
+                    np.ascontiguousarray(raw[:, :, 2:]).view(np.int8).reshape(rows, cols).copy()
+                ).to(device)
+                raw_by_layer.setdefault((L, cc), {})[part] = (qs, d, 1)
+            else:
+                w = torch.from_numpy(
+                    np.ascontiguousarray(t.data.view(np.uint16).reshape(rows, cols)).copy()
+                ).view(torch.bfloat16).to(device)
+                raw_by_layer.setdefault((L, cc), {})[part] = (w, None, 0)
+    count = 0
+    for L, layer in enumerate(layers):
+        if not getattr(layer, "looped", False):
+            continue
+        ctrls = {}
+        ok = True
+        for cc in ("q", "k", "v", "ffn"):
+            parts = raw_by_layer.get((L, cc), {})
+            if not all(k in parts for k in ("down", "gain", "forget")):
+                ok = False
+                break
+            dw, dd, dq = parts["down"]
+            gw, gd, gq = parts["gain"]
+            fw, fd, fq = parts["forget"]
+            if dw.shape != (64, 4608) or gw.shape != (2304, 64) or fw.shape != (2304, 64):
+                ok = False
+                break
+            ctrls[cc] = NativeCtrlWeights(dw, dd, dq, gw, gd, gq, fw, fd, fq)
+        if ok:
+            layer.native_ctrls = ctrls
+            count += 1
+    return count

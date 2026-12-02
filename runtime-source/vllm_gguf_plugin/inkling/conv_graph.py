@@ -76,6 +76,10 @@ def conv_graph_backend(name="INKLING_SHORT_CONV"):
         def get_name():
             return name
 
+        @classmethod
+        def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+            return True
+
         @staticmethod
         def get_builder_cls():
             return Builder
@@ -124,8 +128,41 @@ def gather_plan(md, tokens, taps):
     return plan
 
 
-def conv_mixed(state, x, weight, offset, md, dynamic, heads, out_dtype, *, prefill_only=False):
+def spec_graph_plan(md, tokens: int, skip_verify: bool = True):
+    """Cached per-step metadata for single-pass Triton ConvGraphMetadata conv (zero host sync)."""
+    key = ("conv_triton_graph", id(md), tokens, skip_verify)
+    cache = forward_plan_cache() if md.offsets.is_cuda else {}
+    if key in cache:
+        return cache[key]
+    starts, ends = md.offsets[:-1], md.offsets[1:]
+    lens = ends - starts
+    requests = starts.shape[0]
+    slots = md.slots().to(torch.int64).contiguous()
+    init = ((md.seq_lens > lens) & (slots > 0)).contiguous()
+    indices = torch.arange(tokens, device=starts.device, dtype=starts.dtype)
+    owners = torch.searchsorted(ends.contiguous(), indices, right=True).clamp_max(requests - 1)
+    tok_lp = (indices - starts[owners]).to(torch.int32).contiguous()
+    tok_valid = (indices < ends[-1]).contiguous()
+    tok_sidx = slots[owners].contiguous()
+    tok_init = init[owners].contiguous()
+    if skip_verify and md.verify is not None:
+        tok_pf = (tok_valid & (~md.verify[owners])).contiguous()
+    else:
+        tok_pf = tok_valid
+    plan = (slots, tok_lp, tok_sidx, tok_init, tok_pf, tok_valid)
+    cache[key] = plan
+    return plan
+
+
+def conv_mixed(state, x, weight, offset, md, dynamic, heads, out_dtype, *, prefill_only=False, residual=None):
     """Execute convolution using only device data for request boundaries and state."""
+    if x.is_cuda:
+        from .triton_conv import conv_prefill_graph
+        out = torch.empty_like(x, dtype=out_dtype)
+        plan = spec_graph_plan(md, x.shape[0], skip_verify=prefill_only)
+        conv_prefill_graph(state.states(), x, weight, offset, md, *plan, out, dynamic, heads,
+                           residual=residual, skip_verify=prefill_only)
+        return out
     import math
     from .triton_conv import store_conv_history
 
@@ -150,13 +187,13 @@ def conv_mixed(state, x, weight, offset, md, dynamic, heads, out_dtype, *, prefi
         if prefill_only:
             lengths = torch.where(md.verify, 0, lengths)
         store_conv_history(states, offset, slots, lengths, buffer[new])
-    return result
+    return result if residual is None else (residual + result)
 
 
-def conv_spec_mixed(state, x, weight, offset, md, dynamic, heads, out_dtype):
+def conv_spec_mixed(state, x, weight, offset, md, dynamic, heads, out_dtype, residual=None):
     """Prefill commits its entire chunk. Verification retains each candidate state."""
     from .triton_conv import conv_verify_graph
 
-    out = conv_mixed(state, x, weight, offset, md, dynamic, heads, out_dtype, prefill_only=True)
-    conv_verify_graph(state.states(), x, weight, offset, md, out, dynamic, heads)
+    out = conv_mixed(state, x, weight, offset, md, dynamic, heads, out_dtype, prefill_only=True, residual=residual)
+    conv_verify_graph(state.states(), x, weight, offset, md, out, dynamic, heads, residual=residual)
     return out

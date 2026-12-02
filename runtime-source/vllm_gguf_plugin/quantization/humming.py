@@ -14,7 +14,7 @@ import numpy as np
 import torch
 from packaging.version import Version
 
-from .gguf_repack import FORMATS, repack_gguf
+from .gguf_repack import FORMATS, repack_gguf, repack_gguf_to_q4, repack_gguf_to_sym
 
 MIN_HUMMING_VERSION = "0.1.18"
 SUPPORTED_QUANT_TYPES = frozenset(FORMATS)
@@ -263,9 +263,35 @@ def prepare_gguf_humming(
         prepare_and_transform_humming_tensors,
     )
 
-    packed = repack_gguf(
-        data.detach().cpu().numpy(), int(quant_type), chunk_rows=chunk_rows
+    dense_mode = (
+        os.environ.get("KAILLM_T2_DENSE_MODE", "mixed54")
+        if (os.environ.get("KAILLM_TRUST_ME_BRO") == "1" and os.environ.get("KAILLM_T2_Q4_DENSE", "1") != "0")
+        else "off"
     )
+    qt_i = int(quant_type)
+    is_lm_head = "lm_head" in prefix
+    allow_lm = os.environ.get("KAILLM_T2_Q4_LMHEAD", "0") == "1"
+    if dense_mode == "q4" and qt_i in (8, 13, 14) and (allow_lm or not is_lm_head):
+        packed = repack_gguf_to_q4(data.detach().cpu().numpy(), qt_i, chunk_rows=chunk_rows, group_size=32)
+        eff_quant_type = 12  # Q4_K layout (uint4, group_size=32, affine)
+    elif dense_mode == "q5" and qt_i in (8, 14) and not is_lm_head:
+        packed = repack_gguf_to_sym(data.detach().cpu().numpy(), qt_i, target_bits=5, chunk_rows=chunk_rows, group_size=32)
+        eff_quant_type = 6  # Q5_0 layout (uint5, group_size=32, symmetric)
+    elif dense_mode == "mixed54" and not is_lm_head:
+        if any(tag in prefix for tag in ("gate_proj", "v_proj")) and qt_i in (8, 13, 14):
+            packed = repack_gguf_to_q4(data.detach().cpu().numpy(), qt_i, chunk_rows=chunk_rows, group_size=32)
+            eff_quant_type = 12
+        elif qt_i in (8, 14):
+            packed = repack_gguf_to_sym(data.detach().cpu().numpy(), qt_i, target_bits=5, chunk_rows=chunk_rows, group_size=32)
+            eff_quant_type = 6
+        else:
+            packed = repack_gguf(data.detach().cpu().numpy(), qt_i, chunk_rows=chunk_rows)
+            eff_quant_type = qt_i
+    else:
+        packed = repack_gguf(
+            data.detach().cpu().numpy(), qt_i, chunk_rows=chunk_rows
+        )
+        eff_quant_type = qt_i
     # Check on CPU once. A nonzero scale that rounds to zero would silently
     # remove a group's weights, especially IQ1 or very small MXFP4 scales.
     scale = _cast_metadata(packed.scales, dtype, "weight_scale")
@@ -319,13 +345,13 @@ def prepare_gguf_humming(
     }
     layer = GGUFHummingLinear(
         config, tensors, shape=packed.shape, dtype=dtype, compute_config=json.dumps(policy),
-        decode_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, quant_type, dtype, data.device),
-        two_row_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, quant_type, dtype, data.device, 2),
-        four_row_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, quant_type, dtype, data.device, 4),
+        decode_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, eff_quant_type, dtype, data.device),
+        two_row_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, eff_quant_type, dtype, data.device, 2),
+        four_row_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, eff_quant_type, dtype, data.device, 4),
     )
     if prefix and data.is_cuda and dtype == torch.bfloat16 and layer.decode_tuning is None:
         from ..inkling.dondon_5090 import attention_decode_tuning
-        layer.dondon_m_decode_tuning = attention_decode_tuning(layer, int(quant_type), prefix, data.device)
+        layer.dondon_m_decode_tuning = attention_decode_tuning(layer, eff_quant_type, prefix, data.device)
     if layer.decode_tuning is None and layer.dondon_m_decode_tuning is None:
-        layer.decode_tuning = _portable_k64_decode_tuning(config, policy, packed.shape, quant_type, dtype, data.device)
+        layer.decode_tuning = _portable_k64_decode_tuning(config, policy, packed.shape, eff_quant_type, dtype, data.device)
     return layer

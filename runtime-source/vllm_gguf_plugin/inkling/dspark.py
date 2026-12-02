@@ -37,7 +37,8 @@ class InklingMarkovHead(nn.Module):
         gate, candidate, readout = self.joint(joined.to(self.joint.weight.dtype)).float().chunk(3, dim=-1)
         candidate = candidate.tanh()
         state = candidate + gate.sigmoid() * (state.float() - candidate)
-        adjustment = self.output(readout.tanh().to(self.output.weight.dtype))
+        out_dt = self.output.dtype if hasattr(self.output, 'dtype') else self.output.weight.dtype
+        adjustment = self.output(readout.tanh().to(out_dt))
         return state, adjustment
 
     def logits(self, hidden, adjustment, project):

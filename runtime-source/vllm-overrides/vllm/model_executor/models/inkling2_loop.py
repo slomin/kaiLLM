@@ -29,8 +29,9 @@ from vllm.model_executor.models.interfaces import EagleModelMixin, HasInnerState
 from vllm.sequence import IntermediateTensors
 
 from vllm_gguf_plugin.inkling import glue as G
+from vllm_gguf_plugin.inkling import glue_cuda as GC
 from vllm_gguf_plugin.inkling import ref as R
-from vllm_gguf_plugin.inkling.attention import attend, make_kv_cache
+from vllm_gguf_plugin.inkling.attention import attend, attend_prepped, make_kv_cache
 from vllm_gguf_plugin.inkling.conv import conv_step, make_conv_state
 from vllm_gguf_plugin.inkling.moe import InklingExperts, route
 from vllm_gguf_plugin.inkling import chima_verifier, projection_streams, spark_verify_router
@@ -104,7 +105,20 @@ class InklingLayer(nn.Module):
 
     def _lin(self, m, x):
         """Projection of a model-dtype input; the output stays in the model dtype (consumers widen it)."""
-        y = m(x if x.dtype == self.act_dtype else x.to(self.act_dtype))
+        xin = x if x.dtype == self.act_dtype else x.to(self.act_dtype)
+        w_tiny = getattr(m, "_tiny_bf16_w", None)
+        if w_tiny is None:
+            if (not hasattr(m, "gguf_humming") and not hasattr(m, "gguf_compact")
+                    and hasattr(m, "qweight") and m.qweight.dtype == torch.bfloat16
+                    and m.qweight.ndim == 2 and m.qweight.shape[1] == 2304 and m.qweight.shape[0] <= 128
+                    and getattr(m, "bias", None) is None):
+                w_tiny = m.qweight.contiguous()
+            else:
+                w_tiny = False
+            m._tiny_bf16_w = w_tiny
+        if w_tiny is not False and xin.is_cuda and 1 <= xin.shape[0] <= 15 and xin.dtype == torch.bfloat16:
+            return GC.bf16_tiny_gemv_cuda(xin, w_tiny)
+        y = m(xin)
         return y[0] if isinstance(y, tuple) else y
 
     def _lin_dynamic(self, projection, x):
@@ -120,22 +134,39 @@ class InklingLayer(nn.Module):
         if self.attn_res_query is not None:
             mixed = G.mix(blocks, x, self.attn_res_query)
             inputs = [mixed[:, 0 if self.swa else j] for j in range(3)]
-        if messages is not None:
-            inputs = [G.control(inputs[j], messages[:, j], getattr(self, f"ctrl_{CTRL[j]}_down"),
-                                getattr(self, f"ctrl_{CTRL[j]}_gain"), getattr(self, f"ctrl_{CTRL[j]}_forget"))
-                      for j in range(3)]
         dt, f32 = self.act_dtype, torch.float32
+        fast_cuda = (x.is_cuda and dt == torch.bfloat16 and D == 2304 and not chima_verifier.active())
+        nctrls = getattr(self, "native_ctrls", None)
+        if messages is not None:
+            if fast_cuda and T <= 32 and nctrls is not None:
+                inputs = GC.ctrl_native_batch_cuda(
+                    inputs, [messages[:, 0], messages[:, 1], messages[:, 2]],
+                    [nctrls["q"], nctrls["k"], nctrls["v"]], self.eps)
+            else:
+                inputs = [G.control(inputs[j], messages[:, j], getattr(self, f"ctrl_{CTRL[j]}_down"),
+                                    getattr(self, f"ctrl_{CTRL[j]}_gain"), getattr(self, f"ctrl_{CTRL[j]}_forget"))
+                          for j in range(3)]
+        rms_fast = fast_cuda and not (G.ROW_ATTENTION_RMS and 2 <= T <= 6 and spark_verify_router.active())
         if self.swa:
             if messages is not None:
-                inputs = [G.attention_rms(t, self.attn_norm, self.eps, dt, chima_rows=j < 2)
-                          for j, t in enumerate(inputs)]
+                if rms_fast:
+                    inputs = GC.rms3_bf16_cuda(inputs, (self.attn_norm, self.attn_norm, self.attn_norm), self.eps)
+                else:
+                    inputs = [G.attention_rms(t, self.attn_norm, self.eps, dt, chima_rows=j < 2)
+                              for j, t in enumerate(inputs)]
             else:
-                inputs = [G.attention_rms(inputs[0], self.attn_norm, self.eps, dt, chima_rows=True)] * 3
+                if rms_fast:
+                    inputs = [GC.rms_to_bf16_cuda(inputs[0], self.attn_norm, self.eps)] * 3
+                else:
+                    inputs = [G.attention_rms(inputs[0], self.attn_norm, self.eps, dt, chima_rows=True)] * 3
         else:
-            inputs = [G.attention_rms(t, norm, self.eps, dt, chima_rows=True)
-                      for t, norm in zip(inputs, (self.q_norm, self.k_norm, self.v_norm), strict=True)]
+            if rms_fast:
+                inputs = GC.rms3_bf16_cuda(inputs, (self.q_norm, self.k_norm, self.v_norm), self.eps)
+            else:
+                inputs = [G.attention_rms(t, norm, self.eps, dt, chima_rows=True)
+                          for t, norm in zip(inputs, (self.q_norm, self.k_norm, self.v_norm), strict=True)]
         plan = self.projection_streams
-        parallel = (plan[1] if plan and T == plan[0] and inputs[0].is_cuda and inputs[0].dtype == torch.bfloat16
+        parallel = (plan[1] if plan and T <= 32 and inputs[0].is_cuda and inputs[0].dtype == torch.bfloat16
                     and not chima_verifier.active() else None)
         release = self.release_projection_inputs
         if parallel:
@@ -159,35 +190,65 @@ class InklingLayer(nn.Module):
         if release:
             del vp, dv
         rel = take('rel_proj') if parallel else self._lin(a.rel_proj, query_input)
-        q, k, v, rel = G.post_projection(q, k, v, rel, a.q_clip, a.rel_clip, tau, self.qk_clip, self.rel_clip_thr,
-                                         self.eps, self.H, self.Hkv, self.hd, self.nrel, not self.swa)
-        if chima_verifier.active() or (SPARK_ROW_SINK and 2 <= T <= 6 and spark_verify_router.active()):
-            sink = torch.cat([self._lin(a.sink_proj, row) for row in query_input.split(1, dim=0)], dim=0)
+        md_kv = kv.metadata()
+        if (fast_cuda and md_kv is not None and kv.kv_cache.dtype == torch.bfloat16
+                and md_kv.slot_mapping.dtype == torch.int64
+                and q.dtype == torch.bfloat16 and rel.dtype == torch.bfloat16
+                and k.dtype == torch.float32 and v.dtype == torch.float32
+                and self.H == 24 and self.Hkv == 8 and self.hd == 128 and self.nrel == 16):
+            need_contig = getattr(md_kv, "all_zero_ctx", False) and getattr(md_kv, "tiles", None) is None
+            q_bf16, rel_f32, kc, vc = GC.post_proj_write_kv_cuda(
+                q, k, v, rel, a.q_clip, a.rel_clip, tau, kv.kv_cache, md_kv.slot_mapping,
+                self.qk_clip, self.rel_clip_thr, self.eps, not self.swa, need_kv_contig=need_contig)
+            if SPARK_ROW_SINK and 2 <= T <= 6 and spark_verify_router.active():
+                sink = torch.cat([self._lin(a.sink_proj, row) for row in query_input.split(1, dim=0)], dim=0)
+            else:
+                sink = take('sink_proj') if parallel else self._lin(a.sink_proj, query_input)
+            att = attend_prepped(kv, q_bf16, rel_f32, sink, a.rel_bias, positions, 1.0 / math.sqrt(self.hd),
+                                 self.window, self.extent, k_contig=kc, v_contig=vc)
         else:
-            sink = take('sink_proj') if parallel else self._lin(a.sink_proj, query_input)
-        att = attend(kv, q, k, v, rel, sink, a.rel_bias, positions, 1.0 / math.sqrt(self.hd), self.window,
-                     self.extent)
+            q, k, v, rel = G.post_projection(q, k, v, rel, a.q_clip, a.rel_clip, tau, self.qk_clip, self.rel_clip_thr,
+                                             self.eps, self.H, self.Hkv, self.hd, self.nrel, not self.swa)
+            if chima_verifier.active() or (SPARK_ROW_SINK and 2 <= T <= 6 and spark_verify_router.active()):
+                sink = torch.cat([self._lin(a.sink_proj, row) for row in query_input.split(1, dim=0)], dim=0)
+            else:
+                sink = take('sink_proj') if parallel else self._lin(a.sink_proj, query_input)
+            att = attend(kv, q, k, v, rel, sink, a.rel_bias, positions, 1.0 / math.sqrt(self.hd), self.window,
+                         self.extent)
         if release:
             del q, k, v, rel, sink
         gate = take('gate_proj') if parallel else self._lin(a.gate_proj, query_input)
-        att = G.gate_attn(att, gate, dt)
+        if fast_cuda and att.dtype == torch.float32 and gate.dtype == torch.bfloat16 and gate.shape[1] == 3072:
+            att = GC.gate_attn_cuda(att, gate)
+        else:
+            att = G.gate_attn(att, gate, dt)
         if release:
             del query_input, gate
-        out = conv_step(conv, self._lin(a.o_proj, att), a.post_conv, 2 * self.kvd, None, 1, f32)
         if self.layer % self.block == 0:
+            out = conv_step(conv, self._lin(a.o_proj, att), a.post_conv, 2 * self.kvd, None, 1, f32)
             blocks.append(inp_sa)
             x = out
         else:
-            x = inp_sa + out
+            x = conv_step(conv, self._lin(a.o_proj, att), a.post_conv, 2 * self.kvd, None, 1, f32, residual=inp_sa)
         ffn_inp = x
         h = G.mix(blocks, x, self.ffn_res_query)[:, 0]
         if messages is not None:
-            h = G.control(h, messages[:, 3], self.ctrl_ffn_down, self.ctrl_ffn_gain, self.ctrl_ffn_forget)
-        h, h_dt = chima_verifier.ffn_pair(G.rms_pair, h, self.ffn_norm, self.eps, dt)
-        ids, w = G.route(h, self.router, self.router_bias, self.experts.k, self.experts.w_scale)
+            if fast_cuda and T <= 32 and nctrls is not None:
+                h = GC.ctrl_native_batch_cuda([h], [messages[:, 3]], [nctrls["ffn"]], self.eps)[0]
+            else:
+                h = G.control(h, messages[:, 3], self.ctrl_ffn_down, self.ctrl_ffn_gain, self.ctrl_ffn_forget)
+        if fast_cuda:
+            h, h_dt = GC.rms_pair_cuda(h, self.ffn_norm, self.eps)
+        else:
+            h, h_dt = chima_verifier.ffn_pair(G.rms_pair, h, self.ffn_norm, self.eps, dt)
+        k_eff = (int(os.environ.get("KAILLM_T2_TOP_K", "8"))
+                 if os.environ.get("KAILLM_TRUST_ME_BRO") == "1" else self.experts.k)
+        if fast_cuda and T <= 32 and self.experts.E == 128 and 1 <= k_eff <= 8:
+            ids, w = GC.router_top8_cuda(h, self.router, self.router_bias, self.experts.w_scale, k_keep=k_eff)
+        else:
+            ids, w = G.route(h, self.router, self.router_bias, k_eff, self.experts.w_scale)
         y = self.experts(h_dt, ids, w, pass_index, f32)
-        y = conv_step(conv, y, self.ffn_post_conv, 2 * self.kvd + D, None, 1, f32)
-        return ffn_inp + y
+        return conv_step(conv, y, self.ffn_post_conv, 2 * self.kvd + D, None, 1, f32, residual=ffn_inp)
 
 
 class InklingModel(nn.Module, EagleModelMixin):

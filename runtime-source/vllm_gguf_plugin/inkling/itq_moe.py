@@ -51,6 +51,23 @@ def _lib(device):
         lib.itq_prep_rows.restype = i
         lib.itq_moe_gemv_all.argtypes = [p, p, p, p, p, i, i, p, p, p, p, i, p, i, i, i, p]
         lib.itq_moe_gemv_all.restype = i
+        f = ctypes.c_float
+        lib.itq_decode_i8_all.argtypes = [p, p, p, p, p, p, p, i, i, i, p]
+        lib.itq_decode_i8_all.restype = i
+        lib.itq_decode_bf16_all.argtypes = [p, p, p, p, p, p, p, p, i, i, i, p]
+        lib.itq_decode_bf16_all.restype = i
+        lib.itq_moe_post_situ_prep_prefill_f32.argtypes = [p, p, p, p, p, p, i, f, f, p]
+        lib.itq_moe_post_situ_prep_prefill_f32.restype = i
+        lib.itq_prep_rows_fast128.argtypes = [p, i, p, p, p, i, i, i, i, p]
+        lib.itq_prep_rows_fast128.restype = i
+        lib.itq_prep_bf16_fast128.argtypes = [p, p, p, i, i, i, p]
+        lib.itq_prep_bf16_fast128.restype = i
+        lib.itq_moe_post_situ_prep_decode.argtypes = [p, p, p, p, p, p, p, i, i, f, f, p]
+        lib.itq_moe_post_situ_prep_decode.restype = i
+        lib.itq_moe_post_situ_prep_prefill.argtypes = [p, p, p, p, p, p, i, f, f, p]
+        lib.itq_moe_post_situ_prep_prefill.restype = i
+        lib.itq_moe_post_combine.argtypes = [p, i, p, p, p, p, p, p, i, i, p]
+        lib.itq_moe_post_combine.restype = i
         lib._inkling_moe = True
     return lib
 
@@ -239,3 +256,222 @@ class SplitGateUp:
 
     def run(self, x, ids, shared, pass_index=None):
         return torch.cat([self.gate.run(x, ids, shared, pass_index), self.up.run(x, ids, shared, pass_index)], dim=1)
+
+
+def can_fuse_pair(gate_up, down, ids) -> bool:
+    return (
+        isinstance(gate_up, ITQExpertStage)
+        and isinstance(down, ITQExpertStage)
+        and ids.is_cuda
+        and 1 <= ids.shape[1] <= 8
+        and gate_up.m == 2304 and gate_up.n == 2304
+        and down.m == 2304 and down.n == 1152
+        and gate_up.block_in in (128, 256) and gate_up.block_out == 256
+        and down.block_in == 128 and down.block_out == 256
+        and gate_up.pis is None and down.pis is None
+        and gate_up.pass_scale is None and down.pass_scale is None
+    )
+
+
+def run_fused_itq_pair(
+    gate_up: ITQExpertStage,
+    down: ITQExpertStage,
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    beta: float,
+    lb: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """End-to-end fused ITQ gate_up -> post+pos+SiTu+prep -> ITQ down -> post+pos+combine."""
+    from .iq_cuda import build_expert_tiles_gpu, get_i8_workspace, sort_tokens_by_expert
+    from .moe_triton import grouped_moe_triton
+
+    dev = x.device
+    lib = _lib(dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    T, k = ids.shape
+    R = T * k
+    ids32 = ids.reshape(-1).to(torch.int32).contiguous()
+    w_flat = weights.reshape(-1).float().contiguous()
+    xin = x if (x.dtype == torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
+
+    gu_t4, gu_t2 = gate_up.tables.get(4), gate_up.tables.get(2)
+    dn_t4, dn_t2 = down.tables.get(4), down.tables.get(2)
+    gu_pos_ptr = None if gate_up.pos is None else gate_up.pos.data_ptr()
+    dn_pos_ptr = None if down.pos is None else down.pos.data_ptr()
+
+    if R <= DECODE_ROWS:
+        # Decode path (5 fused PDL CUDA kernels, zero intermediate post/pos/situ/combine tensors)
+        xq = torch.empty(T * 2304 // 4, dtype=torch.int32, device=dev)
+        xs = torch.empty(T * 2304 // 32, dtype=torch.float32, device=dev)
+        if gate_up.block_in == 128:
+            _check(lib.itq_prep_rows_fast128(
+                xin.data_ptr(), 1, gate_up.su.data_ptr(), xq.data_ptr(), xs.data_ptr(),
+                T, 2304, xin.stride(0), T, stream), "prep_rows_fast128")
+        else:
+            _check(lib.itq_prep_rows(
+                xin.data_ptr(), 1, None, gate_up.su.data_ptr(), xq.data_ptr(), xs.data_ptr(),
+                T, 2304, xin.stride(0), gate_up.block_in, T, stream), "prep_rows")
+        y_gu = torch.empty((R, 2304), dtype=torch.float32, device=dev)
+        _check(lib.itq_moe_gemv_all(
+            gate_up.words.data_ptr(), gate_up.woff.data_ptr(), gate_up.fmt.data_ptr(),
+            gate_up.wscale.data_ptr(), ids32.data_ptr(), R, k,
+            None if gu_t4 is None else gu_t4.data_ptr(), None if gu_t2 is None else gu_t2.data_ptr(),
+            xq.data_ptr(), xs.data_ptr(), T, y_gu.data_ptr(), 2304, 2304, 2, stream), "gu_gemv_all")
+        dn_xq = torch.empty(R * 1152 // 4, dtype=torch.int32, device=dev)
+        dn_xs = torch.empty(R * 1152 // 32, dtype=torch.float32, device=dev)
+        _check(lib.itq_moe_post_situ_prep_decode(
+            y_gu.data_ptr(), gate_up.sv.data_ptr(), gu_pos_ptr, ids32.data_ptr(), down.su.data_ptr(),
+            dn_xq.data_ptr(), dn_xs.data_ptr(), R, R, float(beta), float(lb), stream), "post_situ_prep_decode")
+        del y_gu, xq, xs
+        y_dn = torch.empty((R, 2304), dtype=torch.float32, device=dev)
+        _check(lib.itq_moe_gemv_all(
+            down.words.data_ptr(), down.woff.data_ptr(), down.fmt.data_ptr(),
+            down.wscale.data_ptr(), ids32.data_ptr(), R, 1,
+            None if dn_t4 is None else dn_t4.data_ptr(), None if dn_t2 is None else dn_t2.data_ptr(),
+            dn_xq.data_ptr(), dn_xs.data_ptr(), R, y_dn.data_ptr(), 2304, 1152, 2, stream), "dn_gemv_all")
+        del dn_xq, dn_xs
+        out = torch.empty((T, 2304), dtype=torch.float32, device=dev)
+        _check(lib.itq_moe_post_combine(
+            y_dn.data_ptr(), 0, down.sv.data_ptr(), dn_pos_ptr, ids32.data_ptr(),
+            w_flat.data_ptr(), None, out.data_ptr(), T, k, stream), "post_combine")
+        return out if out_dtype == torch.float32 else out.to(out_dtype)
+
+    # Prefill path: sort once -> 1-launch int8 decode + 224 TFLOPS exact-FP32 Triton GEMM (gate_up) ->
+    # fused FP32 post+pos+SiTu+prep (stays sorted!) -> 1-launch int8 decode + exact-FP32 Triton GEMM (down) ->
+    # fused FP32 post+pos+combine (un-sorts on read!). Zero BF16 weight/output rounding!
+    perm, offs = sort_tokens_by_expert(ids32, gate_up.E)
+    perm32 = perm.to(torch.int32)
+    sorted_e = ids32[perm].contiguous()
+    inv_perm = torch.empty(R, dtype=torch.int32, device=dev)
+    inv_perm.scatter_(0, perm, torch.arange(R, dtype=torch.int32, device=dev))
+    bm = 64 if R >= 8192 else 32
+    tile_row0, tile_row_end, tile_expert = build_expert_tiles_gpu(offs, R, gate_up.E, bm)
+
+    xr = torch.empty((T, 2304), dtype=torch.bfloat16, device=dev)
+    if gate_up.block_in == 128:
+        _check(lib.itq_prep_bf16_fast128(
+            xin.data_ptr(), gate_up.su.data_ptr(), xr.data_ptr(), T, 2304, xin.stride(0), stream), "prep_bf16")
+    else:
+        _check(lib.itq_prep(
+            xin.data_ptr(), 1, None, gate_up.su.data_ptr(), None, None, xr.data_ptr(),
+            T, 2304, xin.stride(0), gate_up.block_in, 0, None, 0, stream), "prep_bf16")
+
+    w_gu = get_i8_workspace(dev, gate_up.E, 2304, 2304)
+    _check(lib.itq_decode_i8_all(
+        gate_up.words.data_ptr(), gate_up.woff.data_ptr(), gate_up.fmt.data_ptr(),
+        offs.data_ptr(),
+        None if gu_t4 is None else gu_t4.data_ptr(), None if gu_t2 is None else gu_t2.data_ptr(),
+        w_gu.data_ptr(), gate_up.E, 2304, 2304, stream), "gu_decode_i8_all")
+    use_fp8_moe = (os.environ.get("KAILLM_TRUST_ME_BRO") == "1"
+                   and os.environ.get("KAILLM_T2_FP8_MOE", "1") != "0" and R >= 4096)
+    moe_fn = grouped_moe_triton
+    if use_fp8_moe:
+        from .moe_triton import grouped_moe_triton_fp8
+        moe_fn = grouped_moe_triton_fp8
+    y_gu_sorted = moe_fn(
+        xr, w_gu, perm32, tile_row0, tile_row_end, tile_expert,
+        top_k=k, shared_x=True, x_is_sorted=False, scatter_y=False,
+        scale_per_expert=gate_up.wscale, bm=bm,
+    )
+    del xr
+
+    xr_dn_sorted = torch.empty((R, 1152), dtype=torch.bfloat16, device=dev)
+    _check(lib.itq_moe_post_situ_prep_prefill_f32(
+        y_gu_sorted.data_ptr(), gate_up.sv.data_ptr(), gu_pos_ptr, sorted_e.data_ptr(),
+        down.su.data_ptr(), xr_dn_sorted.data_ptr(), R, float(beta), float(lb), stream), "post_situ_prep_prefill_f32")
+    del y_gu_sorted, sorted_e
+
+    w_dn = get_i8_workspace(dev, down.E, 2304, 1152)
+    _check(lib.itq_decode_i8_all(
+        down.words.data_ptr(), down.woff.data_ptr(), down.fmt.data_ptr(),
+        offs.data_ptr(),
+        None if dn_t4 is None else dn_t4.data_ptr(), None if dn_t2 is None else dn_t2.data_ptr(),
+        w_dn.data_ptr(), down.E, 2304, 1152, stream), "dn_decode_i8_all")
+    y_dn_sorted = moe_fn(
+        xr_dn_sorted, w_dn, perm32, tile_row0, tile_row_end, tile_expert,
+        top_k=1, shared_x=False, x_is_sorted=True, scatter_y=False,
+        scale_per_expert=down.wscale, bm=bm,
+    )
+    del xr_dn_sorted
+
+    out = torch.empty((T, 2304), dtype=torch.float32, device=dev)
+    _check(lib.itq_moe_post_combine(
+        y_dn_sorted.data_ptr(), 0, down.sv.data_ptr(), dn_pos_ptr, ids32.data_ptr(),
+        w_flat.data_ptr(), inv_perm.data_ptr(), out.data_ptr(), T, k, stream), "post_combine_prefill")
+    return out if out_dtype == torch.float32 else out.to(out_dtype)
+
+
+def run_itq_down_and_combine(
+    down: ITQExpertStage,
+    h: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fast ITQ down stage + fused post_combine (used after IQ1_S/IQ2_S gate_up layers)."""
+    from .iq_cuda import build_expert_tiles_gpu, get_i8_workspace, sort_tokens_by_expert
+    from .moe_triton import grouped_moe_triton
+
+    dev = h.device
+    lib = _lib(dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    T, k = ids.shape
+    R = T * k
+    ids32 = ids.reshape(-1).to(torch.int32).contiguous()
+    w_flat = weights.reshape(-1).float().contiguous()
+    hin = h if (h.dtype == torch.bfloat16 and h.is_contiguous()) else h.to(torch.bfloat16).contiguous()
+    dn_t4, dn_t2 = down.tables.get(4), down.tables.get(2)
+    dn_pos_ptr = None if down.pos is None else down.pos.data_ptr()
+
+    if R <= DECODE_ROWS:
+        dn_xq = torch.empty(R * 1152 // 4, dtype=torch.int32, device=dev)
+        dn_xs = torch.empty(R * 1152 // 32, dtype=torch.float32, device=dev)
+        _check(lib.itq_prep_rows_fast128(
+            hin.data_ptr(), 1, down.su.data_ptr(), dn_xq.data_ptr(), dn_xs.data_ptr(),
+            R, 1152, hin.stride(0), R, stream), "dn_prep_rows_fast128")
+        y_dn = torch.empty((R, 2304), dtype=torch.float32, device=dev)
+        _check(lib.itq_moe_gemv_all(
+            down.words.data_ptr(), down.woff.data_ptr(), down.fmt.data_ptr(),
+            down.wscale.data_ptr(), ids32.data_ptr(), R, 1,
+            None if dn_t4 is None else dn_t4.data_ptr(), None if dn_t2 is None else dn_t2.data_ptr(),
+            dn_xq.data_ptr(), dn_xs.data_ptr(), R, y_dn.data_ptr(), 2304, 1152, 2, stream), "dn_gemv_all")
+        out = torch.empty((T, 2304), dtype=torch.float32, device=dev)
+        _check(lib.itq_moe_post_combine(
+            y_dn.data_ptr(), 0, down.sv.data_ptr(), dn_pos_ptr, ids32.data_ptr(),
+            w_flat.data_ptr(), None, out.data_ptr(), T, k, stream), "dn_post_combine")
+        return out if out_dtype == torch.float32 else out.to(out_dtype)
+
+    perm, offs = sort_tokens_by_expert(ids32, down.E)
+    perm32 = perm.to(torch.int32)
+    inv_perm = torch.empty(R, dtype=torch.int32, device=dev)
+    inv_perm.scatter_(0, perm, torch.arange(R, dtype=torch.int32, device=dev))
+    bm = 64 if R >= 8192 else 32
+    tile_row0, tile_row_end, tile_expert = build_expert_tiles_gpu(offs, R, down.E, bm)
+    xr_dn = torch.empty((R, 1152), dtype=torch.bfloat16, device=dev)
+    _check(lib.itq_prep_bf16_fast128(
+        hin.data_ptr(), down.su.data_ptr(), xr_dn.data_ptr(), R, 1152, hin.stride(0), stream), "dn_prep_bf16")
+    w_dn = get_i8_workspace(dev, down.E, 2304, 1152)
+    _check(lib.itq_decode_i8_all(
+        down.words.data_ptr(), down.woff.data_ptr(), down.fmt.data_ptr(),
+        offs.data_ptr(),
+        None if dn_t4 is None else dn_t4.data_ptr(), None if dn_t2 is None else dn_t2.data_ptr(),
+        w_dn.data_ptr(), down.E, 2304, 1152, stream), "dn_decode_i8_all")
+    use_fp8_moe = (os.environ.get("KAILLM_TRUST_ME_BRO") == "1"
+                   and os.environ.get("KAILLM_T2_FP8_MOE", "1") != "0" and R >= 4096)
+    moe_fn = grouped_moe_triton
+    if use_fp8_moe:
+        from .moe_triton import grouped_moe_triton_fp8
+        moe_fn = grouped_moe_triton_fp8
+    y_dn_sorted = moe_fn(
+        xr_dn, w_dn, perm32, tile_row0, tile_row_end, tile_expert,
+        top_k=1, shared_x=False, x_is_sorted=False, scatter_y=False,
+        scale_per_expert=down.wscale, bm=bm,
+    )
+    del xr_dn
+    out = torch.empty((T, 2304), dtype=torch.float32, device=dev)
+    _check(lib.itq_moe_post_combine(
+        y_dn_sorted.data_ptr(), 0, down.sv.data_ptr(), dn_pos_ptr, ids32.data_ptr(),
+        w_flat.data_ptr(), inv_perm.data_ptr(), out.data_ptr(), T, k, stream), "dn_post_combine_prefill")
+    return out if out_dtype == torch.float32 else out.to(out_dtype)

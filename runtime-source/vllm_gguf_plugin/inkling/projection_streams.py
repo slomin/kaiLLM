@@ -90,7 +90,16 @@ def prepare(attn):
     from .dondon_5090 import is_dondon_m
 
     gpu, count = torch.cuda.get_device_name(), torch.cuda.device_count()
-    if (supports_5080_b2(serving, gpu, count) or is_dondon_m(serving, gpu, count)
+    is_5090_inkling = (
+        gpu == 'NVIDIA GeForce RTX 5090' and count == 1
+        and serving.parallel_config.world_size_across_dp == 1
+        and getattr(getattr(serving, 'model_config', None), 'hf_config', None) is not None
+        and getattr(serving.model_config.hf_config, 'model_type', None) == 'inkling2_loop'
+        and os.getenv('KAILLM_INKLING_PROJECTION_STREAMS', '1') != '0'
+    )
+    if is_5090_inkling:
+        pass
+    elif (supports_5080_b2(serving, gpu, count) or is_dondon_m(serving, gpu, count)
             or supports_gb10_b1(serving, gpu, count)):
         from vllm import envs
         if not (envs.VLLM_BATCH_INVARIANT or os.getenv('KAILLM_HUMMING_DETERMINISTIC') == '1'):
