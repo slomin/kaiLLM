@@ -36,6 +36,12 @@ class CheckoutInstallTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         self.calls = []
+        # The GGUF extension step runs with the installed interpreter on a GPU machine (tests/test_gguf_extension.py).
+        self.extension_builds = []
+        extension = patch.object(install_checkout, "build_gguf_extension",
+                                 side_effect=lambda python, log: self.extension_builds.append((python, log)))
+        extension.start()
+        self.addCleanup(extension.stop)
 
     def pinned_dependencies(self, *, archive, prefix, bin_dir):
         """Create an offline, standard-library substitute for the pinned venv."""
@@ -79,6 +85,8 @@ class CheckoutInstallTests(unittest.TestCase):
         self.assertFalse((core / "__pycache__/forward_context.fake.pyc").exists())
         version = subprocess.check_output([launcher, "--version"], text=True).strip()
         self.assertTrue(version.endswith(f"(checkout {revision[:12]})"), version)
+        # once per run, with the installed interpreter, also when the prefix is already complete
+        self.assertEqual(self.extension_builds, [(interpreter, self.calls[0] / "gguf-extension-build.log")] * 2)
 
     def test_failed_smoke_keeps_previous_launcher_and_retries_in_place(self):
         with patch.object(install_checkout, "install_release", self.pinned_dependencies):

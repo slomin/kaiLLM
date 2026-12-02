@@ -163,6 +163,23 @@ def validate(python, package, revision):
                    stdout=subprocess.DEVNULL, check=True)
 
 
+def build_gguf_extension(python, log):
+    """The GGUF CUDA extension for RTX 30-series GPUs (kaillm/gguf_extension.py), built with the installed
+    interpreter; its output streams into the installation output. Best effort: any failure keeps the Triton paths and
+    never fails the installation."""
+    warned = 3      # kaillm.gguf_extension.WARNED: the module printed its own warning
+    try:
+        completed = subprocess.run([str(python), "-IBu", "-m", "kaillm.gguf_extension", "build", "--log", str(log)],
+                                   stdin=subprocess.DEVNULL, timeout=2 * 3600)
+        status = completed.returncode
+    except (OSError, subprocess.SubprocessError) as error:
+        status = error
+    if status not in (0, warned):
+        print(f"Warning: the GGUF CUDA extension was not built ({status}); decode uses Triton fallbacks. "
+              f"Details: {log}", flush=True)
+    return status == 0
+
+
 def publish(python, launcher, target):
     command = (
         "from pathlib import Path; import sys; "
@@ -194,6 +211,8 @@ def install(project=PROJECT, archive=None, prefix=None):
         validate(python, package, revision)
         if not ready:
             atomic_write(destination / READY, (revision + "\n").encode())
+        # Every run checks it: a GPU added later, an interrupted build or new extension sources rebuild it.
+        build_gguf_extension(python, destination / "gguf-extension-build.log")
         publish(python, launcher, destination / "venv/bin/kaillm")
     return launcher, revision
 

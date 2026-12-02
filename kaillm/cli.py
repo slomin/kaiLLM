@@ -155,6 +155,12 @@ def main(argv=None):
                 status["GPU"] = query_gpu(args.device)
             except (OSError, subprocess.SubprocessError, ValueError) as error:
                 status["GPU_error"] = str(error)
+            if "GPU" in status:
+                from .gguf_extension import status as extension_status
+
+                extension = extension_status(status["GPU"]["compute_capability"])
+                if extension is not None:
+                    status["GGUF_CUDA_extension"] = extension
             compiler = check_host_compiler(os.environ)
             if compiler is not None:
                 status["CUDA_host_compiler"] = compiler
