@@ -4,11 +4,53 @@
 
 [Prose source (Moby-Dick)](https://raw.githubusercontent.com/GITenberg/Moby-Dick--Or-The-Whale_2701/bdf1948e6cd00963730971e5624e764a35f238c3/2701-0.txt) · [Code source (CPython)](https://raw.githubusercontent.com/python/cpython/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Lib/ast.py) · [Benchmark code](benchmarks/long_context/) · [Checkpoints](#checkpoint-files) · [Timing data](benchmarks/long_context/results.jsonl) · [Availability](#availability)
 
-[1 × RTX 3090](#gpu-3090-1) · [4 × RTX 3090](#gpu-3090-4) · [1 × RTX 5070 Ti](#gpu-5070-ti-1) · [1 × RTX 5080](#gpu-5080-1) · [4 × RTX 5080](#gpu-5080-4) · [1 × RTX 5090](#gpu-5090-1) · [2 × RTX 5090](#gpu-5090-2) · [1 × RTX PRO 6000](#gpu-pro-6000-1) · [1 × DGX Spark](#gpu-dgx-spark-1)
+[1 × RTX 3060](#gpu-3060-1) · [1 × RTX 3090](#gpu-3090-1) · [4 × RTX 3090](#gpu-3090-4) · [1 × RTX 5070 Ti](#gpu-5070-ti-1) · [1 × RTX 5080](#gpu-5080-1) · [4 × RTX 5080](#gpu-5080-4) · [1 × RTX 5090](#gpu-5090-1) · [2 × RTX 5090](#gpu-5090-2) · [1 × RTX PRO 6000](#gpu-pro-6000-1) · [1 × DGX Spark](#gpu-dgx-spark-1)
 
 Red marks a kaiLLM rate when llama.cpp was more than 10% faster on the matched workload (**not optimized**). A dash indicates a missing measurement. † marks output that differed from a plain run on the same engine with the same sampler.
 
 **Archived greedy** selects the highest-probability token at each step (temperature 0). **Model-recommended** samples using the model publisher’s settings. Sampling can change the generated text and can affect draft acceptance and decode speed.
+
+<a id="gpu-3060-1"></a>
+
+## 1 × RTX 3060
+
+These runs use shorter requests than the other sections: 512- and 2,048-token prompts from held-out text for prefill, and 512 output tokens per stream for decode (chat prompts, thinking on, temperature 1.0). kaiLLM main installed with `bash install.sh`, which builds the GGUF CUDA extension on this GPU; llama.cpp b12870 with its f16 KV cache.
+
+<a id="gpu-3060-1-model-inkling"></a>
+
+### Inkling 2 Mini
+
+#### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XXS)
+
+| Cell | kaiLLM | llama.cpp | kaiLLM settings |
+|---|---:|---:|---|
+| Prefill, 512-token prompt | 737.9 | 649 | BF16 KV · 2,048-token prefill chunks |
+| Prefill, 2,048-token prompt | 995.0 | 674 | BF16 KV · 2,048-token prefill chunks |
+| Decode, batch 1 | 58.3 | 52.1 | BF16 KV |
+| Decode, batch 8 | 145.8 | 102.1 | BF16 KV |
+| Decode, batch 16 | 165.5 | 105.4 | BF16 KV |
+
+#### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_S)
+
+| Cell | kaiLLM | llama.cpp | kaiLLM settings |
+|---|---:|---:|---|
+| Prefill, 512-token prompt | 641.4 | 686 | FP8 KV · 1,024-token prefill chunks |
+| Prefill, 2,048-token prompt | 728.6 | 692 | FP8 KV · 1,024-token prefill chunks |
+| Decode, batch 1 | 55.1 | 47.0 | FP8 KV |
+| Decode, batch 4 | 105.7 | 82.2 | FP8 KV |
+| Decode, batch 8 | 127.4 | 91.0 | FP8 KV |
+| 76,000-token prompt: prefill / decode | 413 / 35.6 | 458 / 32.7 | FP8 KV (llama.cpp q8_0) |
+
+#### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS)
+
+| Cell | kaiLLM | llama.cpp | kaiLLM settings |
+|---|---:|---:|---|
+| Prefill, 512-token prompt | 521 | Unsupported GGUF | BF16 KV |
+| Prefill, 2,048-token prompt | 663 | Unsupported GGUF | BF16 KV |
+| Decode, batch 1 | 48.8 | Unsupported GGUF | BF16 KV |
+| Decode, batch 8 | 124 | Unsupported GGUF | BF16 KV |
+
+The 76,000-token cell and the Chimachima rows were measured on the same code before it reached main.
 
 <a id="gpu-3090-1"></a>
 
@@ -928,14 +970,18 @@ At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for
 |---:|---|---|---:|---:|---:|---:|---|---|
 | 1 | plain | prose | 3084.5 | Unsupported GGUF | 66.5 | Unsupported GGUF | Default (prefill eager, decode graphs, eager head) · `800ab62d` | Archived greedy |
 | 1 | plain | code | 3067.2 | Unsupported GGUF | 66.5 | Unsupported GGUF | Default (prefill eager, decode graphs, eager head) · `800ab62d` | Archived greedy |
+| 1 | plain (Blackwell kernels, kaiLLM e17637c) | code | 12326.2 | Unsupported GGUF | 176.6 | Unsupported GGUF | 4,096-token prefill chunks | Archived greedy |
 | 1 | dspark5 (deterministic kaiLLM 62cb750) | prose | 2200.1 | Unsupported GGUF | 29.9 | Unsupported GGUF | Full graphs · 512-token prefill chunks | Model-recommended |
 | 1 | dspark5 (deterministic kaiLLM 62cb750) | code | 2169.7 | Unsupported GGUF | 78.7 | Unsupported GGUF | Full graphs · 512-token prefill chunks | Model-recommended |
 | 2 | plain | prose | 3089.9 | Unsupported GGUF | 112.4 | Unsupported GGUF | Default (prefill eager, decode graphs + eager, eager head) · `800ab62d` | Archived greedy |
 | 2 | plain | code | 3103.5 | Unsupported GGUF | 112.7 | Unsupported GGUF | Default (prefill eager, decode graphs + eager, eager head) · `800ab62d` | Archived greedy |
+| 2 | plain (Blackwell kernels, kaiLLM e17637c) | code | 12446.8 | Unsupported GGUF | 251.6 | Unsupported GGUF | 4,096-token prefill chunks | Archived greedy |
 | 4 | plain | prose | 2891.2 | Unsupported GGUF | 177.8 | Unsupported GGUF | Default (prefill eager, decode graphs + eager, eager head) · `800ab62d` | Archived greedy |
 | 4 | plain | prose | 2899.5 | Unsupported GGUF | 176.8 | Unsupported GGUF | Default (prefill eager, decode graphs + eager, eager head) · `800ab62d` | Model-recommended |
 | 4 | plain | code | 2910.9 | Unsupported GGUF | 177.6 | Unsupported GGUF | Default (prefill eager, decode graphs + eager, eager head) · `800ab62d` | Archived greedy |
 | 4 | plain | code | 2916.5 | Unsupported GGUF | 177.4 | Unsupported GGUF | Default (prefill eager, decode graphs + eager, eager head) · `800ab62d` | Model-recommended |
+| 4 | plain (Blackwell kernels, kaiLLM e17637c) | code | 12493.8 | Unsupported GGUF | 356.8 | Unsupported GGUF | 4,096-token prefill chunks | Archived greedy |
+| 8 | plain (Blackwell kernels, kaiLLM e17637c) | code | 12474.4 | Unsupported GGUF | 463.4 | Unsupported GGUF | 4,096-token prefill chunks | Archived greedy |
 
 <details>
 <summary><strong>Batch-one performance versus closest-size GGUF</strong></summary>
@@ -1323,6 +1369,21 @@ At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for
 | llama.cpp | 8 | code | plain | dspark5 | 189.6 | 149.5 | -21.1% | Model-recommended |
 
 </details>
+
+#### Blackwell kernels on main (December 1)
+
+8,192-token prompts from held-out text; decode with 256 greedy output tokens per stream; BF16 KV; `--max-num-seqs 8`, `--max-num-batched-tokens 4096`. Before = main 0f65068 on the same GPU.
+
+| Checkpoint | Prefill | Decode, batch 1 | Decode, batch 8 | Before: prefill / batch 1 / batch 8 |
+|---|---:|---:|---:|---|
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XS) | 12955.0 | 172.8 | 595.8 | 3130.0 / 96.5 / 383.2 |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_S) | 12890.4 | 172.9 | 596.3 | 3126.1 / 96.4 / 382.4 |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS) | 7150.0 | 135.2 | 508.8 | 4284.3 / 100.0 / 422.6 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XS) | 1087.1 | 56.2 | 206.7 | 631.3 / 36.8 / 134.7 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XXS) | 1642.6 | 79.7 | 284.8 | 758.0 / 39.5 / 155.5 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_S) | 1204.8 | 58.3 | 222.2 | 611.1 / 36.2 / 133.2 |
+
+Chimachima Q2_K_XS and Dondon Q2_K_S ran main's code. The other rows ran the Blackwell branch before the merge, the same paths on this GPU except main's eager MoE combine, which makes Dondon decode up to 4% slower at batch 1 (Q2_K_S: 58.3 vs 60.7).
 
 <a id="gpu-pro-6000-1-model-hy4"></a>
 
