@@ -529,7 +529,7 @@
     "vllm_gguf_plugin/inkling_metadata.py": "c07ef4c5cac9cafae6eef9a072c6454ec26dcc0032c42a862c99907f427daf3d",
     "vllm_gguf_plugin/inkling_registration.py": "e379a6c2fe8204a8c1e372ebd7042d0089260b9c9028449961be32ddc121fa02",
     "vllm_gguf_plugin/triton/fused_moe/new_types.py": "97fb6a071a73539cc3c155fee6a70f312d9bae021faeffb1892ef3df3c987e2e",
-    "vllm_gguf_plugin/triton/fused_moe/iq_mmq.py": "0e909d265dd0cb4af020a74c83885fb8013222b19444e60eb0bb799702c6dd05",
+    "vllm_gguf_plugin/triton/fused_moe/iq_mmq.py": "ab6fb2183837cfbc545298502c78514c25247b4bab69b11573e0ff1036f85007",
     "vllm_gguf_plugin/triton/fused_moe/iq_tables.py": "e14b578d3e4e7cfd312f2b1a90a819effcac1167451d99019ba1877debc0a4ff",
     "vllm_gguf_plugin/weights_adapter/inkling.py": "45d636b011dca3089da42aa46e1d7bc215b622d0b60476bcff7174d5dcd4b614",
     "vllm_gguf_plugin/hy4/paged_index.py": "9d1e94823e77c0805718f38094f9bbe2bd663110c3460470f9a21aacebb8e5bd",

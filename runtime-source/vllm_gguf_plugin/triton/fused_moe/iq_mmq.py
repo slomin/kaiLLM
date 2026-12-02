@@ -61,14 +61,16 @@ def mmq_large_types() -> frozenset:
 def iq_path(quant_type: int, routed_rows: int, device=None) -> str | None:
     """Prefill path of an IQ expert call: "mmq" (in-kernel decode), "i8w" (int8-code workspace) or None (the BF16
     paths, as before).  sm_86 defaults: iq_mmq up to max_rows() routed rows for all IQ types and above it for
-    mmq_large_types(); i8w above it for the others.  Both give the same products bit for bit."""
+    mmq_large_types(); i8w above it for the others.  Both give the same products bit for bit.  Without the GGUF
+    extension's codes op (ggml_iq_codes), the calls meant for i8w stay on iq_mmq instead of the MMVQ-family Triton
+    fallback (RTX 3060, dondon Q2_K_XXS, one 2,048-token prompt: 241 tok/s on that fallback)."""
     if routed_rows < min_rows():
         return None
     large = routed_rows > max_rows()
-    if (large and quant_type in i8w_types() and quant_type not in mmq_large_types() and i8w_enabled(device)
-            and i8w_available()):
+    i8w = large and quant_type in i8w_types() and quant_type not in mmq_large_types() and i8w_enabled(device)
+    if i8w and i8w_available():
         return "i8w"
-    if enabled(device) and quant_type in mmq_types() and (not large or quant_type in mmq_large_types()):
+    if enabled(device) and quant_type in mmq_types() and (not large or quant_type in mmq_large_types() or i8w):
         return "mmq"
     return None
 
