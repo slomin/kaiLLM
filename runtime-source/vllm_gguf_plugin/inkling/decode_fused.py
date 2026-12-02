@@ -14,7 +14,7 @@ from ..native.cuda_architecture import bind_library_architecture, device_archite
 from ..quantization.yaqa_cuda import build_cuda_library
 
 SOURCE = Path(__file__).parents[1] / "native/kernels/inkling_decode_fused.cu"
-BUILD_CONTRACT = "sm86-inkling-decode-fused-v2"
+BUILD_CONTRACT = "sm86-inkling-decode-fused-v3"
 
 _LIBRARIES: dict[str, ctypes.CDLL] = {}
 _SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -62,6 +62,28 @@ def library(device: torch.device) -> ctypes.CDLL:
         lib.inkling_attn_rms_2304.restype = i
         lib.inkling_mix_2pass.argtypes = [p, p, i, p, i, p, p, p, i, p]
         lib.inkling_mix_2pass.restype = i
+        lib.inkling_verify_pre_attn_fused.argtypes = [
+            p, i, p, i, p, i, p, i, p, i, p, i,
+            p, p, p, p, p,
+            p, i, ll, ll, ll, i,
+            p, i, i,
+            p, p, p, p,
+            p, ll, ll, ll,
+            p,
+            p, p,
+            f, f, f,
+            i, i, i, i, p,
+        ]
+        lib.inkling_verify_pre_attn_fused.restype = i
+        lib.inkling_verify_conv_add_2304.argtypes = [
+            p, i, i, p,
+            p, i, ll, ll, ll, i,
+            p, i, i,
+            p, p, p, p,
+            p, i,
+            p, i, i, i, p,
+        ]
+        lib.inkling_verify_conv_add_2304.restype = i
         _LIBRARIES[key] = lib
     return _LIBRARIES[key]
 
@@ -76,8 +98,8 @@ def _mix_scratch(device: torch.device):
     s = _SCRATCH.get(idx)
     if s is None:
         s = (
-            torch.empty(16 * 8, dtype=torch.float32, device=device),
-            torch.empty(16 * 4 * 8, dtype=torch.float32, device=device),
+            torch.empty(64 * 8, dtype=torch.float32, device=device),
+            torch.empty(64 * 4 * 8, dtype=torch.float32, device=device),
         )
         _SCRATCH[idx] = s
     return s
@@ -104,6 +126,34 @@ def can_fuse_conv_decode(conv_state, T: int):
     if sidx.dtype not in (torch.int32, torch.int64):
         return None
     return st, sidx
+
+
+def can_fuse_conv_verify(conv_state, T: int):
+    """Return (states, slots, offsets, seq_lens, accepted, verify) for ConvGraphMetadata spec verify."""
+    from .conv import BATCHED, TRITON_DECODE
+    from .conv_graph import ConvGraphMetadata
+    if not (BATCHED and TRITON_DECODE) or T < 1 or T > 64:
+        return None
+    md = conv_state.metadata()
+    if md is None or not isinstance(md, ConvGraphMetadata):
+        return None
+    if md.block_size is not None or md.verify is None or md.accepted is None:
+        return None
+    st = conv_state.states()
+    if not st.is_cuda or st.shape[-1] < 3 or conv_state.n_conv != 4:
+        return None
+    if st.dtype not in (torch.bfloat16, torch.float32):
+        return None
+    n = int(md.verify.shape[0])
+    if (n < 1 or md.offsets.shape[0] < n + 1 or md.block_table.shape[0] < n
+            or md.seq_lens.shape[0] < n or md.accepted.shape[0] < n):
+        return None
+    slots = md.block_table[:n, 0]
+    if slots.dtype not in (torch.int32, torch.int64):
+        return None
+    if md.offsets.dtype != torch.int32 or md.seq_lens.dtype != torch.int32 or md.accepted.dtype != torch.int32:
+        return None
+    return st, slots, md.offsets[:n + 1], md.seq_lens[:n], md.accepted[:n], md.verify[:n]
 
 
 def decode_pre_attn_fused(
@@ -252,4 +302,115 @@ def mix_2pass(blocks: list[torch.Tensor], cur: torch.Tensor, query: torch.Tensor
     _check(lib.inkling_mix_2pass(
         ptrs, strides, S, q.data_ptr(), nq, inv_rms.data_ptr(), scores.data_ptr(), out.data_ptr(), T, stream,
     ), "mix_2pass")
+    return out
+
+
+def verify_pre_attn_fused(
+    q_in: torch.Tensor,
+    kp_in: torch.Tensor,
+    vp_in: torch.Tensor,
+    rel_in: torch.Tensor,
+    dk_in: torch.Tensor | None,
+    dv_in: torch.Tensor | None,
+    k_conv: torch.Tensor,
+    v_conv: torch.Tensor,
+    q_clip: torch.Tensor,
+    rel_clip: torch.Tensor,
+    tau: torch.Tensor | None,
+    st: torch.Tensor,
+    slots: torch.Tensor,
+    offsets: torch.Tensor,
+    seq_lens: torch.Tensor,
+    accepted: torch.Tensor,
+    verify: torch.Tensor,
+    cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    qk_clip: float,
+    rel_clip_thr: float,
+    eps: float,
+    is_full: bool,
+):
+    """1-launch ConvGraphMetadata verify/prefill k_conv+v_conv+post_proj+write_kv -> (q_out, rel_out)."""
+    T = q_in.shape[0]
+    num_reqs = slots.shape[0]
+    dev = q_in.device
+    qi = q_in if (q_in.dtype == torch.bfloat16 and q_in.stride(-1) == 1) else q_in.to(torch.bfloat16).contiguous()
+    kpi = kp_in if (kp_in.dtype == torch.bfloat16 and kp_in.stride(-1) == 1) else kp_in.to(torch.bfloat16).contiguous()
+    vpi = vp_in if (vp_in.dtype == torch.bfloat16 and vp_in.stride(-1) == 1) else vp_in.to(torch.bfloat16).contiguous()
+    ri = rel_in if (rel_in.dtype == torch.bfloat16 and rel_in.stride(-1) == 1) else rel_in.to(torch.bfloat16).contiguous()
+    has_dyn = dk_in is not None and dv_in is not None
+    dki = (dk_in if (dk_in.dtype == torch.bfloat16 and dk_in.stride(-1) == 1) else dk_in.to(torch.bfloat16).contiguous()) if has_dyn else None
+    dvi = (dv_in if (dv_in.dtype == torch.bfloat16 and dv_in.stride(-1) == 1) else dv_in.to(torch.bfloat16).contiguous()) if has_dyn else None
+    kc = k_conv if (k_conv.dtype == torch.float32 and k_conv.is_contiguous()) else k_conv.float().contiguous()
+    vc = v_conv if (v_conv.dtype == torch.float32 and v_conv.is_contiguous()) else v_conv.float().contiguous()
+    qc = q_clip if (q_clip.dtype == torch.float32 and q_clip.is_contiguous()) else q_clip.float().contiguous()
+    rc = rel_clip if (rel_clip.dtype == torch.float32 and rel_clip.is_contiguous()) else rel_clip.float().contiguous()
+    tau_c = (tau if (tau.dtype == torch.float32 and tau.is_contiguous()) else tau.float().contiguous()) if is_full else None
+    off_c = offsets if offsets.is_contiguous() else offsets.contiguous()
+    seq_c = seq_lens if seq_lens.is_contiguous() else seq_lens.contiguous()
+    acc_c = accepted if accepted.is_contiguous() else accepted.contiguous()
+    ver_c = verify if verify.is_contiguous() else verify.contiguous()
+
+    q_out = torch.empty((T, 24, 128), dtype=torch.float32, device=dev)
+    rel_out = torch.empty((T, 24, 16), dtype=torch.float32, device=dev)
+    lib = library(dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    _check(lib.inkling_verify_pre_attn_fused(
+        qi.data_ptr(), qi.stride(0),
+        kpi.data_ptr(), kpi.stride(0),
+        vpi.data_ptr(), vpi.stride(0),
+        ri.data_ptr(), ri.stride(0),
+        dki.data_ptr() if has_dyn else None, dki.stride(0) if has_dyn else 0,
+        dvi.data_ptr() if has_dyn else None, dvi.stride(0) if has_dyn else 0,
+        kc.data_ptr(), vc.data_ptr(), qc.data_ptr(), rc.data_ptr(),
+        tau_c.data_ptr() if is_full else None,
+        st.data_ptr(), 1 if st.dtype == torch.bfloat16 else 0,
+        int(st.stride(0)), int(st.stride(1)), int(st.stride(2)), int(st.shape[-1]),
+        slots.data_ptr(), int(slots.stride(0)), 1 if slots.dtype == torch.int64 else 0,
+        off_c.data_ptr(), seq_c.data_ptr(), acc_c.data_ptr(), ver_c.data_ptr(),
+        cache.data_ptr(), int(cache.stride(0)), int(cache.stride(1)), int(cache.stride(2)),
+        slot_mapping.data_ptr(),
+        q_out.data_ptr(), rel_out.data_ptr(),
+        float(qk_clip), float(rel_clip_thr), float(eps),
+        1 if has_dyn else 0, 1 if is_full else 0, T, num_reqs, stream,
+    ), "verify_pre_attn_fused")
+    return q_out, rel_out
+
+
+def verify_conv_add_2304(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    st: torch.Tensor,
+    slots: torch.Tensor,
+    offsets: torch.Tensor,
+    seq_lens: torch.Tensor,
+    accepted: torch.Tensor,
+    verify: torch.Tensor,
+    offset: int,
+    res: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """1-launch ConvGraphMetadata verify/prefill 4-tap conv (C=2304) + optional FP32 residual add."""
+    T = x.shape[0]
+    num_reqs = slots.shape[0]
+    dev = x.device
+    xin = x if (x.dtype in (torch.bfloat16, torch.float32) and x.stride(-1) == 1) else x.float().contiguous()
+    wc = w if (w.dtype == torch.float32 and w.is_contiguous()) else w.float().contiguous()
+    rc = None if res is None else (res if (res.dtype == torch.float32 and res.stride(-1) == 1) else res.float().contiguous())
+    off_c = offsets if offsets.is_contiguous() else offsets.contiguous()
+    seq_c = seq_lens if seq_lens.is_contiguous() else seq_lens.contiguous()
+    acc_c = accepted if accepted.is_contiguous() else accepted.contiguous()
+    ver_c = verify if verify.is_contiguous() else verify.contiguous()
+    out = torch.empty((T, 2304), dtype=torch.float32, device=dev)
+    lib = library(dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    _check(lib.inkling_verify_conv_add_2304(
+        xin.data_ptr(), 1 if xin.dtype == torch.bfloat16 else 0, int(xin.stride(0)),
+        wc.data_ptr(),
+        st.data_ptr(), 1 if st.dtype == torch.bfloat16 else 0,
+        int(st.stride(0)), int(st.stride(1)), int(st.stride(2)), int(st.shape[-1]),
+        slots.data_ptr(), int(slots.stride(0)), 1 if slots.dtype == torch.int64 else 0,
+        off_c.data_ptr(), seq_c.data_ptr(), acc_c.data_ptr(), ver_c.data_ptr(),
+        rc.data_ptr() if rc is not None else None, int(rc.stride(0)) if rc is not None else 0,
+        out.data_ptr(), int(offset), T, num_reqs, stream,
+    ), "verify_conv_add_2304")
     return out

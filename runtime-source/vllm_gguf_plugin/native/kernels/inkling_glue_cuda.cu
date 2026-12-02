@@ -148,7 +148,7 @@ skinny_bf16_gemv_2304_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfl
 }
 
 // ============================================================================
-// 2. Fused Loop Controllers (D=2304, rank=64; reads weights ONCE across all T<=8 tokens!)
+// 2. Fused Loop Controllers (D=2304, rank=64; reads weights ONCE across all T<=32 tokens!)
 //    ctrl_down_fused_kernel: Grid (64, N_CTRL) -> 192 CTAs for QKV, reads down ONCE!
 //    ctrl_out_fused_kernel : Grid (72, N_CTRL) -> 216 CTAs for QKV, reads gain/forget ONCE!
 // ============================================================================
@@ -182,9 +182,35 @@ ctrl_down_fused_kernel(const float* __restrict__ cur0, const float* __restrict__
   const float* cur_base = (j == 0) ? cur0 : (j == 1 ? cur1 : cur2);
   const int cur_st = (j == 0) ? cur0_st : (j == 1 ? cur1_st : cur2_st);
 
+  if constexpr (MAX_T <= 8) {
 #pragma unroll
-  for (int t = 0; t < MAX_T; ++t) {
-    if (t < T) {
+    for (int t = 0; t < MAX_T; ++t) {
+      if (t < T) {
+        float cv[8], mv[8];
+        load8_f32(cur_base + size_t(t) * cur_st + d0, cv);
+        load8_f32(msg + size_t(t) * msg_st + size_t(msg_slot_off + j) * 2304 + d0, mv);
+        float dc = 0.f, dm = 0.f, sc = 0.f, smv = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          dc = fmaf(wc[i], cv[i], dc);
+          dm = fmaf(wm[i], mv[i], dm);
+          sc = fmaf(cv[i], cv[i], sc);
+          smv = fmaf(mv[i], mv[i], smv);
+        }
+        dc = warp_sum(dc);
+        dm = warp_sum(dm);
+        sc = warp_sum(sc);
+        smv = warp_sum(smv);
+        if (lane == 0) {
+          sm_c[warp][t] = dc;
+          sm_m[warp][t] = dm;
+          sm_sc[warp][t] = sc;
+          sm_sm[warp][t] = smv;
+        }
+      }
+    }
+  } else {
+    for (int t = 0; t < T; ++t) {
       float cv[8], mv[8];
       load8_f32(cur_base + size_t(t) * cur_st + d0, cv);
       load8_f32(msg + size_t(t) * msg_st + size_t(msg_slot_off + j) * 2304 + d0, mv);
@@ -233,7 +259,7 @@ ctrl_out_fused_kernel(const float* __restrict__ cur0, const float* __restrict__ 
                       const WType* __restrict__ forg0, const WType* __restrict__ forg1, const WType* __restrict__ forg2,
                       float* __restrict__ out0, float* __restrict__ out1, float* __restrict__ out2,
                       int T, int cur0_st, int cur1_st, int cur2_st, int msg_st, int msg_slot_off) {
-  __shared__ float sg[MAX_T][64];
+  __shared__ float sg[MAX_T][65];
   const int blk = blockIdx.x;  // 0..71 (32 rows per CTA)
   const int j = blockIdx.y;    // 0 .. N_CTRL - 1
   const int tid = threadIdx.x; // 0..127
@@ -255,12 +281,14 @@ ctrl_out_fused_kernel(const float* __restrict__ cur0, const float* __restrict__ 
   const int cur_st = (j == 0) ? cur0_st : (j == 1 ? cur1_st : cur2_st);
   float* out_base = (j == 0) ? out0 : (j == 1 ? out1 : out2);
 
-  float g0[MAX_T], g1[MAX_T];
+  float g0[MAX_T <= 8 ? MAX_T : 1], g1[MAX_T <= 8 ? MAX_T : 1];
+  if constexpr (MAX_T <= 8) {
 #pragma unroll
-  for (int t = 0; t < MAX_T; ++t) {
-    if (t < T) {
-      g0[t] = sg[t][lane * 2];
-      g1[t] = sg[t][lane * 2 + 1];
+    for (int t = 0; t < MAX_T; ++t) {
+      if (t < T) {
+        g0[t] = sg[t][lane * 2];
+        g1[t] = sg[t][lane * 2 + 1];
+      }
     }
   }
 
@@ -282,19 +310,37 @@ ctrl_out_fused_kernel(const float* __restrict__ cur0, const float* __restrict__ 
       ga0 = fg.x; ga1 = fg.y;
       fo0 = ff.x; fo1 = ff.y;
     }
+    float my_sg = 0.f, my_sf = 0.f;
+    if constexpr (MAX_T <= 8) {
 #pragma unroll
-    for (int t = 0; t < MAX_T; ++t) {
-      if (t < T) {
-        const float sg_dot = warp_sum(fmaf(ga0, g0[t], ga1 * g1[t]));
-        const float sf_dot = warp_sum(fmaf(fo0, g0[t], fo1 * g1[t]));
-        if (lane == 0) {
-          const float ga = tanhf(sg_dot);
-          const float fo = tanhf(sf_dot);
-          const float c = cur_base[size_t(t) * cur_st + d];
-          const float m = msg[size_t(t) * msg_st + size_t(msg_slot_off + j) * 2304 + d];
-          out_base[size_t(t) * 2304 + d] = c - fo * c + ga * m;
+      for (int t = 0; t < MAX_T; ++t) {
+        if (t < T) {
+          const float sg_dot = warp_sum(fmaf(ga0, g0[t], ga1 * g1[t]));
+          const float sf_dot = warp_sum(fmaf(fo0, g0[t], fo1 * g1[t]));
+          if (lane == t) {
+            my_sg = sg_dot;
+            my_sf = sf_dot;
+          }
         }
       }
+    } else {
+      for (int t = 0; t < T; ++t) {
+        const float gt0 = sg[t][lane * 2];
+        const float gt1 = sg[t][lane * 2 + 1];
+        const float sg_dot = warp_sum(fmaf(ga0, gt0, ga1 * gt1));
+        const float sf_dot = warp_sum(fmaf(fo0, gt0, fo1 * gt1));
+        if (lane == t) {
+          my_sg = sg_dot;
+          my_sf = sf_dot;
+        }
+      }
+    }
+    if (lane < T) {
+      const float ga = tanhf(my_sg);
+      const float fo = tanhf(my_sf);
+      const float c = cur_base[size_t(lane) * cur_st + d];
+      const float m = msg[size_t(lane) * msg_st + size_t(msg_slot_off + j) * 2304 + d];
+      out_base[size_t(lane) * 2304 + d] = c - fo * c + ga * m;
     }
   }
   pdl_trigger();
@@ -459,7 +505,7 @@ rms_pair_2304_kernel(const float* __restrict__ x, const float* __restrict__ w,
 }
 
 // Router GEMV: [T, 2304] f32 @ [128, 2304]^T f32 -> probs [T, 128] & sel [T, 128]
-// Grid: (128,) for T<=8 -> reads 1.18 MB router weights ONCE across all T tokens!
+// Grid: (128,) for T<=32 -> reads 1.18 MB router weights ONCE across all T tokens!
 template <int MAX_T>
 __global__ void __launch_bounds__(288)
 router_gemv_128_kernel(const float* __restrict__ h, const float* __restrict__ router,
@@ -477,22 +523,28 @@ router_gemv_128_kernel(const float* __restrict__ h, const float* __restrict__ ro
 
   pdl_wait();
 
-  float acc[MAX_T];
+  if constexpr (MAX_T <= 8) {
 #pragma unroll
-  for (int t = 0; t < MAX_T; ++t) {
-    if (t < T) {
+    for (int t = 0; t < MAX_T; ++t) {
+      if (t < T) {
+        float hv[8];
+        load8_f32(h + size_t(t) * 2304 + d0, hv);
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s = fmaf(hv[i], rv[i], s);
+        const float ws = warp_sum(s);
+        if (lane == 0) sm[warp][t] = ws;
+      }
+    }
+  } else {
+    for (int t = 0; t < T; ++t) {
       float hv[8];
       load8_f32(h + size_t(t) * 2304 + d0, hv);
       float s = 0.f;
 #pragma unroll
       for (int i = 0; i < 8; ++i) s = fmaf(hv[i], rv[i], s);
-      acc[t] = warp_sum(s);
-    }
-  }
-  if (lane == 0) {
-#pragma unroll
-    for (int t = 0; t < MAX_T; ++t) {
-      if (t < T) sm[warp][t] = acc[t];
+      const float ws = warp_sum(s);
+      if (lane == 0) sm[warp][t] = ws;
     }
   }
   __syncthreads();
@@ -837,7 +889,7 @@ extern "C" int inkling_ctrl_fused(int n_ctrl, int w_is_bf16,
                                   int T, int cur0_st, int cur1_st, int cur2_st, int msg_st,
                                   int msg_slot_off, float eps, void* stream_pointer) {
   auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (T < 1 || T > 8 || (n_ctrl != 1 && n_ctrl != 3)) return int(cudaErrorInvalidValue);
+  if (T < 1 || T > 32 || (n_ctrl != 1 && n_ctrl != 3)) return int(cudaErrorInvalidValue);
   auto c0 = reinterpret_cast<const float*>(cur0);
   auto c1 = reinterpret_cast<const float*>(cur1);
   auto c2 = reinterpret_cast<const float*>(cur2);
@@ -869,21 +921,29 @@ extern "C" int inkling_ctrl_fused(int n_ctrl, int w_is_bf16,
     if (n_ctrl == 3) {
       if (T <= 1) LAUNCH_CTRL(__nv_bfloat16, 3, 1);
       if (T <= 4) LAUNCH_CTRL(__nv_bfloat16, 3, 4);
-      LAUNCH_CTRL(__nv_bfloat16, 3, 8);
+      if (T <= 8) LAUNCH_CTRL(__nv_bfloat16, 3, 8);
+      if (T <= 16) LAUNCH_CTRL(__nv_bfloat16, 3, 16);
+      LAUNCH_CTRL(__nv_bfloat16, 3, 32);
     } else {
       if (T <= 1) LAUNCH_CTRL(__nv_bfloat16, 1, 1);
       if (T <= 4) LAUNCH_CTRL(__nv_bfloat16, 1, 4);
-      LAUNCH_CTRL(__nv_bfloat16, 1, 8);
+      if (T <= 8) LAUNCH_CTRL(__nv_bfloat16, 1, 8);
+      if (T <= 16) LAUNCH_CTRL(__nv_bfloat16, 1, 16);
+      LAUNCH_CTRL(__nv_bfloat16, 1, 32);
     }
   } else {
     if (n_ctrl == 3) {
       if (T <= 1) LAUNCH_CTRL(float, 3, 1);
       if (T <= 4) LAUNCH_CTRL(float, 3, 4);
-      LAUNCH_CTRL(float, 3, 8);
+      if (T <= 8) LAUNCH_CTRL(float, 3, 8);
+      if (T <= 16) LAUNCH_CTRL(float, 3, 16);
+      LAUNCH_CTRL(float, 3, 32);
     } else {
       if (T <= 1) LAUNCH_CTRL(float, 1, 1);
       if (T <= 4) LAUNCH_CTRL(float, 1, 4);
-      LAUNCH_CTRL(float, 1, 8);
+      if (T <= 8) LAUNCH_CTRL(float, 1, 8);
+      if (T <= 16) LAUNCH_CTRL(float, 1, 16);
+      LAUNCH_CTRL(float, 1, 32);
     }
   }
 #undef LAUNCH_CTRL
@@ -911,7 +971,7 @@ extern "C" int inkling_rms_pair_route(const void* x, const void* norm_w, int x_s
                                       void* h_f32, void* h_bf16, void* tmp_probs, void* tmp_sel,
                                       void* out_ids, void* out_w, int T, void* stream_pointer) {
   auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (T < 1 || T > 16) return int(cudaErrorInvalidValue);
+  if (T < 1 || T > 32) return int(cudaErrorInvalidValue);
   auto hf = reinterpret_cast<float*>(h_f32);
   auto hb = reinterpret_cast<__nv_bfloat16*>(h_bf16);
   int err = launch_k(rms_pair_2304_kernel, dim3(T), dim3(288), 0, stream,
@@ -925,7 +985,8 @@ extern "C" int inkling_rms_pair_route(const void* x, const void* norm_w, int x_s
   if (T <= 1) err = launch_k(router_gemv_128_kernel<1>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
   else if (T <= 4) err = launch_k(router_gemv_128_kernel<4>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
   else if (T <= 8) err = launch_k(router_gemv_128_kernel<8>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
-  else err = launch_k(router_gemv_128_kernel<16>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
+  else if (T <= 16) err = launch_k(router_gemv_128_kernel<16>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
+  else err = launch_k(router_gemv_128_kernel<32>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
   if (err) return err;
   return launch_k(router_topk8_128_kernel, dim3(T), dim3(32), 0, stream,
                   pp, sp, reinterpret_cast<int*>(out_ids), reinterpret_cast<float*>(out_w), w_scale);

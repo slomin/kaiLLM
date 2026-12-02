@@ -105,6 +105,11 @@ __device__ __forceinline__ float read_elem(const __nv_bfloat16* p) { return __bf
 __device__ __forceinline__ float read_elem(const float* p) { return *p; }
 __device__ __forceinline__ void write_elem(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
 __device__ __forceinline__ void write_elem(float* p, float v) { *p = v; }
+template <typename StT>
+__device__ __forceinline__ float round_st(float v) {
+  if constexpr (std::is_same_v<StT, __nv_bfloat16>) return __bfloat162float(__float2bfloat16_rn(v));
+  return v;
+}
 
 // ============================================================================
 // 1. SUPER-FUSED k_conv + v_conv + post_projection(q,k,v,rel) + write_kv
@@ -293,6 +298,336 @@ conv_add_2304_kernel(
     y += RES[int64_t(t) * stride_res + c];
   }
   OUT[int64_t(t) * 2304 + c] = y;
+  pdl_trigger();
+}
+
+// ============================================================================
+// 1b. SUPER-FUSED Verify / Spec-Graph Pre-Attn (k_conv + v_conv + post_proj + write_kv)
+//     Supports ConvGraphMetadata (verify + prefill requests in one CUDA graph!)
+//     Grid: (max(T, num_reqs), 32), Block: 32
+// ============================================================================
+template <typename StT, bool HasDyn, bool Full>
+__global__ void __launch_bounds__(32)
+verify_pre_attn_fused_kernel(
+    const __nv_bfloat16* __restrict__ Q_in, int stride_qin,
+    const __nv_bfloat16* __restrict__ KP_in, int stride_kp,
+    const __nv_bfloat16* __restrict__ VP_in, int stride_vp,
+    const __nv_bfloat16* __restrict__ REL_in, int stride_relin,
+    const __nv_bfloat16* __restrict__ DK_in, int stride_dk,
+    const __nv_bfloat16* __restrict__ DV_in, int stride_dv,
+    const float* __restrict__ K_CONV,
+    const float* __restrict__ V_CONV,
+    const float* __restrict__ Q_CLIP,
+    const float* __restrict__ REL_CLIP,
+    const float* __restrict__ TAU,
+    StT* __restrict__ ST, int64_t stride_sb, int64_t stride_sc, int64_t stride_sk, int width,
+    const void* __restrict__ SLOTS, int stride_slots, int slots_is_i64,
+    const int* __restrict__ OFFSETS,
+    const int* __restrict__ SEQ,
+    const int* __restrict__ ACCEPTED,
+    const uint8_t* __restrict__ VERIFY,
+    __nv_bfloat16* __restrict__ CACHE, int64_t stride_cb, int64_t stride_ch, int64_t stride_cn,
+    const int64_t* __restrict__ SLOT_MAP,
+    float* __restrict__ Q_out,
+    float* __restrict__ REL_out,
+    float qk_clip, float rel_clip_thr, float eps,
+    int T, int num_reqs) {
+  const int bx = blockIdx.x;
+  const int b = blockIdx.y;
+  const int lane = threadIdx.x;
+
+  pdl_wait();
+
+  if (b < 24) {
+    if (bx >= T) {
+      pdl_trigger();
+      return;
+    }
+    const int t = bx;
+    const int h = b;
+    const int d0 = lane * 4;
+    float qv[4];
+    load4_bf16(Q_in + int64_t(t) * stride_qin + h * 128 + d0, qv);
+    const float4 qc = *reinterpret_cast<const float4*>(Q_CLIP + h * 128 + d0);
+    qv[0] *= qc.x; qv[1] *= qc.y; qv[2] *= qc.z; qv[3] *= qc.w;
+    const float ss_q = warp_sum32(qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3]);
+    float sq = fminf(1.0f, qk_clip / (sqrtf(ss_q) + 1.0e-6f));
+    const float tau_v = Full ? __ldg(TAU + t) : 1.0f;
+    sq *= tau_v;
+    *reinterpret_cast<float4*>(Q_out + (int64_t(t) * 24 + h) * 128 + d0) =
+        make_float4(qv[0] * sq, qv[1] * sq, qv[2] * sq, qv[3] * sq);
+
+    if (lane < 16) {
+      float rv = __bfloat162float(REL_in[int64_t(t) * stride_relin + h * 16 + lane]);
+      rv *= __ldg(REL_CLIP + h * 16 + lane);
+      const float ss_r = halfwarp_sum16_lo(rv * rv);
+      float sr = fminf(1.0f, rel_clip_thr / (sqrtf(ss_r) + 1.0e-6f));
+      sr *= tau_v;
+      REL_out[(int64_t(t) * 24 + h) * 16 + lane] = rv * sr;
+    }
+    pdl_trigger();
+    return;
+  }
+
+  if (bx >= num_reqs) {
+    pdl_trigger();
+    return;
+  }
+  const int r = bx;
+  const int kvh = b - 24;
+  const int start = OFFSETS[r];
+  const int qlen = OFFSETS[r + 1] - start;
+  const int64_t sidx = slots_is_i64
+      ? reinterpret_cast<const int64_t*>(SLOTS)[int64_t(r) * stride_slots]
+      : int64_t(reinterpret_cast<const int32_t*>(SLOTS)[int64_t(r) * stride_slots]);
+  if (qlen <= 0 || sidx <= 0) {
+    pdl_trigger();
+    return;
+  }
+  const bool has_init = (SEQ[r] > qlen);
+  const bool is_verify = (VERIFY != nullptr && VERIFY[r] != 0);
+  int hist = 0;
+  if (is_verify && ACCEPTED != nullptr) {
+    const int a = ACCEPTED[r] - 1;
+    const int mx_h = width - 3;
+    hist = a < 0 ? 0 : (a > mx_h ? mx_h : a);
+  }
+
+  const int c0 = kvh * 128 + lane * 4;
+  constexpr float conv_scale = HasDyn ? INV_SQRT9 : INV_SQRT5;
+
+  float4 wk[4], wv[4];
+  float kh0[4], kh1[4], kh2[4];
+  float vh0[4], vh1[4], vh2[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int c = c0 + i;
+    wk[i] = *reinterpret_cast<const float4*>(K_CONV + c * 4);
+    wv[i] = *reinterpret_cast<const float4*>(V_CONV + c * 4);
+    StT* kstp = ST + sidx * stride_sb + int64_t(c) * stride_sc;
+    StT* vstp = ST + sidx * stride_sb + int64_t(1024 + c) * stride_sc;
+    if (has_init) {
+      kh0[i] = read_elem(kstp + int64_t(hist + 0) * stride_sk);
+      kh1[i] = read_elem(kstp + int64_t(hist + 1) * stride_sk);
+      kh2[i] = read_elem(kstp + int64_t(hist + 2) * stride_sk);
+      vh0[i] = read_elem(vstp + int64_t(hist + 0) * stride_sk);
+      vh1[i] = read_elem(vstp + int64_t(hist + 1) * stride_sk);
+      vh2[i] = read_elem(vstp + int64_t(hist + 2) * stride_sk);
+    } else {
+      kh0[i] = kh1[i] = kh2[i] = 0.0f;
+      vh0[i] = vh1[i] = vh2[i] = 0.0f;
+    }
+    if (is_verify) {
+      write_elem(kstp + 0 * stride_sk, kh1[i]);
+      write_elem(kstp + 1 * stride_sk, kh2[i]);
+      write_elem(vstp + 0 * stride_sk, vh1[i]);
+      write_elem(vstp + 1 * stride_sk, vh2[i]);
+    }
+  }
+
+  for (int pos = 0; pos < qlen; ++pos) {
+    const int t = start + pos;
+    if (t >= T) break;
+    float dkt[4], dvt[4];
+    if constexpr (HasDyn) {
+      load4_bf16(DK_in + int64_t(t) * stride_dk + kvh * 4, dkt);
+      load4_bf16(DV_in + int64_t(t) * stride_dv + kvh * 4, dvt);
+    }
+
+    float kxin[4], kv[4];
+    load4_bf16(KP_in + int64_t(t) * stride_kp + c0, kxin);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float x = kxin[i];
+      const float4 w = wk[i];
+      float acc = x * w.w;
+      if constexpr (HasDyn) acc = fmaf(x, dkt[0], acc);
+      acc = fmaf(kh2[i], w.z, acc);
+      if constexpr (HasDyn) acc = fmaf(kh2[i], dkt[1], acc);
+      acc = fmaf(kh1[i], w.y, acc);
+      if constexpr (HasDyn) acc = fmaf(kh1[i], dkt[2], acc);
+      acc = fmaf(kh0[i], w.x, acc);
+      if constexpr (HasDyn) acc = fmaf(kh0[i], dkt[3], acc);
+      kv[i] = (x + acc) * conv_scale;
+      kh0[i] = kh1[i];
+      kh1[i] = kh2[i];
+      kh2[i] = is_verify ? round_st<StT>(x) : x;
+      if (is_verify && (2 + pos < width)) {
+        StT* kstp = ST + sidx * stride_sb + int64_t(c0 + i) * stride_sc;
+        write_elem(kstp + int64_t(2 + pos) * stride_sk, x);
+      }
+    }
+    const float ss_k = warp_sum32(kv[0] * kv[0] + kv[1] * kv[1] + kv[2] * kv[2] + kv[3] * kv[3]);
+    const float sk = fminf(1.0f, qk_clip / (sqrtf(ss_k) + 1.0e-6f));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) kv[i] *= sk;
+
+    float vxin[4], vv[4];
+    load4_bf16(VP_in + int64_t(t) * stride_vp + c0, vxin);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float x = vxin[i];
+      const float4 w = wv[i];
+      float acc = x * w.w;
+      if constexpr (HasDyn) acc = fmaf(x, dvt[0], acc);
+      acc = fmaf(vh2[i], w.z, acc);
+      if constexpr (HasDyn) acc = fmaf(vh2[i], dvt[1], acc);
+      acc = fmaf(vh1[i], w.y, acc);
+      if constexpr (HasDyn) acc = fmaf(vh1[i], dvt[2], acc);
+      acc = fmaf(vh0[i], w.x, acc);
+      if constexpr (HasDyn) acc = fmaf(vh0[i], dvt[3], acc);
+      vv[i] = (x + acc) * conv_scale;
+      vh0[i] = vh1[i];
+      vh1[i] = vh2[i];
+      vh2[i] = is_verify ? round_st<StT>(x) : x;
+      if (is_verify && (2 + pos < width)) {
+        StT* vstp = ST + sidx * stride_sb + int64_t(1024 + c0 + i) * stride_sc;
+        write_elem(vstp + int64_t(2 + pos) * stride_sk, x);
+      }
+    }
+    const float ss_v = warp_sum32(vv[0] * vv[0] + vv[1] * vv[1] + vv[2] * vv[2] + vv[3] * vv[3]);
+    const float inv_v = rsqrtf(ss_v * (1.0f / 128.0f) + eps);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) vv[i] *= inv_v;
+
+    const int64_t kv_slot = SLOT_MAP[t];
+    if (kv_slot >= 0) {
+      const int64_t blk = kv_slot >> 4;
+      const int64_t off = kv_slot & 15;
+      __nv_bfloat16* dst = CACHE + blk * stride_cb + int64_t(kvh) * stride_ch + off * stride_cn;
+      store4_bf16(dst + lane * 4, kv);
+      store4_bf16(dst + 128 + lane * 4, vv);
+    }
+  }
+
+  if (is_verify) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      StT* kstp = ST + sidx * stride_sb + int64_t(c0 + i) * stride_sc;
+      StT* vstp = ST + sidx * stride_sb + int64_t(1024 + c0 + i) * stride_sc;
+      for (int col = 2 + qlen; col < width; ++col) {
+        write_elem(kstp + int64_t(col) * stride_sk, 0.0f);
+        write_elem(vstp + int64_t(col) * stride_sk, 0.0f);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      StT* kstp = ST + sidx * stride_sb + int64_t(c0 + i) * stride_sc;
+      StT* vstp = ST + sidx * stride_sb + int64_t(1024 + c0 + i) * stride_sc;
+      write_elem(kstp + 0 * stride_sk, kh0[i]);
+      write_elem(kstp + 1 * stride_sk, kh1[i]);
+      write_elem(kstp + 2 * stride_sk, kh2[i]);
+      write_elem(vstp + 0 * stride_sk, vh0[i]);
+      write_elem(vstp + 1 * stride_sk, vh1[i]);
+      write_elem(vstp + 2 * stride_sk, vh2[i]);
+      for (int col = 3; col < width; ++col) {
+        write_elem(kstp + int64_t(col) * stride_sk, 0.0f);
+        write_elem(vstp + int64_t(col) * stride_sk, 0.0f);
+      }
+    }
+  }
+  pdl_trigger();
+}
+
+// ============================================================================
+// 2b. Fused Verify / Spec-Graph 4-tap Static Conv (C=2304) + Optional Residual Add
+//     Grid: (num_reqs + 1, 9), Block: 256
+// ============================================================================
+template <typename InT, typename StT, bool HasRes>
+__global__ void __launch_bounds__(256)
+verify_conv_add_2304_kernel(
+    const InT* __restrict__ X, int stride_x,
+    const float* __restrict__ W,
+    StT* __restrict__ ST, int64_t stride_sb, int64_t stride_sc, int64_t stride_sk, int width,
+    const void* __restrict__ SLOTS, int stride_slots, int slots_is_i64,
+    const int* __restrict__ OFFSETS,
+    const int* __restrict__ SEQ,
+    const int* __restrict__ ACCEPTED,
+    const uint8_t* __restrict__ VERIFY,
+    const float* __restrict__ RES, int stride_res,
+    float* __restrict__ OUT, int offset, int T, int num_reqs) {
+  const int r = blockIdx.x;
+  const int c = blockIdx.y * 256 + threadIdx.x;
+
+  pdl_wait();
+
+  if (r == num_reqs) {
+    const int t_end = OFFSETS[num_reqs] < 0 ? 0 : OFFSETS[num_reqs];
+    for (int t = t_end; t < T; ++t) {
+      OUT[int64_t(t) * 2304 + c] = HasRes ? RES[int64_t(t) * stride_res + c] : 0.0f;
+    }
+    pdl_trigger();
+    return;
+  }
+
+  const int start = OFFSETS[r];
+  const int qlen = OFFSETS[r + 1] - start;
+  if (qlen <= 0) {
+    pdl_trigger();
+    return;
+  }
+  const int64_t sidx = slots_is_i64
+      ? reinterpret_cast<const int64_t*>(SLOTS)[int64_t(r) * stride_slots]
+      : int64_t(reinterpret_cast<const int32_t*>(SLOTS)[int64_t(r) * stride_slots]);
+  const bool live_slot = (sidx > 0);
+  const bool has_init = live_slot && (SEQ[r] > qlen);
+  const bool is_verify = (VERIFY != nullptr && VERIFY[r] != 0);
+  int hist = 0;
+  if (is_verify && ACCEPTED != nullptr) {
+    const int a = ACCEPTED[r] - 1;
+    const int mx_h = width - 3;
+    hist = a < 0 ? 0 : (a > mx_h ? mx_h : a);
+  }
+
+  const float4 w = *reinterpret_cast<const float4*>(W + c * 4);
+  StT* stp = live_slot ? (ST + sidx * stride_sb + int64_t(offset + c) * stride_sc) : nullptr;
+  float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+  if (has_init) {
+    h0 = read_elem(stp + int64_t(hist + 0) * stride_sk);
+    h1 = read_elem(stp + int64_t(hist + 1) * stride_sk);
+    h2 = read_elem(stp + int64_t(hist + 2) * stride_sk);
+  }
+  if (live_slot && is_verify) {
+    write_elem(stp + 0 * stride_sk, h1);
+    write_elem(stp + 1 * stride_sk, h2);
+  }
+
+  for (int pos = 0; pos < qlen; ++pos) {
+    const int t = start + pos;
+    if (t >= T) break;
+    const float x = read_elem(X + int64_t(t) * stride_x + c);
+    float acc = x * w.w;
+    acc = fmaf(h2, w.z, acc);
+    acc = fmaf(h1, w.y, acc);
+    acc = fmaf(h0, w.x, acc);
+    float y = (x + acc) * INV_SQRT5;
+    if constexpr (HasRes) {
+      y += RES[int64_t(t) * stride_res + c];
+    }
+    OUT[int64_t(t) * 2304 + c] = y;
+    h0 = h1;
+    h1 = h2;
+    h2 = is_verify ? round_st<StT>(x) : x;
+    if (live_slot && is_verify && (2 + pos < width)) {
+      write_elem(stp + int64_t(2 + pos) * stride_sk, x);
+    }
+  }
+
+  if (live_slot) {
+    if (is_verify) {
+      for (int col = 2 + qlen; col < width; ++col) {
+        write_elem(stp + int64_t(col) * stride_sk, 0.0f);
+      }
+    } else {
+      write_elem(stp + 0 * stride_sk, h0);
+      write_elem(stp + 1 * stride_sk, h1);
+      write_elem(stp + 2 * stride_sk, h2);
+      for (int col = 3; col < width; ++col) {
+        write_elem(stp + int64_t(col) * stride_sk, 0.0f);
+      }
+    }
+  }
   pdl_trigger();
 }
 
@@ -591,7 +926,7 @@ extern "C" int inkling_mix_2pass(
     const void* query, int nq, void* inv_rms, void* scores, void* out,
     int T, void* stream_pointer) {
   auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (T < 1 || T > 16 || S < 1 || S > 8 || nq < 1 || nq > 4) return int(cudaErrorInvalidValue);
+  if (T < 1 || T > 64 || S < 1 || S > 8 || nq < 1 || nq > 4) return int(cudaErrorInvalidValue);
   MixPtrs sp;
   for (int s = 0; s < 8; ++s) {
     sp.p[s] = (s < S) ? reinterpret_cast<const float*>(ptrs[s]) : nullptr;
@@ -611,4 +946,104 @@ extern "C" int inkling_mix_2pass(
   if (nq == 3) LAUNCH_MIX(3);
   LAUNCH_MIX(4);
 #undef LAUNCH_MIX
+}
+
+extern "C" int inkling_verify_pre_attn_fused(
+    const void* q_in, int stride_qin,
+    const void* kp_in, int stride_kp,
+    const void* vp_in, int stride_vp,
+    const void* rel_in, int stride_relin,
+    const void* dk_in, int stride_dk,
+    const void* dv_in, int stride_dv,
+    const void* k_conv, const void* v_conv,
+    const void* q_clip, const void* rel_clip, const void* tau,
+    void* st, int st_is_bf16, long long stride_sb, long long stride_sc, long long stride_sk, int width,
+    const void* slots, int stride_slots, int slots_is_i64,
+    const void* offsets, const void* seq, const void* accepted, const void* verify,
+    void* cache, long long stride_cb, long long stride_ch, long long stride_cn,
+    const void* slot_map,
+    void* q_out, void* rel_out,
+    float qk_clip, float rel_clip_thr, float eps,
+    int has_dyn, int is_full, int T, int num_reqs, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1 || num_reqs < 1 || width < 3) return int(cudaErrorInvalidValue);
+  const int gx = T > num_reqs ? T : num_reqs;
+#define LAUNCH_VPA(STT, HD, FL) \
+  return launch_k(verify_pre_attn_fused_kernel<STT, HD, FL>, dim3(gx, 32), dim3(32), 0, stream, \
+                  reinterpret_cast<const __nv_bfloat16*>(q_in), stride_qin, \
+                  reinterpret_cast<const __nv_bfloat16*>(kp_in), stride_kp, \
+                  reinterpret_cast<const __nv_bfloat16*>(vp_in), stride_vp, \
+                  reinterpret_cast<const __nv_bfloat16*>(rel_in), stride_relin, \
+                  reinterpret_cast<const __nv_bfloat16*>(dk_in), stride_dk, \
+                  reinterpret_cast<const __nv_bfloat16*>(dv_in), stride_dv, \
+                  reinterpret_cast<const float*>(k_conv), reinterpret_cast<const float*>(v_conv), \
+                  reinterpret_cast<const float*>(q_clip), reinterpret_cast<const float*>(rel_clip), \
+                  reinterpret_cast<const float*>(tau), \
+                  reinterpret_cast<STT*>(st), int64_t(stride_sb), int64_t(stride_sc), int64_t(stride_sk), width, \
+                  slots, stride_slots, slots_is_i64, \
+                  reinterpret_cast<const int*>(offsets), reinterpret_cast<const int*>(seq), \
+                  reinterpret_cast<const int*>(accepted), reinterpret_cast<const uint8_t*>(verify), \
+                  reinterpret_cast<__nv_bfloat16*>(cache), int64_t(stride_cb), int64_t(stride_ch), int64_t(stride_cn), \
+                  reinterpret_cast<const int64_t*>(slot_map), \
+                  reinterpret_cast<float*>(q_out), reinterpret_cast<float*>(rel_out), \
+                  qk_clip, rel_clip_thr, eps, T, num_reqs)
+  if (st_is_bf16) {
+    if (has_dyn) {
+      if (is_full) { LAUNCH_VPA(__nv_bfloat16, true, true); }
+      else { LAUNCH_VPA(__nv_bfloat16, true, false); }
+    } else {
+      if (is_full) { LAUNCH_VPA(__nv_bfloat16, false, true); }
+      else { LAUNCH_VPA(__nv_bfloat16, false, false); }
+    }
+  } else {
+    if (has_dyn) {
+      if (is_full) { LAUNCH_VPA(float, true, true); }
+      else { LAUNCH_VPA(float, true, false); }
+    } else {
+      if (is_full) { LAUNCH_VPA(float, false, true); }
+      else { LAUNCH_VPA(float, false, false); }
+    }
+  }
+#undef LAUNCH_VPA
+}
+
+extern "C" int inkling_verify_conv_add_2304(
+    const void* x, int x_is_bf16, int stride_x,
+    const void* w,
+    void* st, int st_is_bf16, long long stride_sb, long long stride_sc, long long stride_sk, int width,
+    const void* slots, int stride_slots, int slots_is_i64,
+    const void* offsets, const void* seq, const void* accepted, const void* verify,
+    const void* res, int stride_res,
+    void* out, int offset, int T, int num_reqs, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1 || num_reqs < 1 || width < 3) return int(cudaErrorInvalidValue);
+  const bool has_res = (res != nullptr);
+#define LAUNCH_VCA(INT, STT, HR) \
+  return launch_k(verify_conv_add_2304_kernel<INT, STT, HR>, dim3(num_reqs + 1, 9), dim3(256), 0, stream, \
+                  reinterpret_cast<const INT*>(x), stride_x, \
+                  reinterpret_cast<const float*>(w), \
+                  reinterpret_cast<STT*>(st), int64_t(stride_sb), int64_t(stride_sc), int64_t(stride_sk), width, \
+                  slots, stride_slots, slots_is_i64, \
+                  reinterpret_cast<const int*>(offsets), reinterpret_cast<const int*>(seq), \
+                  reinterpret_cast<const int*>(accepted), reinterpret_cast<const uint8_t*>(verify), \
+                  reinterpret_cast<const float*>(res), stride_res, \
+                  reinterpret_cast<float*>(out), offset, T, num_reqs)
+  if (x_is_bf16) {
+    if (st_is_bf16) {
+      if (has_res) { LAUNCH_VCA(__nv_bfloat16, __nv_bfloat16, true); }
+      else { LAUNCH_VCA(__nv_bfloat16, __nv_bfloat16, false); }
+    } else {
+      if (has_res) { LAUNCH_VCA(__nv_bfloat16, float, true); }
+      else { LAUNCH_VCA(__nv_bfloat16, float, false); }
+    }
+  } else {
+    if (st_is_bf16) {
+      if (has_res) { LAUNCH_VCA(float, __nv_bfloat16, true); }
+      else { LAUNCH_VCA(float, __nv_bfloat16, false); }
+    } else {
+      if (has_res) { LAUNCH_VCA(float, float, true); }
+      else { LAUNCH_VCA(float, float, false); }
+    }
+  }
+#undef LAUNCH_VCA
 }

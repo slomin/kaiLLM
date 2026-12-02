@@ -180,6 +180,8 @@ class GGUFLinearMethod(LinearMethodBase):
         layer.register_parameter("qweight_type", qweight_type)
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
+        if hasattr(layer, "gguf_humming") and not hasattr(layer, "qweight"):
+            return
         self._materialize_gguf_parameters(layer)
         qweight_type = layer.qweight_type.weight_type
         self._create_padded_weight_param(layer)

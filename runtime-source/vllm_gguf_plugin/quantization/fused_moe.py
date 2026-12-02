@@ -53,6 +53,29 @@ def _fused_moe_gguf(
     from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
 
     out_hidden_states = torch.empty_like(x)
+    import os
+    if (
+        w1.is_cuda
+        and w1.dtype == torch.uint8
+        and w2.dtype == torch.uint8
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and os.environ.get("KAILLM_GGUF_MOE_CUDA", "1") != "0"
+    ):
+        from ..inkling.iq_cuda import can_run_gguf_moe_cuda, run_iq_moe_cuda
+        k1 = x.shape[-1]
+        n1 = w1.shape[1]
+        k2 = n1 // 2
+        if can_run_gguf_moe_cuda(qweight_type, k1) and can_run_gguf_moe_cuda(qweight_type2, k2):
+            num_tokens, _ = x.shape
+            top_k = topk_ids.shape[1]
+            out = run_iq_moe_cuda(x, w1, topk_ids, qweight_type, n1, k1, True).to(x.dtype)
+            out = act(out)
+            out = run_iq_moe_cuda(out, w2, topk_ids, qweight_type2, w2.shape[1], k2, False).to(x.dtype)
+            out = out.reshape(num_tokens, top_k, w2.shape[1]).mul_(
+                topk_weights.view(num_tokens, top_k, 1).to(x.dtype)
+            )
+            ops.moe_sum(out, out_hidden_states)
+            return out_hidden_states
     if (
         qweight_type2 in MMQ_QUANT_TYPES
         and qweight_type in MMQ_QUANT_TYPES

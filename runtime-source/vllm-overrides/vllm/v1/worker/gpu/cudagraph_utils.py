@@ -327,7 +327,14 @@ class CudaGraphManager:
         # also needs a dedicated 1x4 FULL child for device-side hit/miss dispatch.
         single_active_full = (self.cudagraph_mode == CUDAGraphMode.FULL and speculative_config is not None
                               and speculative_config.ngram_gpu_single_active)
-        if single_active_full:
+        inkling_spec_verify = (
+            self.cudagraph_mode == CUDAGraphMode.FULL
+            and speculative_config is not None
+            and self.decode_query_len > 1
+            and getattr(self.vllm_config.model_config.hf_config, "model_type", None) == "inkling2_loop"
+            and not self.varlen_decode
+        )
+        if single_active_full or inkling_spec_verify:
             separate_decode_routine = True
         if speculative_config and speculative_config.ngram_gpu_match_only:
             if self.varlen_decode or self.decode_query_len != 4:
@@ -429,7 +436,7 @@ class CudaGraphManager:
                 # num_tokens. Group them so each graph covers the same candidate range.
                 for num_tokens, group in groupby(lora_descs, lambda d: d.num_tokens):
                     matching = list(group)
-                    if single_active_full:
+                    if single_active_full or inkling_spec_verify:
                         matching.sort(key=lambda desc: desc.uniform_token_count is None)
                     elif ordinary_pair_attention and num_tokens == 2:
                         matching.sort(key=lambda desc: not desc.inkling_ordinary_pair_attention)

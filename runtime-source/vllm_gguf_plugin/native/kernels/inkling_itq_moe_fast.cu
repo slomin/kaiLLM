@@ -3,7 +3,9 @@
 //   1. itq_decode_i8_all_128b: WARPS=4, 128B cache-line coalesced streaming stores
 //   2. itq_moe_gemv_splitk: intra-CTA Split-K (WARPS=4, SK=2, PF=2) decode GEMV
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 
@@ -403,6 +405,422 @@ itq_moe_gemv_sk2_kernel(const uint32_t* __restrict__ words, const long long* __r
   }
 }
 
+// ============================================================================
+// 3. Expert-Grouped BM=4 Decode/Verify GEMV (shares weight decode across <=4 tokens)
+//    Bit-exact with itq_moe_gemv_all_pdl, zero extra workspace VRAM!
+// ============================================================================
+template <int BPS, int TB>
+__device__ __forceinline__ void gemv_grouped_tile(const uint32_t* __restrict__ ebase, int rb, int ct,
+                                                  const int* __restrict__ table,
+                                                  const int* __restrict__ xq, const float* __restrict__ xs,
+                                                  int nb, const int (&b_idx)[4], int cnt, int lane,
+                                                  float (&acc)[4]) {
+  constexpr int TW = fmt_words(BPS);
+  const int r = lane & 15, half = lane >> 4, lane_base = lane & 16;
+  const int pairs = ct >> 1;
+  const uint32_t* rowtiles = ebase + size_t(rb) * ct * TW;
+#pragma unroll
+  for (int g = 0; g < 4; ++g) acc[g] = 0.f;
+
+  for (int q = 0; q < pairs; q += 4) {
+    TileWords<BPS> wbuf[2][2];
+    int pidx[2];
+    bool valid[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int p = q + half + 2 * i;
+      valid[i] = p < pairs;
+      pidx[i] = valid[i] ? p : 0;
+#pragma unroll
+      for (int t = 0; t < 2; ++t)
+        wbuf[i][t] = load_tile_words<BPS>(rowtiles + size_t(2 * pidx[i] + t) * TW, r, valid[i]);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      int w0[4], w1[4];
+      decode_row_words<BPS, TB>(wbuf[i][0], r, lane_base, table, w0);
+      decode_row_words<BPS, TB>(wbuf[i][1], r, lane_base, table, w1);
+      if (valid[i]) {
+        const size_t p_nb = size_t(pidx[i]) * nb;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+          if (g < cnt) {
+            const int b = b_idx[g];
+            const int4 xv0 = __ldg(reinterpret_cast<const int4*>(xq) + (p_nb + b) * 2 + 0);
+            const int4 xv1 = __ldg(reinterpret_cast<const int4*>(xq) + (p_nb + b) * 2 + 1);
+            int part = 0;
+            part = __dp4a(w0[0], xv0.x, part);
+            part = __dp4a(w0[1], xv0.y, part);
+            part = __dp4a(w0[2], xv0.z, part);
+            part = __dp4a(w0[3], xv0.w, part);
+            part = __dp4a(w1[0], xv1.x, part);
+            part = __dp4a(w1[1], xv1.y, part);
+            part = __dp4a(w1[2], xv1.z, part);
+            part = __dp4a(w1[3], xv1.w, part);
+            acc[g] += float(part) * __ldg(xs + p_nb + b);
+          }
+        }
+      }
+    }
+  }
+}
+
+__device__ __noinline__ void gemv_grouped_rare(int f, const uint32_t* __restrict__ ebase, int rb, int ct,
+                                               const int* __restrict__ t4, const int* __restrict__ t2,
+                                               const int* __restrict__ xq, const float* __restrict__ xs,
+                                               int nb, const int (&b_idx)[4], int cnt, int lane, float (&acc)[4]) {
+  switch (f) {
+    case 4:  gemv_grouped_tile<4, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+    case 10: gemv_grouped_tile<10, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+    case 12: gemv_grouped_tile<12, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+    case 35: gemv_grouped_tile<35, 10>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+    case 36: gemv_grouped_tile<36, 10>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+    default:
+#pragma unroll
+      for (int g = 0; g < 4; ++g) acc[g] = 0.f;
+      break;
+  }
+}
+
+__global__ void __launch_bounds__(128)
+itq_moe_gemv_grouped_kernel(const uint32_t* __restrict__ words, const long long* __restrict__ woff,
+                            const int* __restrict__ fmt, const float* __restrict__ wscale,
+                            const int* __restrict__ perm, const int* __restrict__ tile_row0,
+                            const int* __restrict__ tile_row_end, const int* __restrict__ tile_expert,
+                            int max_tiles, int act_div,
+                            const int* __restrict__ table4_g, const int* __restrict__ table2_g,
+                            const int* __restrict__ xq, const float* __restrict__ xs, int nb,
+                            float* __restrict__ y, int m, int n) {
+  extern __shared__ int smem_raw[];
+  int* t4 = smem_raw;
+  int* t2 = t4 + (table4_g ? 4096 : 0);
+
+  if (table4_g) for (int i = threadIdx.x; i < 4096; i += 128) t4[i] = table4_g[i];
+  if (table2_g) for (int i = threadIdx.x; i < 1024; i += 128) t2[i] = table2_g[i];
+  __syncthreads();
+  pdl_wait();
+
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int r = lane & 15, half = lane >> 4;
+  const int rt = m >> 4, ct = n >> 4;
+  const int items = max_tiles * rt;
+
+  for (int item = blockIdx.x * 4 + warp; item < items; item += gridDim.x * 4) {
+    const int tile = item / rt;
+    const int rb = item - tile * rt;
+    const int e = __ldg(tile_expert + tile);
+    if (e < 0) continue;
+    const int f = __ldg(fmt + e);
+    if (f == 0) continue;
+    const int r0 = __ldg(tile_row0 + tile);
+    const int r1 = __ldg(tile_row_end + tile);
+    const int cnt = r1 - r0;
+    if (cnt <= 0) continue;
+    int ridx[4], b_idx[4];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      if (g < cnt) {
+        ridx[g] = __ldg(perm + r0 + g);
+        b_idx[g] = ridx[g] / act_div;
+      } else {
+        ridx[g] = 0;
+        b_idx[g] = 0;
+      }
+    }
+    const uint32_t* ebase = words + __ldg(woff + e);
+    float acc[4];
+    switch (f) {
+      case 5:  gemv_grouped_tile<5, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 6:  gemv_grouped_tile<6, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 7:  gemv_grouped_tile<7, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 8:  gemv_grouped_tile<8, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 9:  gemv_grouped_tile<9, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 11: gemv_grouped_tile<11, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 37: gemv_grouped_tile<37, 10>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 38: gemv_grouped_tile<38, 10>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 39: gemv_grouped_tile<39, 10>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 40: gemv_grouped_tile<40, 10>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      default: gemv_grouped_rare(f, ebase, rb, ct, t4, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+    }
+    const float ws = __ldg(wscale + e);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      if (g < cnt) {
+        const float total = acc[g] + __shfl_xor_sync(0xffffffffu, acc[g], 16);
+        if (half == 0) y[size_t(ridx[g]) * m + rb * 16 + r] = total * ws;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 4. Hybrid ITQ + NVFP4 (itq-moe v2) Fused Epilogue Kernels (Bit-Exact!)
+//    - itq_moe_hybrid_post_situ_prep:
+//      Reads unified y_gu [R, 2304] (ITQ rotated + NVFP4 unrotated in-place!),
+//      applies ITQ FWHT+sv+bf16+pos OR NVFP4 wscale+pos, computes SITU -> BF16,
+//      and writes EITHER x_dn_nv [R, 1152] BF16 (for NVFP4 down experts)
+//      OR rotated quantized (out_q, out_s) (for ITQ down experts).
+//    - itq_moe_hybrid_post_combine:
+//      Reads unified y_dn [R, 2304], applies ITQ FWHT+sv+bf16+pos OR NVFP4
+//      wscale+pos per slot, and reduces weighted k=8 sum -> [T, 2304] FP32.
+// ============================================================================
+__device__ __forceinline__ size_t pm_word_h(int b, int c, int nb) {
+  return (size_t(c >> 5) * nb + b) * 8 + ((c >> 2) & 7);
+}
+
+__device__ __forceinline__ size_t pm_scale_h(int b, int c, int nb) {
+  return size_t(c >> 5) * nb + b;
+}
+
+__device__ __forceinline__ float round_bf16_f32_h(float x) {
+  return __bfloat162float(__float2bfloat16_rn(x));
+}
+
+__device__ __forceinline__ void load8_f32_h(const float* p, float (&v)[8]) {
+  const float4 a = reinterpret_cast<const float4*>(p)[0];
+  const float4 c = reinterpret_cast<const float4*>(p)[1];
+  v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+  v[4] = c.x; v[5] = c.y; v[6] = c.z; v[7] = c.w;
+}
+
+__device__ __forceinline__ void fwht256_regs8_h(float (&v)[8]) {
+#pragma unroll
+  for (int h = 1; h < 8; h <<= 1)
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+      if ((r & h) == 0) {
+        const float a = v[r], c = v[r + h];
+        v[r] = a + c;
+        v[r + h] = a - c;
+      }
+  const int lane = threadIdx.x & 31;
+#pragma unroll
+  for (int mk = 1; mk < 32; mk <<= 1) {
+    const bool upper = (lane & mk) != 0;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const float o = __shfl_xor_sync(0xffffffffu, v[r], mk);
+      v[r] = upper ? o - v[r] : v[r] + o;
+    }
+  }
+}
+
+__device__ __forceinline__ void fwht128_regs4_h(float (&v)[4]) {
+  {
+    float a0 = v[0], b0 = v[1], a1 = v[2], b1 = v[3];
+    v[0] = a0 + b0; v[1] = a0 - b0;
+    v[2] = a1 + b1; v[3] = a1 - b1;
+  }
+  {
+    float a0 = v[0], b0 = v[2], a1 = v[1], b1 = v[3];
+    v[0] = a0 + b0; v[2] = a0 - b0;
+    v[1] = a1 + b1; v[3] = a1 - b1;
+  }
+  const int lane = threadIdx.x & 31;
+#pragma unroll
+  for (int mk = 1; mk < 32; mk <<= 1) {
+    const bool upper = (lane & mk) != 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float o = __shfl_xor_sync(0xffffffffu, v[i], mk);
+      v[i] = upper ? o - v[i] : v[i] + o;
+    }
+  }
+}
+
+template <int OUT_MODE>
+__global__ void __launch_bounds__(288)
+itq_moe_hybrid_post_situ_prep_kernel(
+    const float* __restrict__ y,
+    const int8_t* __restrict__ sv_gu,
+    const float* __restrict__ pos_gu,
+    const float* __restrict__ wscale_gu,
+    const uint8_t* __restrict__ nv_is_gu,
+    const int* __restrict__ ids,
+    const int8_t* __restrict__ su_dn,
+    const uint8_t* __restrict__ nv_is_dn,
+    void* __restrict__ out_q,
+    float* __restrict__ out_s,
+    __nv_bfloat16* __restrict__ x_dn_nv,
+    float beta, float lb, int R) {
+  __shared__ float sm[2304];
+
+  const int r = blockIdx.x;
+  const int warp = threadIdx.x >> 5;  // 0..8
+  const int lane = threadIdx.x & 31;  // 0..31
+
+  const int e0_gu = warp * 256 + lane * 8;
+  const uint2 sv8 = *reinterpret_cast<const uint2*>(sv_gu + e0_gu);
+  const int e0_dn = warp * 128 + lane * 4;
+  const uint32_t su4 = *reinterpret_cast<const uint32_t*>(su_dn + e0_dn);
+
+  pdl_wait();
+  pdl_trigger();
+
+  const int e = __ldg(ids + r);
+  if (e < 0) return;
+
+  const bool gu_is_nv = (nv_is_gu != nullptr && __ldg(nv_is_gu + e) != 0);
+
+  float v[8];
+  load8_f32_h(y + size_t(r) * 2304 + e0_gu, v);
+  float pos8[8];
+  if (pos_gu) load8_f32_h(pos_gu + size_t(e) * 2304 + e0_gu, pos8);
+
+  if (gu_is_nv) {
+    const float ws = __ldg(wscale_gu + e);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float val = v[i] * ws;
+      if (pos_gu) val *= pos8[i];
+      sm[e0_gu + i] = val;
+    }
+  } else {
+    fwht256_regs8_h(v);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float val = round_bf16_f32_h(
+          v[i] * 0.0625f * float(int8_t(((i < 4 ? sv8.x : sv8.y) >> (8 * (i & 3))) & 0xffu)));
+      if (pos_gu) val *= pos8[i];
+      sm[e0_gu + i] = val;
+    }
+  }
+  __syncthreads();
+
+  const float inv_beta = 1.0f / beta;
+  const float inv_lb = lb > 0.0f ? (1.0f / lb) : 0.0f;
+  const bool dn_is_nv = (nv_is_dn != nullptr && __ldg(nv_is_dn + e) != 0);
+
+  float hv[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int c = e0_dn + i;
+    const float g = sm[c];
+    const float u = sm[c + 1152];
+    const float act = beta * tanhf(g * inv_beta) * (1.0f / (1.0f + expf(-g)));
+    const float upv = lb > 0.0f ? (lb * tanhf(u * inv_lb)) : u;
+    hv[i] = round_bf16_f32_h(act * upv);
+  }
+
+  if (dn_is_nv) {
+    __nv_bfloat162 out2[2];
+    out2[0] = __floats2bfloat162_rn(hv[0], hv[1]);
+    out2[1] = __floats2bfloat162_rn(hv[2], hv[3]);
+    *reinterpret_cast<uint2*>(x_dn_nv + size_t(r) * 1152 + e0_dn) = *reinterpret_cast<const uint2*>(out2);
+    return;
+  }
+
+  float h[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    h[i] = hv[i] * float(int8_t((su4 >> (8 * i)) & 0xffu));
+  }
+  fwht128_regs4_h(h);
+
+  if constexpr (OUT_MODE == 0) {
+    float amax = fmaxf(fmaxf(fabsf(h[0]), fabsf(h[1])), fmaxf(fabsf(h[2]), fabsf(h[3])));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    const float scale = amax > 0.f ? amax / 127.f : 1.f;
+    const float inv_s = 1.f / scale;
+    unsigned word = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) word |= (unsigned(__float2int_rn(h[i] * inv_s)) & 0xffu) << (8 * i);
+    reinterpret_cast<int*>(out_q)[pm_word_h(r, e0_dn, R)] = int(word);
+    if ((lane & 7) == 0) out_s[pm_scale_h(r, e0_dn, R)] = scale * 0.08838834764831845f;
+  } else if constexpr (OUT_MODE == 1) {
+    float amax = fmaxf(fmaxf(fabsf(h[0]), fabsf(h[1])), fmaxf(fabsf(h[2]), fabsf(h[3])));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float sc = amax > 0.f ? amax / 127.f : 1.f;
+    const float inv_sc = 1.f / sc;
+    unsigned word = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) word |= (unsigned(__float2int_rn(h[i] * inv_sc)) & 0xffu) << (8 * i);
+    *reinterpret_cast<uint32_t*>(reinterpret_cast<int8_t*>(out_q) + size_t(r) * 1152 + e0_dn) = word;
+    if (lane == 0) out_s[size_t(r) * 9 + warp] = sc * 0.08838834764831845f;
+  } else {
+    __nv_bfloat162 out2[2];
+    out2[0] = __floats2bfloat162_rn(h[0] * 0.08838834764831845f, h[1] * 0.08838834764831845f);
+    out2[1] = __floats2bfloat162_rn(h[2] * 0.08838834764831845f, h[3] * 0.08838834764831845f);
+    *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(out_q) + size_t(r) * 1152 + e0_dn) =
+        *reinterpret_cast<const uint2*>(out2);
+  }
+}
+
+__global__ void __launch_bounds__(256)
+itq_moe_hybrid_post_combine_kernel(
+    const float* __restrict__ y,
+    const int8_t* __restrict__ sv,
+    const float* __restrict__ pos,
+    const float* __restrict__ wscale,
+    const uint8_t* __restrict__ nv_is,
+    const int* __restrict__ ids,
+    const float* __restrict__ weights,
+    float* __restrict__ out) {
+  __shared__ float sm[8][256];
+
+  const int blk = blockIdx.x;
+  const int t = blockIdx.y;
+  const int s = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int e0 = blk * 256 + lane * 8;
+
+  const uint2 sv8 = *reinterpret_cast<const uint2*>(sv + e0);
+
+  pdl_wait();
+  pdl_trigger();
+
+  const int r = t * 8 + s;
+  const int e = __ldg(ids + r);
+  if (e < 0) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sm[s][lane * 8 + i] = 0.0f;
+  } else {
+    const float w = __ldg(weights + r);
+    const bool is_nv = (nv_is != nullptr && __ldg(nv_is + e) != 0);
+    float v[8];
+    load8_f32_h(y + size_t(r) * 2304 + e0, v);
+    float pos8[8];
+    if (pos) load8_f32_h(pos + size_t(e) * 2304 + e0, pos8);
+
+    if (is_nv) {
+      const float ws = __ldg(wscale + e);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        float val = v[i] * ws;
+        if (pos) val *= pos8[i];
+        sm[s][lane * 8 + i] = val * w;
+      }
+    } else {
+      fwht256_regs8_h(v);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        float val = round_bf16_f32_h(
+            v[i] * 0.0625f * float(int8_t(((i < 4 ? sv8.x : sv8.y) >> (8 * (i & 3))) & 0xffu)));
+        if (pos) val *= pos8[i];
+        sm[s][lane * 8 + i] = val * w;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (s == 0) {
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = sm[0][lane * 8 + i];
+#pragma unroll
+    for (int k = 1; k < 8; ++k) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[i] += sm[k][lane * 8 + i];
+    }
+    float4* dst = reinterpret_cast<float4*>(out + size_t(t) * 2304 + e0);
+    dst[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    dst[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+  }
+}
+
 }  // namespace
 
 extern "C" int itq_decode_i8_all_128b(const void* words, const void* woff, const void* fmt,
@@ -436,4 +854,68 @@ extern "C" int itq_moe_gemv_sk2(const void* words, const void* woff, const void*
                   reinterpret_cast<const int*>(table4), reinterpret_cast<const int*>(table2),
                   reinterpret_cast<const int*>(xq), reinterpret_cast<const float*>(xs), nb,
                   reinterpret_cast<float*>(y), m, n);
+}
+
+extern "C" int itq_moe_gemv_grouped(const void* words, const void* woff, const void* fmt, const void* wscale,
+                                    const void* perm, const void* tile_row0, const void* tile_row_end,
+                                    const void* tile_expert, int max_tiles, int act_div,
+                                    const void* table4, const void* table2,
+                                    const void* xq, const void* xs, int nb, void* y, int m, int n,
+                                    void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (m % 16 || n % 32 || max_tiles < 1 || act_div < 1 || nb < 1 || (!table4 && !table2))
+    return int(cudaErrorInvalidValue);
+  const int items = max_tiles * (m >> 4);
+  const size_t smem = sizeof(int) * ((table4 ? 4096 : 0) + (table2 ? 1024 : 0));
+  const int blocks = std::max(1, std::min(sm_count() * 4, (items + 3) / 4));
+  return launch_k(itq_moe_gemv_grouped_kernel, dim3(blocks), dim3(128), smem, stream,
+                  reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
+                  reinterpret_cast<const int*>(fmt), reinterpret_cast<const float*>(wscale),
+                  reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0),
+                  reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert),
+                  max_tiles, act_div,
+                  reinterpret_cast<const int*>(table4), reinterpret_cast<const int*>(table2),
+                  reinterpret_cast<const int*>(xq), reinterpret_cast<const float*>(xs), nb,
+                  reinterpret_cast<float*>(y), m, n);
+}
+
+extern "C" int itq_moe_hybrid_post_situ_prep(
+    const void* y, const void* sv_gu, const void* pos_gu, const void* wscale_gu, const void* nv_is_gu,
+    const void* ids, const void* su_dn, const void* nv_is_dn,
+    void* out_q, void* out_s, void* x_dn_nv,
+    float beta, float lb, int R, int out_mode, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (R < 1) return int(cudaErrorInvalidValue);
+  auto yp = reinterpret_cast<const float*>(y);
+  auto svp = reinterpret_cast<const int8_t*>(sv_gu);
+  auto posp = reinterpret_cast<const float*>(pos_gu);
+  auto wsp = reinterpret_cast<const float*>(wscale_gu);
+  auto nvg = reinterpret_cast<const uint8_t*>(nv_is_gu);
+  auto idp = reinterpret_cast<const int*>(ids);
+  auto sup = reinterpret_cast<const int8_t*>(su_dn);
+  auto nvd = reinterpret_cast<const uint8_t*>(nv_is_dn);
+  auto sp = reinterpret_cast<float*>(out_s);
+  auto xnv = reinterpret_cast<__nv_bfloat16*>(x_dn_nv);
+  if (out_mode == 0)
+    return launch_k(itq_moe_hybrid_post_situ_prep_kernel<0>, dim3(R), dim3(288), 0, stream,
+                    yp, svp, posp, wsp, nvg, idp, sup, nvd, out_q, sp, xnv, beta, lb, R);
+  if (out_mode == 1)
+    return launch_k(itq_moe_hybrid_post_situ_prep_kernel<1>, dim3(R), dim3(288), 0, stream,
+                    yp, svp, posp, wsp, nvg, idp, sup, nvd, out_q, sp, xnv, beta, lb, R);
+  if (out_mode == 2)
+    return launch_k(itq_moe_hybrid_post_situ_prep_kernel<2>, dim3(R), dim3(288), 0, stream,
+                    yp, svp, posp, wsp, nvg, idp, sup, nvd, out_q, sp, xnv, beta, lb, R);
+  return int(cudaErrorInvalidValue);
+}
+
+extern "C" int itq_moe_hybrid_post_combine(
+    const void* y, const void* sv, const void* pos, const void* wscale, const void* nv_is,
+    const void* ids, const void* weights, void* out, int T, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1) return int(cudaErrorInvalidValue);
+  return launch_k(itq_moe_hybrid_post_combine_kernel, dim3(9, T), dim3(256), 0, stream,
+                  reinterpret_cast<const float*>(y), reinterpret_cast<const int8_t*>(sv),
+                  reinterpret_cast<const float*>(pos), reinterpret_cast<const float*>(wscale),
+                  reinterpret_cast<const uint8_t*>(nv_is), reinterpret_cast<const int*>(ids),
+                  reinterpret_cast<const float*>(weights), reinterpret_cast<float*>(out));
 }

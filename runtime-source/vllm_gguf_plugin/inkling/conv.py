@@ -145,6 +145,27 @@ def batch_plan(md, T: int, n_conv: int, device):
     return plan
 
 
+def prefill_plan(md, T: int, device):
+    """Cached per-batch metadata for single-pass Triton prefill conv (zero host sync)."""
+    cached = getattr(md, "_inkling_conv_prefill_plan", None)
+    if cached is not None and cached[0] == T:
+        return cached[1]
+    npf = int(md.num_prefills)
+    qp = md.query_start_loc_p.long()
+    start = qp[:-1].contiguous()
+    qlen = (qp[1:] - qp[:-1]).contiguous()
+    sidx = md.state_indices_tensor_p.reshape(npf, -1)[:, 0].long().contiguous()
+    hi = md.has_initial_states_p
+    init = (hi.bool() if hi is not None else torch.zeros(npf, dtype=torch.bool, device=device)).contiguous()
+    req = torch.repeat_interleave(torch.arange(npf, dtype=torch.int32, device=device), qlen, output_size=T)
+    tok_lp = (torch.arange(T, dtype=torch.int32, device=device) - start[req].to(torch.int32)).contiguous()
+    tok_sidx = sidx[req].contiguous()
+    tok_init = init[req].contiguous()
+    plan = (start, qlen, sidx, init, tok_lp, tok_sidx, tok_init)
+    md._inkling_conv_prefill_plan = (T, plan)
+    return plan
+
+
 def conv_step_batched(state: InklingConvState, x: torch.Tensor, weight: torch.Tensor, offset: int, md,
                       dynamic: torch.Tensor | None = None, n_heads: int = 1, out_dtype=None) -> torch.Tensor:
     """All requests of the batch in one pass (ref.convolve semantics)."""
@@ -210,7 +231,8 @@ def conv_step_batched(state: InklingConvState, x: torch.Tensor, weight: torch.Te
 
 
 def conv_step(state: InklingConvState, x: torch.Tensor, weight: torch.Tensor, offset: int,
-              dynamic: torch.Tensor | None = None, n_heads: int = 1, out_dtype=None) -> torch.Tensor:
+              dynamic: torch.Tensor | None = None, n_heads: int = 1, out_dtype=None,
+              residual: torch.Tensor | None = None) -> torch.Tensor:
     """x [T, C] (any float dtype; float32 math): one conv of a slot on channels [offset, offset + C) of its state;
     returns [T, C] in out_dtype (default x.dtype)."""
     T, C = x.shape
@@ -218,25 +240,25 @@ def conv_step(state: InklingConvState, x: torch.Tensor, weight: torch.Tensor, of
     md = state.metadata()
     if md is None:                                       # profile run: one sequence from zeros
         if x.is_cuda and T > 512 and blackwell.enabled(x):     # Blackwell: no [T, C, n_conv] windows to profile
-            return torch.zeros_like(x, dtype=odt)
+            return torch.zeros_like(x, dtype=odt) if residual is None else residual.to(odt)
         hist = torch.zeros(state.n_conv - 1, C, dtype=torch.float32, device=x.device)
-        return convolve(x, weight, hist, dynamic, n_heads)[0].to(odt)
+        r = convolve(x, weight, hist, dynamic, n_heads)[0].to(odt); return r if residual is None else (residual + r)
     from .conv_graph import ConvGraphMetadata, conv_mixed
     if isinstance(md, ConvGraphMetadata):
         if state.num_spec_tokens:
             from .conv_graph import conv_spec_mixed
-            return conv_spec_mixed(state, x, weight, offset, md, dynamic, n_heads, odt)
+            return conv_spec_mixed(state, x, weight, offset, md, dynamic, n_heads, odt, residual=residual)
         if x.shape[0] == 1:
             from .triton_conv import conv_decode
             slots = md.slots()
             return conv_decode(state.states(), x, weight, offset, slots, dynamic, n_heads, odt,
-                               seq_lens=md.seq_lens, offsets=md.offsets)
-        return conv_mixed(state, x, weight, offset, md, dynamic, n_heads, odt)
+                               seq_lens=md.seq_lens, offsets=md.offsets, residual=residual)
+        return conv_mixed(state, x, weight, offset, md, dynamic, n_heads, odt, residual=residual)
     if state.states().shape[-1] > state.n_conv - 1:
         if TRITON_DECODE and x.is_cuda and md.num_decodes:
             from .triton_conv import conv_verify
             if not md.num_prefills:
-                return conv_verify(state.states(), x, weight, offset, md, dynamic, n_heads, odt)
+                return conv_verify(state.states(), x, weight, offset, md, dynamic, n_heads, odt, residual=residual)
             # The scheduler packs decode requests first. Use their ordinary target
             # arithmetic even when a new request shares this verification step.
             split = int(md.num_decode_tokens)
@@ -251,16 +273,27 @@ def conv_step(state: InklingConvState, x: torch.Tensor, weight: torch.Tensor, of
                 md._inkling_prefill_only = prefill
             rest = conv_step_batched(state, x[split:], weight, offset, prefill,
                                      dynamic[split:] if dynamic is not None else None, n_heads, odt)
-            return torch.cat((decode, rest))
-        return conv_step_batched(state, x, weight, offset, md, dynamic, n_heads, odt)
+            r = torch.cat((decode, rest)); return r if residual is None else (residual + r)
+        if TRITON_DECODE and x.is_cuda and not int(md.num_decodes) and int(md.num_prefills):
+            from .triton_conv import conv_prefill
+            Tp = int(md.num_prefill_tokens)
+            return conv_prefill(state.states(), x, weight, offset, *prefill_plan(md, Tp, x.device),
+                                Tp, dynamic, n_heads, odt, residual=residual)
+        r = conv_step_batched(state, x, weight, offset, md, dynamic, n_heads, odt); return r if residual is None else (residual + r)
     if BATCHED:
         nd = int(md.num_decodes)
         if (TRITON_DECODE and x.is_cuda and not int(md.num_prefills) and nd == x.shape[0]
                 and int(md.num_decode_tokens) == nd):
             from .triton_conv import conv_decode
             sidx = md.state_indices_tensor_d.reshape(nd, -1)[:, 0]
-            return conv_decode(state.states(), x, weight, offset, sidx, dynamic, n_heads, odt)
-        return conv_step_batched(state, x, weight, offset, md, dynamic, n_heads, odt)
+            return conv_decode(state.states(), x, weight, offset, sidx, dynamic, n_heads, odt, residual=residual)
+        if TRITON_DECODE and x.is_cuda and not nd and int(md.num_prefills):
+            from .triton_conv import conv_prefill
+            Tp = int(md.num_prefill_tokens)
+            return conv_prefill(state.states(), x, weight, offset, *prefill_plan(md, Tp, x.device),
+                                Tp, dynamic, n_heads, odt, residual=residual)
+        out_b = conv_step_batched(state, x, weight, offset, md, dynamic, n_heads, odt)
+        return out_b if residual is None else (residual + out_b)
     st = state.states()
     out = torch.empty_like(x, dtype=odt)
     for a, b, idx, init in request_spans(md):
@@ -271,4 +304,4 @@ def conv_step(state: InklingConvState, x: torch.Tensor, weight: torch.Tensor, of
         y, new = convolve(x[a:b], weight, hist, None if dynamic is None else dynamic[a:b], n_heads)
         out[a:b] = y.to(odt)
         st[idx, offset:offset + C, :] = new.t().to(st.dtype)
-    return out
+    return out if residual is None else (residual + out)

@@ -24,20 +24,72 @@ class ContextMix(nn.Module):
 class InklingMarkovHead(nn.Module):
     def __init__(self, hidden_size, rank, vocab_size, *, folded, softcap):
         super().__init__()
+        self.hidden_size = hidden_size
+        self.rank = rank
         self.token = nn.Embedding(vocab_size, rank)
         self.joint = nn.Linear(2 * (hidden_size + rank), 3 * rank)
         self.output = nn.Linear(rank, vocab_size if folded else hidden_size)
         self.folded = folded
         self.softcap = softcap
+        self.joint_dyn: nn.Linear | None = None
+        self.joint_h: nn.Linear | None = None
+        self.joint_ctx: nn.Linear | None = None
+
+    @torch.no_grad()
+    def split_joint_exact(self) -> None:
+        """Algebraically split joint([state, token, h, ctx]) into dyn([state, token]) + batched static(h, ctx)."""
+        if self.joint_dyn is not None or not isinstance(self.joint, nn.Linear):
+            return
+        w = self.joint.weight.detach()  # [3r, 2r + 2H]
+        b = self.joint.bias.detach() if self.joint.bias is not None else None
+        r, h = self.rank, self.hidden_size
+        if w.shape[1] != 2 * (r + h):
+            return
+        dev, dt = w.device, w.dtype
+        self.joint_dyn = nn.Linear(2 * r, 3 * r, bias=False, device=dev, dtype=dt)
+        self.joint_dyn.weight.copy_(w[:, : 2 * r])
+        self.joint_h = nn.Linear(h, 3 * r, bias=False, device=dev, dtype=dt)
+        self.joint_h.weight.copy_(w[:, 2 * r : 2 * r + h])
+        self.joint_ctx = nn.Linear(h, 3 * r, bias=(b is not None), device=dev, dtype=dt)
+        self.joint_ctx.weight.copy_(w[:, 2 * r + h :])
+        if b is not None:
+            self.joint_ctx.bias.copy_(b)
+        self.joint = None
+
+    def precompute_static(self, draft_hidden_3d: torch.Tensor, anchor_context: torch.Tensor) -> torch.Tensor:
+        """Batch-compute static joint projection for all K draft steps once: [B, steps, 3*rank] f32."""
+        B, steps, H = draft_hidden_3d.shape
+        dt = self.joint_h.weight.dtype
+        h_proj = self.joint_h(draft_hidden_3d.reshape(B * steps, H).to(dt)).reshape(B, steps, -1).float()
+        ctx_proj = self.joint_ctx(anchor_context.to(dt)).float().unsqueeze(1)
+        return h_proj + ctx_proj
+
+    def step_with_static(self, previous_id, state, static_i):
+        """Advance recurrent head using precomputed static_i [B, 3*rank] (7x smaller L2-resident GEMV)."""
+        token = self.token(previous_id)
+        dt = self.joint_dyn.weight.dtype
+        dyn = torch.cat((state.to(dt), token.to(dt)), dim=-1)
+        gate, candidate, readout = (self.joint_dyn(dyn).float() + static_i).chunk(3, dim=-1)
+        candidate = candidate.tanh()
+        state = candidate + gate.sigmoid() * (state.float() - candidate)
+        out_dt = self.output.dtype if hasattr(self.output, 'dtype') else self.output.weight.dtype
+        adjustment = self.output(readout.tanh().to(out_dt))
+        return state, adjustment
 
     def step(self, previous_id, state, draft_hidden, anchor_context):
         """Advance the recurrent head using the token actually drawn at the preceding position."""
+        if self.joint_dyn is not None:
+            dt = self.joint_h.weight.dtype
+            static_i = self.joint_h(draft_hidden.to(dt)).float() + self.joint_ctx(anchor_context.to(dt)).float()
+            return self.step_with_static(previous_id, state, static_i)
         token = self.token(previous_id)
         joined = torch.cat((state, token, draft_hidden, anchor_context), dim=-1)
-        gate, candidate, readout = self.joint(joined.to(self.joint.weight.dtype)).float().chunk(3, dim=-1)
+        j_dt = self.joint.dtype if hasattr(self.joint, 'dtype') else self.joint.weight.dtype
+        gate, candidate, readout = self.joint(joined.to(j_dt)).float().chunk(3, dim=-1)
         candidate = candidate.tanh()
         state = candidate + gate.sigmoid() * (state.float() - candidate)
-        adjustment = self.output(readout.tanh().to(self.output.weight.dtype))
+        out_dt = self.output.dtype if hasattr(self.output, 'dtype') else self.output.weight.dtype
+        adjustment = self.output(readout.tanh().to(out_dt))
         return state, adjustment
 
     def logits(self, hidden, adjustment, project):

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -27,10 +28,18 @@ BLOCK_SPEC = {
 _LIBRARIES: dict[str, ctypes.CDLL] = {}
 _LUTS: dict[int, dict[str, torch.Tensor]] = {}
 _SHARED_WORKSPACE: dict[int, torch.Tensor] = {}
+_FP8_PRESCALE: dict[int, float] = {}
 
 
 def get_shared_moe_workspace(device: torch.device, nbytes: int) -> torch.Tensor:
-    """Single reusable byte workspace shared across ITQ and IQ MoE prefill stages."""
+    """Single reusable byte workspace shared across ITQ and IQ MoE prefill stages.
+
+    Large transient buffers (> 200 MiB, e.g. full-E ITQ int8 prefill decode) are allocated
+    from PyTorch's caching allocator directly so they are immediately reusable by attention
+    and speculative drafters instead of staying pinned across the entire forward pass.
+    """
+    if nbytes > (200 << 20):
+        return torch.empty(nbytes, dtype=torch.uint8, device=device)
     idx = device.index if device.index is not None else torch.cuda.current_device()
     buf = _SHARED_WORKSPACE.get(idx)
     if buf is None or buf.numel() < nbytes:
@@ -123,7 +132,9 @@ def can_pack(ggml_type: int, data: torch.Tensor, rows: int, cols: int) -> bool:
 
 
 def repack(data: torch.Tensor, ggml_type: int, rows: int, cols: int) -> torch.Tensor:
-    """Lossless load-time SoA repacking to 256B-aligned planes; exact same byte size."""
+    """Prepare IQ expert bytes for Blackwell CUDA MoE (zero-copy raw GGUF by default; KAILLM_IQ_MOE_SOA=1 for SoA)."""
+    if os.environ.get("KAILLM_IQ_MOE_SOA", "0") != "1":
+        return data.contiguous()
     E = data.shape[0]
     packed = torch.empty(data.numel(), dtype=torch.uint8, device=data.device)
     lib = library(data.device)
@@ -135,6 +146,9 @@ def repack(data: torch.Tensor, ggml_type: int, rows: int, cols: int) -> torch.Te
 
 def dequant_expert_bf16(packed: torch.Tensor, ggml_type: int, e: int, rows: int, cols: int) -> torch.Tensor:
     """Dequantize one expert to [rows, cols] BF16 (used if ExpertStage.dense() is called)."""
+    if packed.ndim == 3:
+        from .. import ops
+        return ops.ggml_dequantize(packed[e].contiguous(), ggml_type, rows, cols, torch.bfloat16)
     dev = packed.device
     lib = library(dev)
     stream = torch.cuda.current_stream(dev).cuda_stream
@@ -157,7 +171,19 @@ def run_iq_moe(
     cols: int,
     shared: bool,
 ) -> torch.Tensor:
-    """Dispatch decode (bit-exact CUDA GEMV) or prefill (fused bit-exact dot8/dot4 or IQ4_NL grouped_mm)."""
+    """Dispatch decode (CUDA GEMV) or prefill (L2-chunked TC grouped GEMM)."""
+    if packed.ndim == 3:
+        from .iq_cuda import compute_fp8_prescale, run_iq_moe_cuda
+        prescale = _FP8_PRESCALE.get(id(packed))
+        if (
+            prescale is None
+            and ids.numel() >= 2048
+            and os.environ.get("KAILLM_TRUST_ME_BRO") == "1"
+            and os.environ.get("KAILLM_T2_FP8_MOE", "1") != "0"
+            and os.environ.get("KAILLM_T2_FP8_WSCALE") is None
+        ):
+            prescale = _FP8_PRESCALE[id(packed)] = compute_fp8_prescale(packed, ggml_type, rows, cols)
+        return run_iq_moe_cuda(x, packed, ids, ggml_type, rows, cols, shared, fp8_prescale=prescale)
     dev = x.device
     T, k = ids.shape
     R = T * k
@@ -190,8 +216,9 @@ def run_iq_moe(
     d_num_tiles = torch.empty(1, dtype=torch.int32, device=dev)
     out = torch.empty((R, rows), dtype=torch.bfloat16, device=dev)
 
-    # IQ1_S / IQ2_S / IQ3_XXS prefill: fused bit-exact dot8/dot4 CUDA kernel (zero workspace, zero host sync!)
-    if ggml_type in (18, 19, 22):
+    # Prefill for ALL 4 SoA IQ types (18, 19, 20, 22): L2-resident chunked BF16 dequant + torch._grouped_mm TC
+    # (~10x faster than scalar iq_moe_prefill_fused on Blackwell, bounded ~85-170 MB shared workspace).
+    if os.environ.get("KAILLM_IQ_MOE_SCALAR_PREFILL") == "1" and ggml_type in (18, 19, 22):
         _check(
             lib.iq_moe_prefill_fused(
                 xin.data_ptr(), packed.data_ptr(), lut1, lut2,
@@ -203,7 +230,6 @@ def run_iq_moe(
         )
         return out
 
-    # IQ4_NL prefill: coalesced BF16 dequant into shared workspace + torch._grouped_mm + scatter
     x_sorted = torch.empty((R, cols), dtype=torch.bfloat16, device=dev)
     _check(
         lib.iq_prefill_sort_gather(
@@ -214,13 +240,9 @@ def run_iq_moe(
         "prefill_sort_gather",
     )
 
-    max_ws_bytes = 128 * 2304 * 2304
+    from .iq_cuda import default_expert_chunk
     bytes_per_expert = cols * rows * 2
-    chunk_e = max(1, min(E, max_ws_bytes // bytes_per_expert))
-    if R > 32768 and E == 128:
-        chunk_e = min(chunk_e, 32)
-    if E % chunk_e != 0:
-        chunk_e = 64 if (E == 128 and 64 * bytes_per_expert <= max_ws_bytes) else chunk_e
+    chunk_e = default_expert_chunk(dev, E)
     ws_u8 = get_shared_moe_workspace(dev, chunk_e * bytes_per_expert)
 
     if chunk_e >= E:

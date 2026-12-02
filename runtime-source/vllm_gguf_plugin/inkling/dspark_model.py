@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inkling's block drafter, with one projection of the target taps per layer."""
 
+import os
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -21,7 +22,8 @@ class DraftLayer(DFlashQwen3DecoderLayer):
         self.context_mix = ContextMix(len(config.dflash_config['layer_ids']), h, config.rms_norm_eps)
         self.context_kv = nn.Linear(h, 2 * config.num_key_value_heads * config.head_dim, bias=False)
         self.context_k_norm = nn.RMSNorm(config.head_dim, eps=config.rms_norm_eps)
-        self.window = config.context_window if config.local_layers[index] else None
+        gwin = int(os.environ.get("KAILLM_DSPARK_GLOBAL_WINDOW", "4096"))
+        self.window = config.context_window if config.local_layers[index] else (gwin if gwin > 0 else None)
         self.block_length = block_length
 
     def inject(self, features, positions, slots):

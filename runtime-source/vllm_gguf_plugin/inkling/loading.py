@@ -45,6 +45,8 @@ def load_inkling_weights(model, weights) -> set[str]:
         loaded.add(name)
     device = next(model.parameters()).device
     load_itq_experts(model, device)
+    from .fused_proj import fuse_inkling_projections
+    fuse_inkling_projections(model, device)
     for name, m in mods.items():
         if isinstance(m, InklingExperts):
             m.finalize(device)

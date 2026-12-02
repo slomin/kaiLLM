@@ -75,6 +75,8 @@ class ExpertStage:
         self.decode_route = None
         self.q8_prefill = False
         self.q8_decode_tile = None
+        self._fp8_prescale: float | None = None
+        self._gguf_moe_cuda = False
 
     @property
     def E(self) -> int:
@@ -83,16 +85,26 @@ class ExpertStage:
     def to(self, device):
         self.data = self.data.to(device)
         self.iq_packed = None
-        if blackwell.enabled(self.data) and os.getenv("KAILLM_INKLING_FAST_IQ_MOE", "1") != "0":
-            from . import iq_moe_cuda
-            if iq_moe_cuda.can_pack(self.type, self.data, self.rows, self.cols):
-                self.iq_packed = iq_moe_cuda.repack(self.data, self.type, self.rows, self.cols)
-                # no GGUF bytes left: an empty [E, rows, 0] tensor keeps the expert count (ExpertStage.E)
-                self.data = torch.empty((self.data.shape[0], self.rows, 0), dtype=torch.uint8,
-                                        device=self.iq_packed.device)
-                if self.scale is not None:
-                    self.scale = self.scale.to(device)
-                return self
+        self._gguf_moe_cuda = False
+        if blackwell.enabled(self.data):
+            if os.getenv("KAILLM_INKLING_FAST_IQ_MOE", "1") != "0":
+                from . import iq_moe_cuda
+                if iq_moe_cuda.can_pack(self.type, self.data, self.rows, self.cols):
+                    self.iq_packed = iq_moe_cuda.repack(self.data, self.type, self.rows, self.cols)
+                    # no GGUF bytes left: an empty [E, rows, 0] tensor keeps the expert count (ExpertStage.E)
+                    self.data = torch.empty((self.data.shape[0], self.rows, 0), dtype=torch.uint8,
+                                            device=self.iq_packed.device)
+                    if self.scale is not None:
+                        self.scale = self.scale.to(device)
+                    return self
+            if ((self.data.dtype == torch.uint8 or (self.type == 30 and self.data.dtype == torch.bfloat16))
+                    and os.environ.get("KAILLM_GGUF_MOE_CUDA", "1") != "0"):
+                from .iq_cuda import can_run_gguf_moe_cuda
+                if can_run_gguf_moe_cuda(self.type, self.cols):
+                    self._gguf_moe_cuda = True
+                    if self.scale is not None:
+                        self.scale = self.scale.to(device)
+                    return self
         self.iq_gate_tiles = None
         self.iq_gate_verifier_rows = False
         self.pro_dondon_prefill = None
@@ -134,6 +146,8 @@ class ExpertStage:
         self.decode_route = None
         self.q8_prefill = False
         self.q8_decode_tile = None
+        self._fp8_prescale: float | None = None
+        self._gguf_moe_cuda = False
         if (self.data.is_cuda and self.type in (8, 20) and self.data.dtype == torch.uint8
                 and self.E == 128 and self.rows == 2304 and self.cols in (1152, 2304)
                 and self.data.shape[2] == self.cols // 32 * (34 if self.type == 8 else 18) and self.data.is_contiguous()):
@@ -209,13 +223,28 @@ class ExpertStage:
             return "mmvq"
         raise ValueError(f"no GPU MoE kernel for GGML type {self.type}")
 
-    def run(self, x: torch.Tensor, ids: torch.Tensor, shared: bool, pass_index=None) -> torch.Tensor:
+    def run(self, x: torch.Tensor, ids: torch.Tensor, shared: bool, pass_index=None,
+            out: torch.Tensor | None = None) -> torch.Tensor:
         """shared: x [T, cols] read by every slot of ids [T, k] -> [T * k, rows];
         else x [T * k, cols] (one row per slot) -> [T * k, rows].  Output x.dtype or float32."""
         if self.iq_packed is not None and x.is_cuda:
             from . import iq_moe_cuda
             return iq_moe_cuda.run_iq_moe(x, self.iq_packed, ids, self.type, self.E, self.rows, self.cols, shared)
         T, k = ids.shape
+        if self._gguf_moe_cuda and x.is_cuda:
+            from .iq_cuda import compute_fp8_prescale, run_iq_moe_cuda
+            if (
+                self._fp8_prescale is None
+                and T * k >= 2048
+                and os.environ.get("KAILLM_TRUST_ME_BRO") == "1"
+                and os.environ.get("KAILLM_T2_FP8_MOE", "1") != "0"
+                and os.environ.get("KAILLM_T2_FP8_WSCALE") is None
+            ):
+                self._fp8_prescale = compute_fp8_prescale(self.data, self.type, self.rows, self.cols)
+            return run_iq_moe_cuda(
+                x, self.data, ids, self.type, self.rows, self.cols, shared,
+                fp8_prescale=self._fp8_prescale, out=out,
+            )
         if (self.pro_iq4_tiles and T in self.pro_iq4_tiles and k == 8 and shared == (self.cols == 2304)
                 and x.dtype == torch.bfloat16 and x.is_contiguous() and ids.is_contiguous()
                 and ids.dtype in (torch.int32, torch.int64)):
@@ -442,6 +471,7 @@ class InklingExperts(nn.Module):
         y = down.run(h, ids, False, pass_index)
         del h
         scale = self.down.scale if self.down is not None else None
+        target_dtype = out_dtype or x.dtype
         return chima_verifier.combine(G.combine, y, weights, scale, ids, target_dtype,
                                       itq=down is self.itq_down)
 
@@ -450,10 +480,10 @@ class InklingExperts(nn.Module):
         """x [T, D] (model dtype) -> [T, D] out_dtype (default x.dtype)."""
         if blackwell.enabled(x):
             return self._forward_fast(x, ids, weights, pass_index, out_dtype)
+        from . import chima_verifier, glue as G
         T = x.shape[0]
         k = ids.shape[1]
         gate_up = self.itq_gate_up if self.itq_gate_up is not None else self.gate_up
-        from . import chima_verifier, glue as G
         gu = gate_up.run(x, ids, True, pass_index)
         st = self.gate_up
         h = G.gate_up_epilogue(gu, st.scale if st is not None else None, ids, self.F, self.beta, self.lb, x.dtype)
@@ -462,5 +492,6 @@ class InklingExperts(nn.Module):
         y = down.run(h, ids, False, pass_index)
         del h
         scale = self.down.scale if self.down is not None else None
-        return chima_verifier.combine(G.combine, y, weights, scale, ids, out_dtype or x.dtype,
+        target_dtype = out_dtype or x.dtype
+        return chima_verifier.combine(G.combine, y, weights, scale, ids, target_dtype,
                                       itq=down is self.itq_down)

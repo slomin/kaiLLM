@@ -22,7 +22,7 @@ import os
 import torch
 
 from . import ref as R
-from . import chima_verifier, spark_verify_router
+from . import blackwell, chima_verifier, spark_verify_router
 from .moe import route as _route
 from .moe import route_from_logits as _route_from_logits
 from .moe import situ as _situ
@@ -108,7 +108,8 @@ def _gate_up_epilogue(gu, scale, ids, F: int, beta: float, lb: float, out_dtype:
     """Per-expert gate_up scale, SITU, cast for the down projection: gu [T * k, 2F] -> [T * k, F]."""
     gu = gu.float()
     if scale is not None:
-        gu = gu * scale[ids.reshape(-1)][:, None]
+        flat_ids = ids.reshape(-1)
+        gu = gu * scale[flat_ids.clamp_min(0)][:, None]
     h = _situ(gu[:, :F], gu[:, F:], beta, lb)
     return h.to(out_dtype) if out_dtype != torch.float32 else h
 
@@ -117,11 +118,13 @@ def _combine(y, weights, scale, ids, out_dtype: torch.dtype):
     """Routing weights (x the per-expert down scale) applied to the down outputs [T * k, D], summed over the k
     slots -> [T, D]."""
     T, k = weights.shape
+    valid = ids >= 0
     w = weights.float()
     if scale is not None:
-        w = w * scale[ids]
-    y = y.float().reshape(T, k, y.shape[-1]) * w[..., None]
-    return y.sum(1).to(out_dtype)
+        w = w * scale[ids.clamp_min(0)]
+    y_mat = y.float().reshape(T, k, y.shape[-1])
+    y_weighted = torch.where(valid[..., None], y_mat * w[..., None], 0.0)
+    return y_weighted.sum(1).to(out_dtype)
 
 
 def _itq_scales(out, pos, ps, flat):
@@ -175,16 +178,17 @@ def _mix_rows_ok(blocks, cur) -> bool:
 
 
 def mix(blocks, cur, query):
-    if (MIX_KERNEL and cur.is_cuda and cur.shape[0] <= MIX_MAX_T and R.DT == torch.float32
-            and _mix_rows_ok(blocks, cur)):
+    if (MIX_KERNEL and cur.is_cuda and R.DT == torch.float32 and _mix_rows_ok(blocks, cur)
+            and cur.shape[0] <= MIX_MAX_T):
         from .triton_glue import mix_fused
         return mix_fused(blocks, cur, query)
     return _fn("mix", cur)(blocks, cur, query)
 
 
 def control(cur, message, down, gain, forget):
-    if (CONTROL_KERNEL and cur.is_cuda and cur.shape[0] <= CONTROL_MAX_T and R.DT == torch.float32
-            and cur.dtype == torch.float32 and message.dtype == torch.float32):
+    if (CONTROL_KERNEL and cur.is_cuda and R.DT == torch.float32
+            and cur.dtype == torch.float32 and message.dtype == torch.float32
+            and cur.shape[0] <= CONTROL_MAX_T):
         from .triton_glue import control_fused
         return control_fused(cur, message, down, gain, forget)
     return _fn("control", cur)(cur, message, down, gain, forget)
@@ -225,7 +229,23 @@ def clip_rows(x, scale, threshold: float):
     return _fn("clip_rows", x)(x, scale, threshold)
 
 
-def route(x, router, bias, top_k: int, w_scale: float):
+def _apply_confidence_prune(
+    ids: torch.Tensor, weights: torch.Tensor, w_scale: float, prune_ratio: float, k_min: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Opt-in dynamic confidence-thresholded expert pruning matching inkling_router_top8_kernel."""
+    k = ids.shape[-1]
+    if prune_ratio <= 0.0 or k_min >= k:
+        return ids, weights
+    w_max = weights.amax(dim=-1, keepdim=True)
+    rank = torch.arange(k, device=ids.device).unsqueeze(0)
+    keep = (rank < k_min) | (weights >= w_max * prune_ratio)
+    ids_p = torch.where(keep, ids, -1)
+    w_kept = torch.where(keep, weights, 0.0)
+    w_sum = w_kept.sum(dim=-1, keepdim=True).clamp_min(1e-20)
+    return ids_p, w_kept * (w_scale / w_sum)
+
+
+def route(x, router, bias, top_k: int, w_scale: float, prune_ratio: float = 0.0, k_min: int = 4):
     """(ids [T, k], weights [T, k] float32); ids int32 on the GPU (the expert kernels' index type)."""
     spark = spark_verify_router.active()
     if chima_verifier.active() or (spark and SPARK_ROW_FULL_ROUTER):
@@ -237,10 +257,14 @@ def route(x, router, bias, top_k: int, w_scale: float):
         return torch.cat(ids, dim=0), torch.cat(weights, dim=0)
     if spark:
         logits = spark_verify_router.project(x, router)
-        return _fn("router_tail", logits)(logits, bias, top_k, w_scale)
-    if x.is_cuda:
-        return _fn("route_gpu", x)(x, router, bias, top_k, w_scale)
-    return _fn("route", x)(x, router, bias, top_k, w_scale)
+        ids, weights = _fn("router_tail", logits)(logits, bias, top_k, w_scale)
+    elif x.is_cuda:
+        ids, weights = _fn("route_gpu", x)(x, router, bias, top_k, w_scale)
+    else:
+        ids, weights = _fn("route", x)(x, router, bias, top_k, w_scale)
+    if prune_ratio > 0.0 and k_min < top_k:
+        ids, weights = _apply_confidence_prune(ids, weights, w_scale, prune_ratio, k_min)
+    return ids, weights
 
 
 def post_projection(q, k, v, rel, q_clip, rel_clip, tau, *config, **kwargs):
@@ -259,6 +283,10 @@ def post_projection(q, k, v, rel, q_clip, rel_clip, tau, *config, **kwargs):
 
 
 def gate_up_epilogue(gu, scale, ids, F: int, beta: float, lb: float, out_dtype):
+    if (blackwell.enabled(gu) and not chima_verifier.active()
+            and os.environ.get("KAILLM_INKLING_TRITON_EPILOGUE", "1") != "0"):
+        from .triton_glue import gate_up_epilogue_fused
+        return gate_up_epilogue_fused(gu, scale, ids, F, beta, lb, out_dtype)
     return _fn("gate_up_epilogue", gu)(gu, scale, ids, F, beta, lb, out_dtype)
 
 
@@ -274,6 +302,10 @@ def combine(y, weights, scale, ids, out_dtype):
         from .spark_mixture_fma4 import combine_fma4
         result = combine_fma4(y, weights, scale, ids)
         return result
+    if (blackwell.enabled(y) and not chima_verifier.active()
+            and os.environ.get("KAILLM_INKLING_TRITON_COMBINE", "1") != "0"):
+        from .triton_glue import combine_fused
+        return combine_fused(y, weights, scale, ids, out_dtype)
     return _fn("combine", y)(y, weights, scale, ids, out_dtype)
 
 

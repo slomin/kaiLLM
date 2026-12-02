@@ -194,3 +194,154 @@ def mix_fused(blocks: list, cur: torch.Tensor, query: torch.Tensor, eps: float =
                                                      S=S, SP=triton.next_power_of_2(S), NQ=nq, NQP=nqp,
                                                      BLOCK_D=MIX_BLOCK_D, num_warps=4)
     return out
+
+
+@triton.jit
+def _control_out_fused_kernel(
+    CUR, MSG, G, GAIN, FORGET, OUT,
+    T, D, stride_c, stride_m, stride_g, stride_ga, stride_fo, stride_o,
+    R: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    pid_t = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+    d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    r = tl.arange(0, R)
+    tm = t < T
+    dm = d < D
+
+    g = tl.load(G + t[:, None] * stride_g + r[None, :], mask=tm[:, None], other=0.0)
+    gw = tl.load(GAIN + d[:, None] * stride_ga + r[None, :], mask=dm[:, None], other=0.0)
+    fw = tl.load(FORGET + d[:, None] * stride_fo + r[None, :], mask=dm[:, None], other=0.0)
+
+    ga = tl.dot(g, tl.trans(gw), out_dtype=tl.float32)
+    fo = tl.dot(g, tl.trans(fw), out_dtype=tl.float32)
+
+    mask = tm[:, None] & dm[None, :]
+    c = tl.load(CUR + t[:, None] * stride_c + d[None, :], mask=mask, other=0.0)
+    m = tl.load(MSG + t[:, None] * stride_m + d[None, :], mask=mask, other=0.0)
+    out = c - tl.extra.cuda.libdevice.tanh(fo) * c + tl.extra.cuda.libdevice.tanh(ga) * m
+    tl.store(OUT + t[:, None] * stride_o + d[None, :], out, mask=mask)
+
+
+@triton.jit
+def _gate_up_epilogue_kernel(
+    GU, SCALE, IDS, OUT,
+    R, F, stride_gu, stride_o,
+    beta, lb,
+    HAS_SCALE: tl.constexpr, HAS_LB: tl.constexpr, BLOCK_F: tl.constexpr,
+):
+    r = tl.program_id(0)
+    pid_f = tl.program_id(1)
+    offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F)
+    m = offs < F
+    base = GU + r.to(tl.int64) * stride_gu
+    g = tl.load(base + offs, mask=m, other=0.0).to(tl.float32)
+    u = tl.load(base + F + offs, mask=m, other=0.0).to(tl.float32)
+    if HAS_SCALE:
+        eid = tl.load(IDS + r)
+        eid = tl.maximum(eid, 0)
+        sc = tl.load(SCALE + eid).to(tl.float32)
+        g = g * sc
+        u = u * sc
+    act = beta * tl.extra.cuda.libdevice.tanh(g / beta) * tl.sigmoid(g)
+    if HAS_LB:
+        u = lb * tl.extra.cuda.libdevice.tanh(u / lb)
+    tl.store(OUT + r.to(tl.int64) * stride_o + offs, act * u, mask=m)
+
+
+def gate_up_epilogue_fused(gu: torch.Tensor, scale: torch.Tensor | None, ids: torch.Tensor,
+                           F: int, beta: float, lb: float, out_dtype: torch.dtype) -> torch.Tensor:
+    """Single-pass deterministic Blackwell Triton gate_up epilogue (scale + SITU + cast)."""
+    R = gu.shape[0]
+    guc = gu if gu.stride(-1) == 1 else gu.contiguous()
+    out = torch.empty((R, F), dtype=out_dtype, device=gu.device)
+    if R == 0:
+        return out
+    flat_ids = ids.reshape(-1)
+    if not flat_ids.is_contiguous():
+        flat_ids = flat_ids.contiguous()
+    has_scale = scale is not None
+    sc = scale.contiguous() if has_scale else flat_ids
+    BLOCK_F = 256
+    _gate_up_epilogue_kernel[(R, triton.cdiv(F, BLOCK_F))](
+        guc, sc, flat_ids, out,
+        R, F, guc.stride(0), out.stride(0),
+        float(beta), float(lb),
+        HAS_SCALE=has_scale, HAS_LB=(lb > 0.0), BLOCK_F=BLOCK_F,
+        num_warps=4,
+    )
+    return out
+
+
+@triton.jit
+def _combine_fused_kernel(
+    Y, WEIGHTS, SCALE, IDS, OUT,
+    T, D, stride_y, stride_w, stride_i, stride_o,
+    K: tl.constexpr, HAS_SCALE: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    t = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    m = offs < D
+    acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+    y_base = Y + (t.to(tl.int64) * K) * stride_y + offs
+    w_base = WEIGHTS + t.to(tl.int64) * stride_w
+    i_base = IDS + t.to(tl.int64) * stride_i
+    for j in tl.static_range(K):
+        eid = tl.load(i_base + j)
+        if eid >= 0:
+            w = tl.load(w_base + j).to(tl.float32)
+            if HAS_SCALE:
+                w = w * tl.load(SCALE + eid).to(tl.float32)
+            yv = tl.load(y_base + j * stride_y, mask=m, other=0.0).to(tl.float32)
+            acc += yv * w
+    tl.store(OUT + t.to(tl.int64) * stride_o + offs, acc, mask=m)
+
+
+def combine_fused(y: torch.Tensor, weights: torch.Tensor, scale: torch.Tensor | None,
+                  ids: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """Single-pass deterministic Blackwell Triton MoE combine (replaces 5-pass eager PyTorch)."""
+    T, K = weights.shape
+    D = y.shape[-1]
+    yc = y if y.stride(-1) == 1 else y.contiguous()
+    wc = weights if weights.stride(-1) == 1 else weights.contiguous()
+    ic = ids if ids.stride(-1) == 1 else ids.contiguous()
+    out = torch.empty((T, D), dtype=out_dtype, device=y.device)
+    if T == 0:
+        return out
+    has_scale = scale is not None
+    sc = scale.contiguous() if has_scale else ic
+    BLOCK_D = 256
+    _combine_fused_kernel[(T, triton.cdiv(D, BLOCK_D))](
+        yc, wc, sc, ic, out,
+        T, D, yc.stride(0), wc.stride(0), ic.stride(0), out.stride(0),
+        K=K, HAS_SCALE=has_scale, BLOCK_D=BLOCK_D,
+        num_warps=4,
+    )
+    return out
+
+
+def control_prefill_fused(cur: torch.Tensor, message: torch.Tensor, down: torch.Tensor,
+                          gain: torch.Tensor, forget: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Fused prefill loop controller (T > 32): FP16 TC down + fused TC gain/forget & tanh epilogue."""
+    from .glue_cuda import rms_concat_f16_cuda
+    T, D = cur.shape
+    R = down.shape[0]
+    out = torch.empty((T, D), dtype=torch.float32, device=cur.device)
+    if T == 0:
+        return out
+    x_pair = rms_concat_f16_cuda(cur, message, eps)
+    down_h = down.half().contiguous()
+    g = torch.nn.functional.linear(x_pair, down_h)
+    gain_h = gain.half().contiguous()
+    forget_h = forget.half().contiguous()
+    cc = cur if (cur.dtype == torch.float32 and cur.stride(-1) == 1) else cur.float().contiguous()
+    mc = message if (message.dtype == torch.float32 and message.stride(-1) == 1) else message.float().contiguous()
+    BLOCK_T, BLOCK_D = 64, 64
+    _control_out_fused_kernel[(triton.cdiv(T, BLOCK_T), triton.cdiv(D, BLOCK_D))](
+        cc, mc, g, gain_h, forget_h, out,
+        T, D, cc.stride(0), mc.stride(0), g.stride(0), gain_h.stride(0), forget_h.stride(0), out.stride(0),
+        R=R, BLOCK_T=BLOCK_T, BLOCK_D=BLOCK_D, num_warps=4, num_stages=2,
+    )
+    return out

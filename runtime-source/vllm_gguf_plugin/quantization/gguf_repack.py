@@ -250,3 +250,83 @@ def repack_gguf(
         scales[row:end] = sub_scales.reshape(end - row, -1)
         weight[row:end] = pack_bits(codes.reshape(end - row, shape_k), bits)
     return PackedGGUF(weight, scales, zero_points, bits, group_size, (shape_n, shape_k))
+
+
+def repack_gguf_to_q4(
+    data: np.ndarray, quant_type: int, *, chunk_rows: int = 128, group_size: int = 32
+) -> PackedGGUF:
+    """Opt-in (--trust-me-bro): re-encode high-bit GGUF dense weights to asymmetric uint4 (group_size=32)."""
+    quant_type = int(quant_type)
+    if quant_type not in FORMATS:
+        raise ValueError(f"Unsupported GGML quantization type: {quant_type}")
+    bits, src_gs, block_size, block_bytes = FORMATS[quant_type]
+    shape_n = data.shape[0]
+    shape_k = data.shape[1] // block_bytes * block_size
+    if shape_k % group_size:
+        raise ValueError(f"shape_k={shape_k} must be divisible by group_size={group_size}")
+    n_src_groups = block_size // src_gs
+    weight = np.empty((shape_n, shape_k * 4 // 32), dtype=np.int32)
+    scales = np.empty((shape_n, shape_k // group_size), dtype=np.float32)
+    zero_points = np.empty_like(scales)
+    mid = np.float32(1 << (bits - 1))
+    for row in range(0, shape_n, chunk_rows):
+        end = min(shape_n, row + chunk_rows)
+        blocks = np.ascontiguousarray(data[row:end]).reshape(-1, block_bytes)
+        codes, sub_scales, offsets = _decode_blocks(blocks, quant_type)
+        c3 = codes.reshape(-1, n_src_groups, src_gs).astype(np.float32)
+        if offsets is None:
+            w = (c3 - mid) * sub_scales[:, :, None]
+        else:
+            w = c3 * sub_scales[:, :, None] - offsets[:, :, None]
+        wg = w.reshape(end - row, shape_k // group_size, group_size)
+        wmin = wg.min(axis=-1)
+        wmax = wg.max(axis=-1)
+        span = wmax - wmin
+        is_const = span < np.float32(1e-30)
+        sc = np.where(is_const, np.float32(1.0), span / np.float32(15.0))
+        q = np.clip(np.rint((wg - wmin[:, :, None]) / sc[:, :, None]), 0.0, 15.0).astype(np.uint8)
+        q = np.where(is_const[:, :, None], np.uint8(0), q)
+        zp = np.where(is_const, -wmin, -wmin / sc).astype(np.float32)
+        scales[row:end] = sc
+        zero_points[row:end] = zp
+        weight[row:end] = pack_bits(q.reshape(end - row, shape_k), 4)
+    return PackedGGUF(weight, scales, zero_points, 4, group_size, (shape_n, shape_k))
+
+
+def repack_gguf_to_sym(
+    data: np.ndarray, quant_type: int, *, target_bits: int = 5, chunk_rows: int = 128, group_size: int = 32
+) -> PackedGGUF:
+    """Opt-in (--trust-me-bro): re-encode high-bit GGUF dense weights to symmetric uintN (group_size=32, no zp)."""
+    quant_type = int(quant_type)
+    if quant_type not in FORMATS:
+        raise ValueError(f"Unsupported GGML quantization type: {quant_type}")
+    bits, src_gs, block_size, block_bytes = FORMATS[quant_type]
+    shape_n = data.shape[0]
+    shape_k = data.shape[1] // block_bytes * block_size
+    if shape_k % group_size:
+        raise ValueError(f"shape_k={shape_k} must be divisible by group_size={group_size}")
+    n_src_groups = block_size // src_gs
+    weight = np.empty((shape_n, shape_k * target_bits // 32), dtype=np.int32)
+    scales = np.empty((shape_n, shape_k // group_size), dtype=np.float32)
+    src_mid = np.float32(1 << (bits - 1))
+    dst_mid = np.float32(1 << (target_bits - 1))
+    dst_max = np.float32((1 << (target_bits - 1)) - 1)
+    dst_hi = np.float32((1 << target_bits) - 1)
+    for row in range(0, shape_n, chunk_rows):
+        end = min(shape_n, row + chunk_rows)
+        blocks = np.ascontiguousarray(data[row:end]).reshape(-1, block_bytes)
+        codes, sub_scales, offsets = _decode_blocks(blocks, quant_type)
+        c3 = codes.reshape(-1, n_src_groups, src_gs).astype(np.float32)
+        if offsets is None:
+            w = (c3 - src_mid) * sub_scales[:, :, None]
+        else:
+            w = c3 * sub_scales[:, :, None] - offsets[:, :, None]
+        wg = w.reshape(end - row, shape_k // group_size, group_size)
+        amax = np.abs(wg).max(axis=-1)
+        is_zero = amax < np.float32(1e-30)
+        sc = np.where(is_zero, np.float32(1.0), amax / dst_max)
+        q = np.clip(np.rint(wg / sc[:, :, None]) + dst_mid, 0.0, dst_hi).astype(np.uint8)
+        q = np.where(is_zero[:, :, None], np.uint8(int(dst_mid)), q)
+        scales[row:end] = sc
+        weight[row:end] = pack_bits(q.reshape(end - row, shape_k), target_bits)
+    return PackedGGUF(weight, scales, None, target_bits, group_size, (shape_n, shape_k))

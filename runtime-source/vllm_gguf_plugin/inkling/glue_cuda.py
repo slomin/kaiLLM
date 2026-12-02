@@ -15,7 +15,7 @@ from ..native.cuda_architecture import bind_library_architecture, device_archite
 from ..quantization.yaqa_cuda import build_cuda_library
 
 SOURCE = Path(__file__).parents[1] / "native/kernels/inkling_glue_cuda.cu"
-BUILD_CONTRACT = "sm86-inkling-glue-cuda-v4"
+BUILD_CONTRACT = "sm86-inkling-glue-cuda-v5"
 
 _LIBRARIES: dict[str, ctypes.CDLL] = {}
 _SCRATCH: dict[int, dict[str, torch.Tensor]] = {}
@@ -77,9 +77,9 @@ def _scratch(device: torch.device) -> dict[str, torch.Tensor]:
     if s is None:
         s = {
             "g_ws": torch.empty(3 * 64 * 64, dtype=torch.float32, device=device),
-            "h_f32": torch.empty((16, 2304), dtype=torch.float32, device=device),
-            "probs": torch.empty((16, 128), dtype=torch.float32, device=device),
-            "sel": torch.empty((16, 128), dtype=torch.float32, device=device),
+            "h_f32": torch.empty((32, 2304), dtype=torch.float32, device=device),
+            "probs": torch.empty((32, 128), dtype=torch.float32, device=device),
+            "sel": torch.empty((32, 128), dtype=torch.float32, device=device),
         }
         _SCRATCH[idx] = s
     return s
@@ -172,13 +172,13 @@ def _ctrl_prefill_f32(cur: torch.Tensor, msg: torch.Tensor, down: torch.Tensor, 
 
 
 def ctrl_fused_qkv(inputs: list[torch.Tensor], messages: torch.Tensor, layer, eps: float = 1e-6) -> list[torch.Tensor]:
-    """Fused q/k/v loop controllers (weight-reusing CUDA for T<=8, fast GEMM for T>8)."""
+    """Fused q/k/v loop controllers (weight-reusing CUDA for T<=32, fast GEMM for T>32)."""
     T, D = inputs[0].shape
     dev = inputs[0].device
     use_bf16 = os.getenv("KAILLM_CTRL_BF16", "0") == "1"
     _ensure_ctrl_weights(layer, use_bf16)
     suf = "_bf16" if use_bf16 else "_f32"
-    if T > 8:
+    if T > 32:
         if not use_bf16 and inputs[0].data_ptr() == inputs[1].data_ptr() == inputs[2].data_ptr():
             c0 = inputs[0] if (inputs[0].dtype == torch.float32 and inputs[0].stride(-1) == 1) else inputs[0].float().contiguous()
             inv_c = _inv_rms_rows(c0, eps)
@@ -237,13 +237,13 @@ def ctrl_fused_qkv(inputs: list[torch.Tensor], messages: torch.Tensor, layer, ep
 
 
 def ctrl_fused_ffn(cur: torch.Tensor, messages: torch.Tensor, layer, eps: float = 1e-6) -> torch.Tensor:
-    """Fused FFN loop controller (weight-reusing CUDA for T<=8, fast GEMM for T>8)."""
+    """Fused FFN loop controller (weight-reusing CUDA for T<=32, fast GEMM for T>32)."""
     T, D = cur.shape
     dev = cur.device
     use_bf16 = os.getenv("KAILLM_CTRL_BF16", "0") == "1"
     _ensure_ctrl_weights(layer, use_bf16)
     suf = "_bf16" if use_bf16 else "_f32"
-    if T > 8:
+    if T > 32:
         return _ctrl_prefill_f32(cur, messages[:, 3],
                                  getattr(layer, f"_ctrl_ffn_down{suf}"),
                                  getattr(layer, f"_ctrl_ffn_gain{suf}"),

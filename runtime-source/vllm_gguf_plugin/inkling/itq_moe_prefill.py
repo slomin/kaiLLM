@@ -189,9 +189,11 @@ def moe_dense_i8_blk128(
     block_n: int = 128,
     num_warps: int = 4,
     num_stages: int = 3,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     K = x_i8.shape[1]
-    out = torch.empty((R, rows), device=x_i8.device, dtype=torch.float32)
+    if out is None:
+        out = torch.empty((R, rows), device=x_i8.device, dtype=torch.float32)
     sorted_token_ids, expert_ids, num_m_blocks = _prep_sorted(sorted_token_ids, expert_ids, block_m)
     even_nk = (rows % block_n == 0) and (K % 128 == 0)
     grid = (num_m_blocks * triton.cdiv(rows, block_n),)
@@ -221,9 +223,11 @@ def moe_dense_bf16_fast(
     block_k: int = 64,
     num_warps: int = 4,
     num_stages: int = 3,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     K = x_bf16.shape[1]
-    out = torch.empty((R, rows), device=x_bf16.device, dtype=torch.float32)
+    if out is None:
+        out = torch.empty((R, rows), device=x_bf16.device, dtype=torch.float32)
     sorted_token_ids, expert_ids, num_m_blocks = _prep_sorted(sorted_token_ids, expert_ids, block_m)
     even_nk = (rows % block_n == 0) and (K % block_k == 0)
     grid = (num_m_blocks * triton.cdiv(rows, block_n),)

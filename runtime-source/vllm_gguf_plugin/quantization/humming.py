@@ -14,7 +14,7 @@ import numpy as np
 import torch
 from packaging.version import Version
 
-from .gguf_repack import FORMATS, repack_gguf
+from .gguf_repack import FORMATS, repack_gguf, repack_gguf_to_q4, repack_gguf_to_sym
 
 MIN_HUMMING_VERSION = "0.1.18"
 SUPPORTED_QUANT_TYPES = frozenset(FORMATS)
@@ -53,6 +53,55 @@ def humming_available() -> bool:
     return Version(version) >= Version(MIN_HUMMING_VERSION)
 
 
+_INT8_QUANT_KERNEL = None
+
+
+def quantize_int8_rowwise(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """CUDA-graph-safe per-row dynamic symmetric INT8 quantization [M, K] -> (int8 [M, K], f32 [M, 1])."""
+    global _INT8_QUANT_KERNEL
+    M, K = x.shape
+    dev = x.device
+    if M == 0:
+        return torch.empty((0, K), dtype=torch.int8, device=dev), torch.empty((0, 1), dtype=torch.float32, device=dev)
+    if x.is_cuda and K <= 4096:
+        import triton
+        import triton.language as tl
+
+        if _INT8_QUANT_KERNEL is None:
+            try:
+                from triton.language.extra.cuda import libdevice as _ld
+            except Exception:
+                from triton.language.extra import libdevice as _ld
+
+            @triton.jit
+            def _q_i8_row_kernel(X, OUT, SCALE, stride_x, K_DIM, BLOCK_K: tl.constexpr):
+                row = tl.program_id(0)
+                offs = tl.arange(0, BLOCK_K)
+                mask = offs < K_DIM
+                xv = tl.load(X + row * stride_x + offs, mask=mask, other=0.0).to(tl.float32)
+                amax = tl.max(tl.abs(xv), axis=0)
+                sc = tl.maximum(amax * (1.0 / 127.0), 1.0e-8)
+                inv = 1.0 / sc
+                q = tl.minimum(tl.maximum(_ld.rint(xv * inv), -127.0), 127.0).to(tl.int8)
+                tl.store(OUT + row * K_DIM + offs, q, mask=mask)
+                tl.store(SCALE + row, sc)
+
+            _INT8_QUANT_KERNEL = _q_i8_row_kernel
+
+        xc = x if x.stride(-1) == 1 else x.contiguous()
+        out = torch.empty((M, K), dtype=torch.int8, device=dev)
+        scale = torch.empty((M, 1), dtype=torch.float32, device=dev)
+        bk = triton.next_power_of_2(K)
+        _INT8_QUANT_KERNEL[(M,)](
+            xc, out, scale, xc.stride(0), K, BLOCK_K=bk, num_warps=4 if bk <= 2048 else 8
+        )
+        return out, scale
+    xf = x.float()
+    scale = (xf.abs().amax(dim=-1, keepdim=True) * (1.0 / 127.0)).clamp_min(1.0e-8)
+    out = torch.round(xf / scale).clamp(-127.0, 127.0).to(torch.int8)
+    return out, scale
+
+
 class GGUFHummingLinear(torch.nn.Module):
     """Prepared Humming GEMM state, registered for device and memory accounting.
 
@@ -65,7 +114,7 @@ class GGUFHummingLinear(torch.nn.Module):
     four_row_tuning = None
 
     def __init__(self, layer_config, tensors, *, shape, dtype, compute_config, decode_tuning=None,
-                 two_row_tuning=None, four_row_tuning=None):
+                 two_row_tuning=None, four_row_tuning=None, a_quant: str | None = None):
         super().__init__()
         from vllm.utils.humming import create_humming_locks, humming_forward
 
@@ -76,6 +125,7 @@ class GGUFHummingLinear(torch.nn.Module):
         self.decode_tuning = decode_tuning
         self.two_row_tuning = two_row_tuning
         self.four_row_tuning = four_row_tuning
+        self.a_quant = a_quant
         self._humming_forward = humming_forward
         for name, tensor in tensors.items():
             self.register_buffer(name, tensor)
@@ -96,16 +146,31 @@ class GGUFHummingLinear(torch.nn.Module):
             tuning = self.two_row_tuning
         elif self.four_row_tuning and x.numel() == self.shape[1] * 4:
             tuning = self.four_row_tuning
-        output = self._humming_forward(
-            self.layer_config,
-            inputs=x.reshape(-1, x.shape[-1]),
-            weight=self.weight,
-            weight_scale=self.weight_scale,
-            zero_point=getattr(self, "zero_point", None),
-            locks=self.locks,
-            compute_config=self.compute_config,
-            tuning_config=tuning,
-        )
+        x2d = x.reshape(-1, x.shape[-1])
+        if getattr(self, "a_quant", None) == "int8":
+            xq, xs = quantize_int8_rowwise(x2d)
+            output = self._humming_forward(
+                self.layer_config,
+                inputs=xq,
+                input_scale=xs,
+                weight=self.weight,
+                weight_scale=self.weight_scale,
+                zero_point=None,
+                locks=self.locks,
+                compute_config=self.compute_config,
+                tuning_config=tuning,
+            )
+        else:
+            output = self._humming_forward(
+                self.layer_config,
+                inputs=x2d,
+                weight=self.weight,
+                weight_scale=self.weight_scale,
+                zero_point=getattr(self, "zero_point", None),
+                locks=self.locks,
+                compute_config=self.compute_config,
+                tuning_config=tuning,
+            )
         # Humming's output epilogue requires N to be a multiple of eight.
         # Preparation adds zero rows when needed; expose only the GGUF rows.
         output = output[..., : self.shape[0]].reshape(*x.shape[:-1], self.shape[0])
@@ -217,44 +282,75 @@ def _portable_k64_decode_tuning(config, policy, shape, ggml_type, dtype, device)
     return None
 
 
-def prepare_gguf_humming(
+def repack_gguf_for_humming(
     data: torch.Tensor,
     quant_type: int,
-    dtype: torch.dtype,
     *,
     chunk_rows: int = 128,
     prefix: str = "",
-) -> GGUFHummingLinear:
-    """Decode metadata once, repack integer bits, and prepare Humming GEMM.
+):
+    """Repack raw GGUF uint8 tensor into (PackedGGUF, eff_quant_type, a_quant) for exact or --trust-me-bro mode."""
+    trust_me_bro = os.environ.get("KAILLM_TRUST_ME_BRO") == "1"
+    dense_mode = (
+        os.environ.get("KAILLM_T2_DENSE_MODE", "sym4_i8")
+        if (trust_me_bro and os.environ.get("KAILLM_T2_Q4_DENSE", "1") != "0")
+        else "off"
+    )
+    lmhead_mode = (
+        os.environ.get("KAILLM_T2_LMHEAD_MODE", "sym5_i8")
+        if (trust_me_bro and os.environ.get("KAILLM_T2_Q4_LMHEAD", "1") != "0")
+        else "off"
+    )
+    qt_i = int(quant_type)
+    is_lm_head = "lm_head" in prefix
+    mode = lmhead_mode if is_lm_head else dense_mode
+    a_quant: str | None = None
 
-    ``data`` must contain only actual row bytes, with any storage padding
-    removed. Tensor-parallel slicing and Qwen projection permutations must have
-    happened before this function. Shape padding required by Humming is handled
-    by its transform routine. Inference consumes only the transformed tensors.
-
-    Errors are deliberate: an unsupported or numerically invalid conversion
-    must not silently fall back to a different quantization/activation scheme.
-    """
-    if int(quant_type) not in SUPPORTED_QUANT_TYPES:
-        raise ValueError(f"Unsupported GGUF Humming type: {quant_type}")
-    if data.dtype != torch.uint8 or data.ndim != 2:
-        raise ValueError("Humming GGUF input must be a two-dimensional uint8 tensor")
-    if not data.is_cuda or torch.version.hip is not None:
-        raise ValueError("GGUF Humming acceleration requires an NVIDIA CUDA device")
-    if torch.cuda.get_device_capability(data.device) < (7, 5):
-        raise ValueError("GGUF Humming acceleration requires NVIDIA SM75 or newer")
-    if dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError("GGUF Humming requires FP16 or BF16 activations")
-    if dtype == torch.bfloat16 and torch.cuda.get_device_capability(data.device) < (
-        8,
-        0,
-    ):
-        raise ValueError("BF16 Humming activation requires NVIDIA SM80 or newer")
-    if not humming_available():
-        raise ImportError(
-            f"GGUF Humming requires humming-kernels>={MIN_HUMMING_VERSION}"
+    if mode == "sym4_i8" and qt_i in (2, 6, 8, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23):
+        packed = repack_gguf_to_sym(data.detach().cpu().numpy(), qt_i, target_bits=4, chunk_rows=chunk_rows, group_size=32)
+        eff_quant_type = 2  # Q4_0 layout (uint4, group_size=32, symmetric)
+        a_quant = "int8"
+    elif mode == "sym5_i8" and qt_i in (6, 8, 13, 14, 16, 17, 18, 20, 22, 23):
+        packed = repack_gguf_to_sym(data.detach().cpu().numpy(), qt_i, target_bits=5, chunk_rows=chunk_rows, group_size=32)
+        eff_quant_type = 6  # Q5_0 layout (uint5, group_size=32, symmetric)
+        a_quant = "int8"
+    elif mode == "sym8_i8" and qt_i == 8:
+        packed = repack_gguf(data.detach().cpu().numpy(), qt_i, chunk_rows=chunk_rows)
+        eff_quant_type = qt_i
+        a_quant = "int8"
+    elif mode == "q4" and qt_i in (6, 8, 13, 14):
+        packed = repack_gguf_to_q4(data.detach().cpu().numpy(), qt_i, chunk_rows=chunk_rows, group_size=32)
+        eff_quant_type = 12  # Q4_K layout (uint4, group_size=32, affine)
+    elif mode == "q5" and qt_i in (8, 14):
+        packed = repack_gguf_to_sym(data.detach().cpu().numpy(), qt_i, target_bits=5, chunk_rows=chunk_rows, group_size=32)
+        eff_quant_type = 6  # Q5_0 layout (uint5, group_size=32, symmetric)
+    elif mode == "mixed54":
+        if any(tag in prefix for tag in ("gate_proj", "v_proj")) and qt_i in (8, 13, 14):
+            packed = repack_gguf_to_q4(data.detach().cpu().numpy(), qt_i, chunk_rows=chunk_rows, group_size=32)
+            eff_quant_type = 12
+        elif qt_i in (8, 14):
+            packed = repack_gguf_to_sym(data.detach().cpu().numpy(), qt_i, target_bits=5, chunk_rows=chunk_rows, group_size=32)
+            eff_quant_type = 6
+        else:
+            packed = repack_gguf(data.detach().cpu().numpy(), qt_i, chunk_rows=chunk_rows)
+            eff_quant_type = qt_i
+    else:
+        packed = repack_gguf(
+            data.detach().cpu().numpy(), qt_i, chunk_rows=chunk_rows
         )
+        eff_quant_type = qt_i
+    return packed, eff_quant_type, a_quant
 
+
+def _build_humming_layer_from_packed(
+    packed,
+    eff_quant_type: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    prefix: str = "",
+    a_quant: str | None = None,
+) -> GGUFHummingLinear:
     from vllm import envs
     from vllm.utils.humming import (
         HummingInputSchema,
@@ -263,9 +359,6 @@ def prepare_gguf_humming(
         prepare_and_transform_humming_tensors,
     )
 
-    packed = repack_gguf(
-        data.detach().cpu().numpy(), int(quant_type), chunk_rows=chunk_rows
-    )
     # Check on CPU once. A nonzero scale that rounds to zero would silently
     # remove a group's weights, especially IQ1 or very small MXFP4 scales.
     scale = _cast_metadata(packed.scales, dtype, "weight_scale")
@@ -275,11 +368,11 @@ def prepare_gguf_humming(
         else None
     )
     tensors = {
-        "weight": torch.from_numpy(packed.weight).to(device=data.device),
-        "weight_scale": scale.to(device=data.device),
+        "weight": torch.from_numpy(packed.weight).to(device=device),
+        "weight_scale": scale.to(device=device),
     }
     if zero_point is not None:
-        tensors["zero_point"] = zero_point.to(device=data.device)
+        tensors["zero_point"] = zero_point.to(device=device)
 
     # Humming can remove layout padding only in eight-element output vectors.
     # Align the logical row count first so arbitrary GGUF row slices also work.
@@ -290,14 +383,29 @@ def prepare_gguf_humming(
             for name, tensor in tensors.items()
         }
 
+    use_i8 = (
+        a_quant == "int8"
+        and packed.zero_points is None
+        and packed.bits in (4, 5, 8)
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) >= (8, 0)
+    )
+    eff_a_quant = "int8" if use_i8 else None
+
     weight_schema = HummingWeightSchema(
         b_dtype=f"uint{packed.bits}",
         weight_scale_group_size=packed.group_size,
         has_zero_point=packed.zero_points is not None,
         is_fp_zero_point=packed.zero_points is not None,
     )
-    # Explicitly disable activation quantization, including Humming defaults.
-    input_schema = HummingInputSchema(input_quant_mode=InputQuantizationMode.Disabled)
+    if use_i8:
+        input_schema = HummingInputSchema(
+            a_dtype="int8",
+            input_quant_mode=InputQuantizationMode.DynamicToken,
+        )
+    else:
+        # Explicitly disable activation quantization, including Humming defaults.
+        input_schema = HummingInputSchema(input_quant_mode=InputQuantizationMode.Disabled)
     config, tensors = prepare_and_transform_humming_tensors(
         tensors=tensors,
         shape_n=shape_n,
@@ -308,7 +416,7 @@ def prepare_gguf_humming(
         pad_k_to_multiple=128,
         has_bias=False,
         torch_dtype=dtype,
-        device=data.device,
+        device=device,
     )
     policy = {
         "gemm_type": "dense",
@@ -317,15 +425,78 @@ def prepare_gguf_humming(
         "use_batch_invariant": envs.VLLM_BATCH_INVARIANT
         or os.environ.get("KAILLM_HUMMING_DETERMINISTIC", "0") == "1",
     }
+    if use_i8:
+        return GGUFHummingLinear(
+            config, tensors, shape=packed.shape, dtype=dtype, compute_config=json.dumps(policy),
+            a_quant=eff_a_quant,
+        )
     layer = GGUFHummingLinear(
         config, tensors, shape=packed.shape, dtype=dtype, compute_config=json.dumps(policy),
-        decode_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, quant_type, dtype, data.device),
-        two_row_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, quant_type, dtype, data.device, 2),
-        four_row_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, quant_type, dtype, data.device, 4),
+        decode_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, eff_quant_type, dtype, device),
+        two_row_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, eff_quant_type, dtype, device, 2),
+        four_row_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, eff_quant_type, dtype, device, 4),
     )
-    if prefix and data.is_cuda and dtype == torch.bfloat16 and layer.decode_tuning is None:
+    if prefix and device.type == "cuda" and dtype == torch.bfloat16 and layer.decode_tuning is None:
         from ..inkling.dondon_5090 import attention_decode_tuning
-        layer.dondon_m_decode_tuning = attention_decode_tuning(layer, int(quant_type), prefix, data.device)
+        layer.dondon_m_decode_tuning = attention_decode_tuning(layer, eff_quant_type, prefix, device)
     if layer.decode_tuning is None and layer.dondon_m_decode_tuning is None:
-        layer.decode_tuning = _portable_k64_decode_tuning(config, policy, packed.shape, quant_type, dtype, data.device)
+        layer.decode_tuning = _portable_k64_decode_tuning(config, policy, packed.shape, eff_quant_type, dtype, device)
     return layer
+
+
+def prepare_fused_gguf_humming(
+    packed_list: list,
+    eff_quant_type: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    a_quant: str | None = None,
+) -> GGUFHummingLinear:
+    """Concatenate compatible PackedGGUF projections along output rows into one Humming GEMM."""
+    from .gguf_repack import PackedGGUF
+
+    p0 = packed_list[0]
+    weight = np.concatenate([p.weight for p in packed_list], axis=0)
+    scales = np.concatenate([p.scales for p in packed_list], axis=0)
+    zps = (
+        np.concatenate([p.zero_points for p in packed_list], axis=0)
+        if p0.zero_points is not None
+        else None
+    )
+    total_n = sum(p.shape[0] for p in packed_list)
+    fused = PackedGGUF(
+        weight=weight,
+        scales=scales,
+        zero_points=zps,
+        bits=p0.bits,
+        group_size=p0.group_size,
+        shape=(total_n, p0.shape[1]),
+    )
+    return _build_humming_layer_from_packed(fused, eff_quant_type, dtype, device, prefix="", a_quant=a_quant)
+
+
+def prepare_gguf_humming(
+    data: torch.Tensor,
+    quant_type: int,
+    dtype: torch.dtype,
+    *,
+    chunk_rows: int = 128,
+    prefix: str = "",
+) -> GGUFHummingLinear:
+    """Decode metadata once, repack integer bits, and prepare Humming GEMM."""
+    if int(quant_type) not in SUPPORTED_QUANT_TYPES:
+        raise ValueError(f"Unsupported GGUF Humming type: {quant_type}")
+    if data.dtype != torch.uint8 or data.ndim != 2:
+        raise ValueError("Humming GGUF input must be a two-dimensional uint8 tensor")
+    if not data.is_cuda or torch.version.hip is not None:
+        raise ValueError("GGUF Humming acceleration requires an NVIDIA CUDA device")
+    if torch.cuda.get_device_capability(data.device) < (7, 5):
+        raise ValueError("GGUF Humming acceleration requires NVIDIA SM75 or newer")
+    if dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError("GGUF Humming requires FP16 or BF16 activations")
+    if dtype == torch.bfloat16 and torch.cuda.get_device_capability(data.device) < (8, 0):
+        raise ValueError("BF16 Humming activation requires NVIDIA SM80 or newer")
+    if not humming_available():
+        raise ImportError(f"GGUF Humming requires humming-kernels>={MIN_HUMMING_VERSION}")
+    packed, eff_quant_type, a_quant = repack_gguf_for_humming(data, quant_type, chunk_rows=chunk_rows, prefix=prefix)
+    return _build_humming_layer_from_packed(packed, eff_quant_type, dtype, data.device, prefix=prefix, a_quant=a_quant)

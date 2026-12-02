@@ -61,11 +61,10 @@ def _get_scratch(device: torch.device, requests: int, splits: int):
     need_acc = requests * 24 * splits * 128
     cur = _SCRATCH.get(idx)
     if cur is None or cur[0].numel() < need_ml or cur[1].numel() < need_acc:
-        # Allocate fixed scratch once so CUDA graph capture never reallocates (~6.3 MiB)
-        cap_r = max(requests, 8)
-        cap_s = max(splits, 64)
-        ml = torch.empty(cap_r * 24 * cap_s * 2, dtype=torch.float32, device=device)
-        acc = torch.empty(cap_r * 24 * cap_s * 128, dtype=torch.float32, device=device)
+        # Allocate fixed scratch once (~6.3 MiB for rs=512, covers B=1..64 with scaled splits)
+        cap_rs = max(requests * splits, 512)
+        ml = torch.empty(cap_rs * 24 * 2, dtype=torch.float32, device=device)
+        acc = torch.empty(cap_rs * 24 * 128, dtype=torch.float32, device=device)
         _SCRATCH[idx] = (ml, acc)
         return ml, acc
     return cur
@@ -80,14 +79,22 @@ def pick_splits(requests: int, window: int | None) -> int:
             return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B2", "32"))
         if requests <= 4:
             return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B4", "16"))
-        return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B8", "8"))
+        if requests <= 8:
+            return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B8", "8"))
+        if requests <= 16:
+            return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B16", "4"))
+        return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B32", "4"))
     if requests <= 1:
         return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B1", "64"))
     if requests <= 2:
         return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B2", "32"))
     if requests <= 4:
         return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B4", "16"))
-    return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B8", "32"))
+    if requests <= 8:
+        return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B8", "16"))
+    if requests <= 16:
+        return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B16", "8"))
+    return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B32", "8"))
 
 
 def flash_decode_g3(
