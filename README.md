@@ -280,6 +280,37 @@ W4A8/W5A8 INT8 dense and untied `lm_head` projections, and Quest-in-Verify
 under `--dspark` with exact speculative verification. Without `--trust-me-bro`,
 all of these paths stay off and exact serving behavior is unchanged.
 
+#### Opt-in lossy speculative decoding (`KAILLM_T2_LOSSY_SPEC=1`)
+
+When using `--trust-me-bro --dspark`, setting `KAILLM_T2_LOSSY_SPEC=1` enables
+Triton-fused relaxed speculative verification instead of exact target-matching
+rejection sampling. Rather than accepting a draft token only when
+$p_{\text{target}}(x) > u \cdot p_{\text{draft}}(x)$, it accepts when any of
+the configured criteria hold:
+
+- **Ratio boost** (`KAILLM_T2_SPEC_BETA`, default `1.35`): accepts when
+  $\beta \cdot p_{\text{target}}(x) > u \cdot p_{\text{draft}}(x)$.
+- **Target plausibility thresholds** (`KAILLM_T2_SPEC_MIN_P` for absolute
+  probability floor, `KAILLM_T2_SPEC_MAX_GAP` for log-probability gap from the
+  target's top token, and `KAILLM_T2_SPEC_GREEDY_GAP`, default `0.10`, for
+  greedy logit tolerance).
+
+**Speed & quality impact:** On sampled prose (`temperature=1.0`, BF16 KV),
+relaxing acceptance pushes average accepted tokens per step from `1.5–1.8` up
+to `2.0–2.6` (and up to `3.5+` over 64k), turning `--dspark` into a net speedup
+over plain decoding: up to **232.1 tok/s B1 / 596.2 tok/s B4** on RTX 5090
+(`Chimachima Q2_K_XS`, `K=4`, `beta=5.0`), **252.5 tok/s B1 / 533.8 tok/s B4**
+on `Dondon Q2_K_XS` (`K=3`, `beta=5.0`), and **200.9–208.3 tok/s B1** on
+RTX 5080 16 GB. Trade-offs: outputs no longer match the target model's exact
+distribution and shift toward the small drafter's phrasing; moderate settings
+(`K=3, beta=5.0`) kept 99.8%–100% 57k needle-copy recall and low repetition over
+1,024-token outputs (`rep8 <= 0.04`), whereas high `beta` increases late-stage
+repetition loops over 65,536-token unconditional outputs (which is why
+`KAILLM_T2_LOSSY_SPEC` defaults to `0`), and extreme settings (`beta >= 6`)
+degrade both coherence and long-context recall.
+[RTX 5090 results](speed.md#gpu-5090-1-inkling-dec2) ·
+[RTX 5080 results](speed.md#gpu-5080-1-inkling-dec2)
+
 ### LFM3 tools and reasoning
 
 The current source accepts function schemas in `tools` and returns structured

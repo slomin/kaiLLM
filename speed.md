@@ -654,6 +654,9 @@ DSpark (`--spec-tokens 3`) and full 65,536-token prose outputs (4,096-token prom
 | Chimachima Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 3` | — | — | — | 169.5 | 15,152 |
 | Dondon Q2_K_XXS | `--dspark --spec-tokens 3` | 4,452 | 104.9 / 142.7 / 178.0 | 105.0 | — | 14,436 |
 | Dondon Q2_K_XXS | `--trust-me-bro --dspark --spec-tokens 3` | 6,504 | 118.1 / 147.1 / 175.9 | 105.1 | — | 14,016 |
+| Chimachima Q2_K_XXS | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=1.8`) | 6,180 | 129.1 / 201.3 / 280.2 | 119.9 | — | 13,948 |
+| Chimachima Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 4` + lossy (`beta=5.0`) | 7,227 | 200.9 / 260.5 / — | 188.4 | — | 15,190 |
+| Unsloth UD-Q2_K_XL | `--trust-me-bro --dspark` + lossy (`beta=5.0`) | 6,439 | 208.3 / 257.2 / — | 177.9 | — | 15,212 |
 
 #### [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q2_K_XL)
 
@@ -994,6 +997,13 @@ DSpark (`--spec-tokens 3`) and full 65,536-token prose outputs (4,096-token prom
 | Chimachima Q2_K_XXS | `--dspark --spec-tokens 3` | 13,017 | 159.2 / 231.1 / 336.4 / 426.2 | 145.0 / 270.1 | — | 25,602 |
 | Chimachima Q2_K_XXS | `--trust-me-bro --dspark --spec-tokens 3` | 14,287 | 131.3 / 215.7 / 342.2 / 433.2 | 144.4 / 275.9 | — | 25,066 |
 | Dondon Q2_K_XXS | `--dspark --spec-tokens 3` | 9,914 | 154.9 / 215.4 / 281.0 / 378.6 | 133.8 / 244.9 | — | 25,058 |
+| Chimachima Q2_K_XXS | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=1.8`) | 14,246 | 151.1 / 255.3 / 387.8 / 504.2 | 166.3 / 283.8 | — | 25,206 |
+| Chimachima Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=1.8`) | 14,545 | 169.3 / 267.1 / 373.5 / 466.9 | 164.8 / 311.1 | 318.2† / 594.0† | 26,632 |
+| Chimachima Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=5.0`) | 18,585 | 212.4 / — / 549.2 / — | 236.3 / 450.5 | — | 25,902 |
+| Chimachima Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 4` + lossy (`beta=5.0`) | 18,596 | 232.1 / — / 596.2 / — | 221.5 / 423.4 | — | 26,150 |
+| Dondon Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=5.0`) | 18,591 | 252.5 / — / 533.8 / — | 238.5 / 424.2 | — | 25,870 |
+
+Lossy speculative rows (`KAILLM_T2_LOSSY_SPEC=1`) do not match the target model's exact distribution; `†` marks 65,536-token unconditional prose runs where pure ratio boosting (`beta > 1.0`) showed elevated late-stage repetition.
 
 #### [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q2_K_XL)
 
