@@ -763,6 +763,47 @@ No full-length benchmark results.
 |---:|---|---|---:|---:|---:|---:|---|---|
 | 1 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | $\color{red}{387.2}$ | 1107.6 | $\color{red}{28.8}$ | 58.7 | kaiLLM Full graphs · llama.cpp default (ub 128) | Model-recommended |
 
+#### Blackwell kernels on main (December 2)
+
+8,192-token prose prompts (prefill and 256-token decode) and 57,344-token deep-context prose prompts (256-token decode); BF16 KV cache; `--max-model-len 73728`; temperature 1.0. Rates are aggregate tokens/s.
+
+Exact default mode:
+
+| Checkpoint | Prefill | Decode B1 | Decode B4 | Decode B8 | Peak batch | 57k B1 | Peak VRAM (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS) | 5,756 | 139.6 | 305.9 | 398.9 | B12: 455.2 | 110.6 | 15,600 |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS) | 5,802 | 147.9 | 313.8 | 407.6 | B10: 432.3 | 115.5 | 15,838 |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_S) | 5,636 | 139.8 | 288.7 | — | B4: 288.7 | 110.3 | 15,630 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XXS) | 4,480 | 158.5 | 291.3 | 351.0 | B12: 375.8 | 122.4 | 15,502 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | 4,465 | 148.3 | 282.9 | 344.2 | B8: 344.2 | 116.2 | 14,804 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-IQ1_M) | 4,467 | 148.4 | 282.5 | 344.9 | B8: 344.9 | 116.2 | 14,800 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q2_K_XL) | 4,448 | 150.2 | 279.1 | 336.1 | B8: 336.1 | 117.4 | 15,664 |
+
+Opt-in `--trust-me-bro` mode (exact BF16 KV cache):
+
+| Checkpoint | Prefill | Decode B1 | Decode B4 | Decode B8 | Peak batch | 57k B1 | Peak VRAM (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Chimachima Q2_K_XXS | 6,263 | 154.5 | 335.6 | 434.5 | B12: 501.4 | 152.9 | 15,548 |
+| Chimachima Q2_K_XS | 6,418 | 160.4 | 340.7 | 441.2 | B10: 471.4 | 158.7 | 15,842 |
+| Chimachima Q3_K_S | 6,156 | 153.1 | 311.0 | — | B4: 311.0 | 152.3 | 15,498 |
+| Dondon Q2_K_XXS | 6,703 | 167.4 | 309.6 | 372.6 | B12: 400.7 | 166.6 | 15,584 |
+| Dondon Q2_K_XS | 6,699 | 164.9 | 307.6 | 370.2 | B8: 370.2 | 164.4 | 14,702 |
+| Unsloth UD-IQ1_M | 6,775 | 164.8 | 308.0 | 372.6 | B8: 372.6 | 164.3 | 14,570 |
+| Unsloth UD-Q2_K_XL | 6,759 | 163.0 | 299.4 | 358.1 | B8: 358.1 | 162.3 | 15,680 |
+
+DSpark (`--spec-tokens 3`) and full 65,536-token prose outputs (4,096-token prompt, `ignore_eos`, temperature 1.0, BF16 KV):
+
+| Checkpoint | Mode | Prefill | 8k B1 / B2 / B4 | 57k B1 | Full 65,536-tok B1 | Peak VRAM (MiB) |
+|---|---|---:|---:|---:|---:|---:|
+| Chimachima Q2_K_XXS | plain (exact) | 5,756 | 139.6 / 206.1 / 305.9 | 110.6 | 119.6 | 13,400 |
+| Chimachima Q2_K_XXS | `--trust-me-bro` | 6,263 | 154.5 / 228.3 / 335.6 | 152.9 | 157.2 | 13,152 |
+| Chimachima Q2_K_XXS | `--dspark --spec-tokens 3` | 5,673 | 110.2 / 161.6 / 215.6 | 107.1 | 116.4 | 14,480 |
+| Chimachima Q2_K_XXS | `--trust-me-bro --dspark --spec-tokens 3` | 6,189 | 114.6 / 181.0 / 239.8 | 119.3 | 143.3 | 13,948 |
+| Chimachima Q2_K_XS | plain (exact) / `--trust-me-bro` | 5,802 / 6,418 | — | 115.5 / 158.7 | 125.6 / 171.7 | 14,502 / 14,450 |
+| Chimachima Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 3` | — | — | — | 169.5 | 15,152 |
+| Dondon Q2_K_XXS | `--dspark --spec-tokens 3` | 4,452 | 104.9 / 142.7 / 178.0 | 105.0 | — | 14,436 |
+| Dondon Q2_K_XXS | `--trust-me-bro --dspark --spec-tokens 3` | 6,504 | 118.1 / 147.1 / 175.9 | 105.1 | — | 14,016 |
+
 <a id="gpu-5080-4"></a>
 
 ## 4 × RTX 5080
@@ -1190,6 +1231,60 @@ At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for
 
 </details>
 
+#### Blackwell kernels on main (December 2)
+
+8,192-token prose prompts (prefill and 256-token decode) and 57,344-token deep-context prose prompts (256-token decode); BF16 KV cache; `--max-model-len 73728`; temperature 1.0. Rates are aggregate tokens/s.
+
+Exact default mode:
+
+| Checkpoint | Prefill | Decode B1 | Decode B4 | Decode B8 | Decode B16 | Decode B32 | 57k B1 | 57k B2 / B4 | Peak VRAM (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS) | 13,162 | 181.8 | 432.0 | 594.1 | 791.7 | 917.1 | 156.9 | B4: 299.6 | 30,724 |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS) | 13,441 | 196.2 | 455.4 | 624.8 | 778.4 | 890.3 | 167.1 | B4: 306.9 | 29,914 |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_S) | 13,029 | 187.5 | 424.6 | 582.2 | 722.7 | — | 161.0 | B4: 294.6 | 27,516 |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_M) | 12,312 | 186.4 | 408.4 | 553.6 | 682.0 | — | 160.2 | B2: 217.2 | 27,348 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XXS) | 11,146 | 218.2 | 454.0 | 568.6 | 674.5 | 807.7 | 183.0 | B4: 311.7 | 30,958 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | 9,945 | 203.6 | 435.3 | 553.6 | 654.4 | 766.3 | 172.5 | B4: 300.3 | 29,642 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 9,842 | 201.8 | 408.5 | 512.4 | 583.2 | — | 171.0 | B2: 225.4 | 26,660 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-IQ1_M) | 11,100 | 203.0 | 428.1 | 552.7 | 586.0 | 765.6 | 172.5 | B4: 299.0 | 32,016 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q2_K_XL) | 9,911 | 206.2 | 429.2 | 542.3 | 632.8 | 751.5 | 174.3 | B4: 297.5 | 30,080 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q3_K_XL) | 9,846 | 198.1 | 390.7 | 488.1 | 580.3 | — | 168.7 | B2: 218.9 | 28,364 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-IQ4_XS) | 9,846 | 196.4 | 385.0 | 480.0 | 584.6 | — | 167.3 | B2: 217.5 | 28,304 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q4_K_M) | 9,831 | 193.7 | 381.6 | 476.6 | 581.6 | — | 166.0 | B2: 215.6 | 29,034 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q4_K_XL) | 9,835 | 193.4 | 381.6 | 476.8 | 586.6 | — | 165.3 | B2: 215.8 | 30,010 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q8_K_XL) | 9,737 | 159.4 | 336.0 | 425.9 | — | — | 139.7 | — | 29,968 |
+
+Opt-in `--trust-me-bro` mode (exact BF16 KV cache):
+
+| Checkpoint | Prefill | Decode B1 | Decode B4 | Decode B8 | Decode B16 | Decode B32 | 57k B1 | 57k B2 / B4 | Peak VRAM (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Chimachima Q2_K_XXS | 14,536 | 191.6 | 454.8 | 636.4 | 860.4 | 992.7 | 193.7 | B4: 439.8 | 31,126 |
+| Chimachima Q2_K_XS | 14,919 | 203.6 | 475.4 | 663.7 | 839.1 | 960.4 | 206.7 | B4: 454.6 | 30,630 |
+| Chimachima Q3_K_S | 14,375 | 196.4 | 445.6 | 618.9 | 774.7 | — | 198.3 | B4: 427.6 | 28,148 |
+| Chimachima Q3_K_M | 13,787 | 192.9 | 426.2 | 585.2 | 727.8 | — | 195.3 | B2: 283.0 | 27,592 |
+| Dondon Q2_K_XXS | 15,578 | 220.5 | 464.7 | 596.4 | 712.3 | 861.0 | 223.7 | B4: 453.4 | 31,656 |
+| Dondon Q2_K_XS | 14,566 | 216.0 | 458.2 | 588.6 | 697.4 | 825.6 | 219.0 | B4: 441.3 | 30,254 |
+| Dondon Q3_K_M | 14,326 | 208.7 | 423.8 | 539.3 | 615.3 | — | 211.8 | B2: 298.2 | 26,950 |
+| Unsloth UD-IQ1_M | 14,588 | 216.1 | 458.3 | 589.1 | 700.6 | 826.3 | 219.2 | B4: 440.9 | 30,134 |
+| Unsloth UD-Q2_K_XL | 14,487 | 214.0 | 446.4 | 572.2 | 670.1 | 804.0 | 214.6 | B4: 430.8 | 30,758 |
+| Unsloth UD-Q3_K_XL | 14,285 | 204.6 | 405.6 | 511.9 | 615.7 | — | 207.2 | B2: 288.6 | 28,672 |
+| Unsloth UD-IQ4_XS | 14,274 | 204.0 | 400.5 | 504.0 | 621.0 | — | 207.6 | B2: 286.5 | 28,508 |
+| Unsloth UD-Q4_K_M | 14,244 | 202.8 | 397.3 | 499.3 | 618.5 | — | 206.5 | B2: 284.2 | 29,220 |
+| Unsloth UD-Q4_K_XL | 14,221 | 202.3 | 397.3 | 501.1 | 621.2 | — | 205.8 | B2: 284.1 | 30,196 |
+| Unsloth UD-Q8_K_XL | 14,116 | 197.4 | 389.2 | 479.7 | — | — | 199.8 | — | 29,798 |
+
+DSpark (`--spec-tokens 3`) and full 65,536-token prose outputs (4,096-token prompt, `ignore_eos`, temperature 1.0, BF16 KV):
+
+| Checkpoint | Mode | Prefill | 8k B1 / B2 / B4 / B8 | 57k B1 / B4 | Full 65,536-tok B1 / B4 | Peak VRAM (MiB) |
+|---|---|---:|---:|---:|---:|---:|
+| Chimachima Q2_K_XS | plain (exact) | 13,441 | 196.2 / — / 455.4 / 624.8 | 167.1 / 306.9 | 177.2 / 370.5 | 26,618 |
+| Chimachima Q2_K_XS | `--trust-me-bro` | 14,919 | 203.6 / — / 475.4 / 663.7 | 206.7 / 454.6 | 202.9 / 473.3 | 27,026 |
+| Chimachima Q2_K_XS | `--dspark --spec-tokens 3` | 13,137 | 140.0 / 240.9 / 341.5 / 417.4 | 150.7 / 268.6 | — | 26,964 |
+| Chimachima Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 3` | 14,596 | 153.8 / 251.2 / 345.9 / 435.8 | 142.9 / 268.0 | 214.3 / 410.8 | 30,378 |
+| Chimachima Q2_K_XXS | `--dspark --spec-tokens 3` | 13,017 | 159.2 / 231.1 / 336.4 / 426.2 | 145.0 / 270.1 | — | 25,602 |
+| Chimachima Q2_K_XXS | `--trust-me-bro --dspark --spec-tokens 3` | 14,287 | 131.3 / 215.7 / 342.2 / 433.2 | 144.4 / 275.9 | — | 25,066 |
+| Dondon Q2_K_XXS | `--dspark --spec-tokens 3` | 9,914 | 154.9 / 215.4 / 281.0 / 378.6 | 133.8 / 244.9 | — | 25,058 |
+
 <a id="gpu-5090-2"></a>
 
 ## 2 × RTX 5090
@@ -1558,11 +1653,19 @@ See configuration limits under each checkpoint and GPU.
 | DaisyRose 27B | [kaitchup/DaisyRose-27B-dondon-GGUF](https://huggingface.co/kaitchup/DaisyRose-27B-dondon-GGUF/tree/3592e073925dbdbc65a340fca851fc01b8d2c409) (IQ2_M) | dondon | `DaisyRose-27B-dondon-IQ2_M.gguf` |
 | Qwen3.8 27B | [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/4af51b3542f775b0a8e4b310bfb3f17e01c306c9) (UD-Q2_K_XL) | ordinary | `Qwen3.8-27B-UD-Q2_K_XL.gguf` |
 | Qwen3.8 27B | [kaitchup/Qwen3.8-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen3.8-27B-chimachima-kaiPTQ/tree/aa5396581a0d09201312c0262dcfa2d0e1871eba) (Q2_K_XXS) | chimachima | `Qwen3.8-27B-chimachima-Q2_K_XXS.gguf` |
+| Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-IQ1_M) | ordinary | `Inkling-2-Mini-UD-IQ1_M.gguf` |
 | Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q2_K_XL) | ordinary | `Inkling-2-Mini-UD-Q2_K_XL.gguf` |
+| Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q3_K_XL) | ordinary | `Inkling-2-Mini-UD-Q3_K_XL.gguf` |
+| Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-IQ4_XS) | ordinary | `Inkling-2-Mini-UD-IQ4_XS.gguf` |
+| Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q4_K_M) | ordinary | `Inkling-2-Mini-UD-Q4_K_M.gguf` |
+| Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q4_K_XL) | ordinary | `Inkling-2-Mini-UD-Q4_K_XL.gguf` |
+| Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q8_K_XL) | ordinary | `Inkling-2-Mini-UD-Q8_K_XL.gguf` |
 | Inkling 2 Mini | [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/tree/0bdc580634ceac4c4d921f452777bf44228de9af) (IQ4_NL) | ordinary | `Inkling-2-Mini-IQ4_NL.gguf` |
+| Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS) | chimachima | `Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_XXS.gguf` |
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS) | chimachima | `Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_XS.gguf` |
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_S) | chimachima | `Inkling-2-Mini-chimachima-kaiPTQ-Q3_K_S.gguf` |
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_M) | chimachima | `Inkling-2-Mini-chimachima-kaiPTQ-Q3_K_M.gguf` |
+| Inkling 2 Mini | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XXS) | dondon | `Inkling-2-Mini-dondon-Q2_K_XXS.gguf` |
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | dondon | `Inkling-2-Mini-dondon-Q2_K_XS.gguf` |
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | dondon | `Inkling-2-Mini-dondon-Q3_K_S.gguf` |
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | dondon | `Inkling-2-Mini-dondon-Q3_K_M.gguf` |

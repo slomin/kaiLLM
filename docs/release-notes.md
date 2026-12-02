@@ -1,3 +1,14 @@
+# December 2, 2026
+
+Broad Inkling 2 Mini kernel, memory, and batching optimizations for Blackwell GPUs (RTX 5090 and RTX 5080), keeping an exact BF16 KV cache across all modes.
+
+- **Universal 21-format CUDA MoE kernels.** Native decode GEMV, expert-grouped `BM=4` GEMV, and L2-chunked FP16 prefill kernels for all Inkling GGUF quantizations: `NVFP4`, `MXFP4`, `Q1_0`, `Q2_0`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `Q4_0`, `Q5_0`, `Q8_0`, and `Q2_K`–`Q6_K`. On RTX 5090 (8,192-token prose prompts, exact mode), `Dondon Q2_K_XS` rises from 1,094 to 9,945 prefill tok/s and 57.0 to 203.6 batch-1 decode tok/s; `UD-Q2_K_XL` rises from 1,583 to 9,911 prefill tok/s and 72.3 to 206.2 decode tok/s.
+- **Super-fused hybrid ITQ + NVFP4 MoE pipeline.** Fused post-routing and combine CUDA kernels with in-place NVFP4 combine remove the second FP32 intermediate buffer for hybrid checkpoints such as `Chimachima Q2_K_XXS`. On RTX 5080 16 GB, exact-mode prefill improves +50% (3,831 to 5,756 tok/s), batch-1 decode +17% (119.6 to 139.6 tok/s), and peak VRAM drops by 680 MiB.
+- **Fused same-input dense projections.** Concatenates compatible attention projections sharing the same normalized input at load time for both quantized Humming weights and unquantized BF16 layers (`FusedBF16Linear`, used on `UD-Q8_K_XL`).
+- **High-batch and speculative-verification kernels.** Extended fused Inkling controller kernels to `T <= 32` (warp-parallel blend, bank-conflict-free shared memory), exact fused routing to `T <= 24`, high-batch attention KV splits for `B > 16`, and quant-width-aware `BM=4` MoE dispatch. On RTX 5090, `Chimachima Q2_K_XXS` reaches 791.7 tok/s at batch 16 (+20%) and 917.1 tok/s at batch 32 in exact mode; lossless `--dspark --spec-tokens 3` on `Chimachima Q2_K_XS` reaches 341.5 tok/s at batch 4 (+19.5%). On RTX 5080 16 GB, `Chimachima Q2_K_XXS` reaches 455.2 tok/s at batch 12 (+6.7%).
+- **Opt-in `--trust-me-bro` mode.** Strict no-op when omitted and always keeps an exact BF16 KV cache. Enables Quest sparse global attention on exact BF16 KV (up to +43% at 57,344-token context), auto-scaled FP8 prefill MoE, W4A8/W5A8 INT8 quantization for dense projections and untied `lm_head`, and Quest-in-Verify with exact speculative verification under `--dspark`. On RTX 5090, `Chimachima Q2_K_XXS` reaches 992.7 tok/s at batch 32, `UD-Q8_K_XL` improves +45% prefill / +43% 57k decode with lower peak VRAM, and `Chimachima Q2_K_XS` full 65,536-token outputs reach 202.9 / 473.3 tok/s (plain, batch 1 / 4) and 214.3 / 410.8 tok/s (`--dspark --spec-tokens 3`, batch 1 / 4).
+- **Non-Blackwell fallback fix.** Fixed missing fallback imports and output dtype propagation in `InklingExperts.forward` when `KAILLM_INKLING_BLACKWELL_FAST=0`.
+
 # November 27, 2026
 
 - Linux x86-64 installs from a source checkout use its serving code with a
