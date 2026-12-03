@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Layer-level checks of the dense MoE compensators (vllm_gguf_plugin/inkling/comp.py) on a real Inkling GGUF that
-carries them, loaded the way tests/gpu/inkling_hc2_gate.py does (kaiLLM's loader, vLLM's planner, in-process):
+carries them, loaded as the card-set scorer loads a file (kaiLLM's loader, vLLM's planner, in-process):
 
   1. real inputs: a recorder around every layer's compensator captures, for each of the 48 layer visits of real
      forwards (one corpus window in one prefill; then decode steps of 1 token and of 2 batched requests), the block's
@@ -302,7 +302,7 @@ def speed(run, state, sizes, context, samples=120, timeline=False, k12=False):
             v = np.sort(np.asarray(times[tag]))
             res[tag] = {**info[tag], "step_us_min": float(v[0]), "step_us_p10": float(v[len(v) // 10]),
                         "step_us_median": float(np.median(v))}
-        for tag in ("with", "two", "off"):
+        for tag in [t for t in ("with", "two", "off") if t in times]:      # "with" (K12) only with --k12
             v = np.sort(np.asarray(times[tag]))
             res[tag] = {**info[tag], "step_us_min": float(v[0]), "step_us_p10": float(v[len(v) // 10]),
                         "step_us_median": float(np.median(v))}
