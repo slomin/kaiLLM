@@ -8,6 +8,9 @@ order (a GGUF tensor with ne = [n_in, n_out] is [n_out, n_in] here: y = x @ W.T)
     prelude layers [0, start) -> `passes` x core [start, end) (each pass restarts from the prelude output; passes
     after the first blend messages from the previous pass into the q / k / v / ffn inputs) -> coda [end, L)
     -> attention-residual mix -> norm -> head -> softcap -> unpadded vocabulary
+
+kaiLLM extension (not llama.cpp): the dense MoE compensators of a file that carries them (comp.py), added to the
+experts' output of a layer visit before ffn_post_conv.
 """
 
 from __future__ import annotations
@@ -252,8 +255,8 @@ class InklingReference:
     def has(self, name):
         return name in self.w
 
-    def layer(self, il: int, ip: int, slot: int, cur, blocks, positions, tau, messages=None):
-        """llama.cpp build_layer(il = slot, ip = physical layer)."""
+    def layer(self, il: int, ip: int, slot: int, cur, blocks, positions, tau, messages=None, pass_index: int = 0):
+        """llama.cpp build_layer(il = slot, ip = physical layer); pass_index: the loop pass (compensators)."""
         hp, p = self.hp, f"blk.{ip}."
         s = self.slots[slot]
         T = cur.shape[0]
@@ -325,6 +328,13 @@ class InklingReference:
                 self.w.get(p + "ffn_gate_up_exps.scale"), self.w.get(p + "ffn_down_exps.scale"))
         self._t("ffn_moe_topk", slot, ids)
         self._t("ffn_moe_out", slot, y)
+        ca, pa = self.w.get(p + "ffn_comp_a.weight"), self.w.get(p + "ffn_pass_a.weight")
+        if ca is not None or pa is not None:      # dense MoE compensators (comp.py): y += B silu(A x) + PB_p (PA_p x)
+            from .comp import reference_delta
+            delta = reference_delta(x, ca, self.w.get(p + "ffn_comp_b.weight"), pa,
+                                    self.w.get(p + "ffn_pass_b.weight"), pass_index, DT)
+            self._t("ffn_comp", slot, delta)
+            y = y + delta
         y, hf = convolve(y, self.W(p + "ffn_post_conv.weight"), conv[:, 2 * kvd + D:])
         s.conv = torch.cat([hk, hv, ho, hf], dim=1)
         self._t("ffn_inp", slot, ffn_inp)
@@ -353,7 +363,7 @@ class InklingReference:
             for ip in range(hp.loop_start, hp.loop_end):
                 if p > 0:
                     messages = mix(bank, bank_out, self.W(f"blk.{ip}.loop_msg_query.weight").view(4, hp.n_embd))
-                cur = self.layer(hp.slot(ip, p), ip, hp.slot(ip, p), cur, blocks, positions, tau, messages)
+                cur = self.layer(hp.slot(ip, p), ip, hp.slot(ip, p), cur, blocks, positions, tau, messages, p)
         for il in range(hp.loop_end, hp.n_layer):
             cur = self.layer(il, il, il, cur, blocks, positions, tau)
         x = mix(blocks, cur, self.W("output_res_query.weight").view(1, hp.n_embd))[:, 0]

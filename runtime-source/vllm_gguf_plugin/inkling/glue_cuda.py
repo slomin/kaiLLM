@@ -287,12 +287,24 @@ def mix_fused(blocks: list[torch.Tensor], cur: torch.Tensor, query: torch.Tensor
     return out
 
 
+def _h_f32_out(h_f32, T: int, D: int, dev):
+    """An optional caller buffer for the float32 normed rows: [T, D] float32, contiguous, on the input's device."""
+    if (h_f32.dtype != torch.float32 or tuple(h_f32.shape) != (T, D) or not h_f32.is_contiguous()
+            or h_f32.device != dev):
+        raise ValueError(f"h_f32 must be a contiguous float32 [{T}, {D}] tensor on {dev}")
+    return h_f32
+
+
 def rms_pair_route(x: torch.Tensor, norm_w: torch.Tensor, eps: float,
-                   router: torch.Tensor, bias: torch.Tensor | None, w_scale: float):
-    """Fused rms_pair + router GEMV + sigmoid + exact topk-8 for T<=16, D=2304, E=128."""
+                   router: torch.Tensor, bias: torch.Tensor | None, w_scale: float,
+                   h_f32: torch.Tensor | None = None):
+    """Fused rms_pair + router GEMV + sigmoid + exact topk-8 for T<=16, D=2304, E=128.
+    h_f32: optional [T, 2304] float32 output of the normed rows (the router's input; the Inkling compensators read
+    them); without it they go to a per-device scratch buffer."""
     T, D = x.shape
     dev = x.device
     sc = _scratch(dev)
+    hf = sc["h_f32"] if h_f32 is None else _h_f32_out(h_f32, T, D, dev)
     xin = x if (x.dtype == torch.float32 and x.stride(-1) == 1) else x.float().contiguous()
     nw = norm_w if (norm_w.dtype == torch.float32 and norm_w.is_contiguous()) else norm_w.float().contiguous()
     rw = router if (router.dtype == torch.float32 and router.is_contiguous()) else router.float().contiguous()
@@ -305,7 +317,7 @@ def rms_pair_route(x: torch.Tensor, norm_w: torch.Tensor, eps: float,
     _check(lib.inkling_rms_pair_route(
         xin.data_ptr(), nw.data_ptr(), xin.stride(0), float(eps),
         rw.data_ptr(), None if bw is None else bw.data_ptr(), float(w_scale),
-        sc["h_f32"].data_ptr(), h_bf16.data_ptr(), sc["probs"].data_ptr(), sc["sel"].data_ptr(),
+        hf.data_ptr(), h_bf16.data_ptr(), sc["probs"].data_ptr(), sc["sel"].data_ptr(),
         ids.data_ptr(), weights.data_ptr(), T, stream,
     ), "rms_pair_route")
     return h_bf16, ids, weights
@@ -328,15 +340,17 @@ def gate_attn_cuda(att: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
 
 
 def rms_pair_route_prefill(x: torch.Tensor, norm_w: torch.Tensor, eps: float,
-                           router: torch.Tensor, bias: torch.Tensor | None, w_scale: float):
-    """Exact-FP32 fused rms_pair + cuBLAS FP32 router mm + warp top-8 for prefill (T > 16, D=2304, E=128)."""
+                           router: torch.Tensor, bias: torch.Tensor | None, w_scale: float,
+                           h_f32: torch.Tensor | None = None):
+    """Exact-FP32 fused rms_pair + cuBLAS FP32 router mm + warp top-8 for prefill (T > 16, D=2304, E=128).
+    h_f32: optional [T, 2304] float32 output of the normed rows (as rms_pair_route)."""
     T, D = x.shape
     dev = x.device
     xin = x if (x.dtype == torch.float32 and x.stride(-1) == 1) else x.float().contiguous()
     nw = norm_w if (norm_w.dtype == torch.float32 and norm_w.is_contiguous()) else norm_w.float().contiguous()
     rw = router if (router.dtype == torch.float32 and router.is_contiguous()) else router.float().contiguous()
     bw = None if bias is None else (bias if (bias.dtype == torch.float32 and bias.is_contiguous()) else bias.float().contiguous())
-    h_f32 = torch.empty((T, D), dtype=torch.float32, device=dev)
+    h_f32 = torch.empty((T, D), dtype=torch.float32, device=dev) if h_f32 is None else _h_f32_out(h_f32, T, D, dev)
     h_bf16 = torch.empty((T, D), dtype=torch.bfloat16, device=dev)
     lib = library(dev)
     stream = torch.cuda.current_stream(dev).cuda_stream

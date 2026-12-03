@@ -48,6 +48,10 @@ def _param(*shape):
 class InklingLayer(nn.Module):
     """One physical decoder layer (weights shared by its visits)."""
 
+    # dense MoE compensators (vllm_gguf_plugin/inkling/comp.py): set on the instance by the loader for a GGUF that
+    # carries them (kaillm.inkling.comp.version); None = the forward below is the one without them
+    comp = None
+
     def __init__(self, config, layer: int, quant_config, prefix: str):
         super().__init__()
         c = config
@@ -326,22 +330,28 @@ class InklingLayer(nn.Module):
             prune_ratio = 0.0
             k_min = k_eff
         custom_route = (k_eff != self.experts.k or prune_ratio > 0.0)
+        # hn: the float32 ffn_norm output, the compensators' input (the fused routes write it into hn when given)
         if (not custom_route and h.is_cuda and 1 <= T <= 24 and D == 2304 and dt == torch.bfloat16
                 and self.router.shape[0] == 128 and self.experts.k == 8
                 and not chima_verifier.active() and os.getenv("KAILLM_INKLING_CUDA_ROUTE", "1") != "0"):
+            hn = None if self.comp is None else torch.empty(T, D, dtype=torch.float32, device=h.device)
             h_dt, ids, w = glue_cuda.rms_pair_route(h, self.ffn_norm, self.eps, self.router, self.router_bias,
-                                                    self.experts.w_scale)
+                                                    self.experts.w_scale, h_f32=hn)
         elif (not custom_route and h.is_cuda and T > 24 and D == 2304 and dt == torch.bfloat16
                 and self.router.shape[0] == 128 and self.experts.k == 8
                 and not chima_verifier.active() and os.getenv("KAILLM_INKLING_PREFILL_GLUE", "1") != "0"
                 and os.getenv("KAILLM_INKLING_CUDA_ROUTE", "1") != "0"):
+            hn = None if self.comp is None else torch.empty(T, D, dtype=torch.float32, device=h.device)
             h_dt, ids, w = glue_cuda.rms_pair_route_prefill(h, self.ffn_norm, self.eps, self.router,
-                                                            self.router_bias, self.experts.w_scale)
+                                                            self.router_bias, self.experts.w_scale, h_f32=hn)
         else:
             h, h_dt = chima_verifier.ffn_pair(G.rms_pair, h, self.ffn_norm, self.eps, dt)
             ids, w = G.route(h, self.router, self.router_bias, k_eff, self.experts.w_scale,
                              prune_ratio=prune_ratio, k_min=k_min)
+            hn = h
         y = self.experts(h_dt, ids, w, pass_index, f32)
+        if self.comp is not None:            # y += B silu(A h) + PB_p (PA_p h): float32, before ffn_post_conv
+            y = self.comp(y, hn, pass_index)
         if conv_info is not None and os.getenv("KAILLM_INKLING_FUSED_CONV_ADD", "1") != "0":
             st_conv, sidx_conv = conv_info
             return decode_fused.conv_add_2304(y, self.ffn_post_conv, st_conv, sidx_conv, 2 * self.kvd + D, ffn_inp)
@@ -425,6 +435,8 @@ class InklingLayer(nn.Module):
         h, h_dt = chima_verifier.ffn_pair(G.rms_pair, h, self.ffn_norm, self.eps, dt)
         ids, w = G.route(h, self.router, self.router_bias, self.experts.k, self.experts.w_scale)
         y = self.experts(h_dt, ids, w, pass_index, f32)
+        if self.comp is not None:            # y += B silu(A h) + PB_p (PA_p h): float32, before ffn_post_conv
+            y = self.comp(y, h, pass_index)
         y = conv_step(conv, y, self.ffn_post_conv, 2 * self.kvd + D, None, 1, f32)
         return ffn_inp + y
 

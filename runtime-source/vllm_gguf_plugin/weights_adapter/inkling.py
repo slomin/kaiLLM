@@ -8,6 +8,7 @@ import re
 import gguf
 import numpy as np
 
+from ..inkling.comp import is_comp_tensor
 from ..qwen35_metadata import resolve_gguf_shards
 from ..weight_utils import SCALAR_GGUF_TYPES, gguf_quant_weights_iterator_multi
 from .base import BaseGGUFWeightsAdapter, GGUFLoadSpec
@@ -67,6 +68,8 @@ def inkling_name_map(names: set[str], legacy_loop=False) -> dict[str, str]:
             out[g] = base + f"ctrl_{cm.group(1)}_{cm.group(2)}"
         elif ".itq." in tail:
             continue                       # ITQ components (yaqa.manifest): loaded by inkling/itq_moe.py
+        elif is_comp_tensor(g):
+            continue                       # dense MoE compensators: loaded (and validated) by inkling/comp.py
         else:
             raise ValueError(f"Unmapped Inkling GGUF tensor: {g}")
     return out

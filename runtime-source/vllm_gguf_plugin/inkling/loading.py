@@ -47,6 +47,8 @@ def load_inkling_weights(model, weights) -> set[str]:
     load_itq_experts(model, device)
     from .fused_proj import fuse_inkling_projections
     fuse_inkling_projections(model, device)
+    from .comp import load_compensators
+    load_compensators(model, device)       # nothing for a file without kaillm.inkling.comp.version
     for name, m in mods.items():
         if isinstance(m, InklingExperts):
             m.finalize(device)
