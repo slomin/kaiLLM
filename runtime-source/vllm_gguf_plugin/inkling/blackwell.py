@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The one switch of Inkling 2 Mini's Blackwell kernels: CUDA MoE kernels for IQ1_S / IQ2_S / IQ3_XXS / IQ4_NL
-experts, the fast ITQ expert kernels (128B-coalesced decode, split-K GEMV, int8 prefill, fused epilogues), the fused
+"""The one switch of Inkling 2 Mini's Blackwell kernels: CUDA MoE kernels for all 21 GGML quant types,
+the fast ITQ expert kernels (128B-coalesced decode, split-K GEMV, int8 prefill, fused epilogues), the fused
 CUDA glue / attention kernels, the zero-workspace convolutions and the lighter profile run.
 
 KAILLM_INKLING_BLACKWELL_FAST:
-  auto (default)  on for compute capability 12.0 only (RTX 5090, RTX PRO 6000); every other GPU runs main's paths;
-  1               on for every GPU the native builds support (sm_86 / sm_120 / sm_121; validated on sm_120 only);
+  auto (default)  on for Ampere sm_86 (RTX 3080 / 3090 / 3060) and Blackwell sm_120 (RTX 5090 / 5080 / PRO 6000)
+                  and sm_121 (DGX Spark GB10); every other GPU runs main's paths;
+  1               on for every GPU the native builds support (sm_86 / sm_120 / sm_121);
   0               off everywhere.
 The per-path switches (KAILLM_INKLING_FUSED_MIX, KAILLM_INKLING_FAST_IQ_MOE, ...) still turn one path off while this
 switch is on.  Code that checks enabled() takes main's code when it returns False.
@@ -25,6 +26,7 @@ import torch
 
 ENV = "KAILLM_INKLING_BLACKWELL_FAST"
 TARGET = (12, 0)
+TARGETS = frozenset(((8, 6), (12, 0), (12, 1)))
 # row-stable DSpark verifier modes (inkling/chima_verifier.py, inkling/spark_verify_router.py, glue.py, inkling2_loop.py,
 # triton_attention.py): any of them set to "1" keeps main's arithmetic everywhere
 VERIFIER_ENVS = (
@@ -44,6 +46,81 @@ def _capability(index: int):
         return None
 
 
+@lru_cache(maxsize=None)
+def _device_props(index: int):
+    try:
+        p = torch.cuda.get_device_properties(index)
+        return (
+            int(getattr(p, "multi_processor_count", 0)),
+            int(getattr(p, "L2_cache_size", 0)),
+            int(getattr(p, "total_memory", 0)),
+        )
+    except Exception:
+        return (0, 0, 0)
+
+
+def _device_index(t) -> int | None:
+    device = getattr(t, "device", t)
+    if getattr(device, "type", None) != "cuda":
+        return None
+    index = getattr(device, "index", None)
+    if index is None:
+        try:
+            index = torch.cuda.current_device()
+        except Exception:
+            return None
+    return int(index)
+
+
+def sm_count(t) -> int:
+    idx = _device_index(t)
+    return 0 if idx is None else _device_props(idx)[0]
+
+
+def l2_cache_bytes(t) -> int:
+    idx = _device_index(t)
+    return 0 if idx is None else _device_props(idx)[1]
+
+
+def total_memory_bytes(t) -> int:
+    idx = _device_index(t)
+    return 0 if idx is None else _device_props(idx)[2]
+
+
+def is_ampere(t) -> bool:
+    """True on Ampere sm_86 GPUs (e.g. RTX 3080: 68 SMs, 5 MiB L2, 760 GB/s GDDR6X, 10 GiB VRAM)."""
+    idx = _device_index(t)
+    if idx is None:
+        return False
+    cap = _capability(idx)
+    return cap == (8, 6)
+
+
+def is_gb10(t) -> bool:
+    """True on DGX Spark / GB10 (sm_121: 48 SMs, 24 MiB L2, ~273 GB/s unified memory)."""
+    idx = _device_index(t)
+    if idx is None:
+        return False
+    cap = _capability(idx)
+    return cap == (12, 1)
+
+
+def trust_me_bro_level() -> int:
+    """Return active --trust-me-bro approximation level: 0 (exact), 1 (balanced), 2 (aggressive), 3 (wild)."""
+    raw = os.environ.get("KAILLM_TRUST_ME_BRO", "0").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return 0
+    if raw in ("true", "yes", "on"):
+        return 1
+    try:
+        val = int(raw)
+    except ValueError:
+        return 0
+    if val <= 0:
+        return 0
+    return min(val, 3)
+
+
 def verifier_rows() -> bool:
     """A row-stable DSpark verifier mode is enabled for this process."""
     return any(os.environ.get(name) == "1" for name in VERIFIER_ENVS)
@@ -51,22 +128,16 @@ def verifier_rows() -> bool:
 
 def enabled(t) -> bool:
     """True when the Blackwell paths run for a tensor (or torch.device) t."""
-    device = getattr(t, "device", t)
-    if getattr(device, "type", None) != "cuda":
+    idx = _device_index(t)
+    if idx is None:
         return False
     mode = os.environ.get(ENV, "auto").strip().lower()
     if mode == "0" or verifier_rows():
         return False
-    index = getattr(device, "index", None)
-    if index is None:
-        try:
-            index = torch.cuda.current_device()
-        except Exception:
-            return False
-    capability = _capability(int(index))
+    capability = _capability(idx)
     if capability is None:
         return False
     if mode == "1":
         from ..native.cuda_architecture import SUPPORTED
         return capability in SUPPORTED
-    return capability == TARGET
+    return capability in TARGETS

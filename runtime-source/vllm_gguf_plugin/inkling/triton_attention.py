@@ -1134,16 +1134,47 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
             quest_kmin.stride(0), quest_kmin.stride(1),
             HKV=Hkv, D=D, PAGE=16, num_warps=4)
 
-    quest_budget_cfg = int(os.environ.get("KAILLM_QUEST_BUDGET", "256"))
-    if (not (use_quest and bt.shape[1] > quest_budget_cfg)
-            and blackwell.enabled(q) and decode and width == 1
-            and H == 24 and Hkv == 8 and D == 128 and extent == 1024
-            and cache.dtype == torch.bfloat16 and cache.shape[2] == 16
-            and not getattr(md, "one_pass_decode", False) and not chima_verifier.active()
-            and os.getenv("KAILLM_INKLING_CUDA_ATTN_DECODE", "1") != "0"):
-        # Blackwell G=3 FlashDecoding CUDA kernel (FP32 queries, relative bias computed in the kernel)
-        from .attn_cuda import flash_decode_g3
-        return flash_decode_g3(q, rel, sink, bias, cache, md, float(scale), window, extent)
+    tmb_level = blackwell.trust_me_bro_level()
+    default_q_budget = "64" if tmb_level >= 3 else ("112" if tmb_level >= 2 else "256")
+    default_q_sink = "4" if tmb_level >= 2 else "8"
+    default_q_local = "16" if tmb_level >= 3 else ("32" if tmb_level >= 2 else "64")
+    quest_budget_cfg = int(os.environ.get("KAILLM_QUEST_BUDGET", default_q_budget))
+    quest_sink_cfg = int(os.environ.get("KAILLM_QUEST_SINK_PAGES", default_q_sink))
+    quest_local_cfg = int(os.environ.get("KAILLM_QUEST_LOCAL_PAGES", default_q_local))
+    cuda_g3_ok = (
+        blackwell.enabled(q) and H == 24 and Hkv == 8 and D == 128 and extent == 1024
+        and cache.dtype == torch.bfloat16 and cache.shape[2] == 16
+        and not getattr(md, "one_pass_decode", False) and not chima_verifier.active()
+        and fast_ok
+    )
+    if cuda_g3_ok and decode and width == 1 and os.getenv("KAILLM_INKLING_CUDA_ATTN_DECODE", "1") != "0":
+        from .attn_cuda import flash_decode_g3, flash_quest_decode_g3, quest_score_g3
+        if use_quest and bt.shape[1] > quest_budget_cfg and os.getenv("KAILLM_INKLING_CUDA_QUEST", "1") != "0":
+            requests = md.tiles.shape[0]
+            budget = min(quest_budget_cfg, bt.shape[1])
+            scores = quest_score_g3(q, quest_kmin, quest_kmax, md, requests, 1, quest_sink_cfg, quest_local_cfg)
+            sel_pages = torch.topk(scores, k=budget, dim=-1, sorted=False).indices.to(torch.int32)
+            return flash_quest_decode_g3(q, rel, sink, bias, cache, sel_pages, md, float(scale), extent, budget)
+        if not (use_quest and bt.shape[1] > quest_budget_cfg):
+            return flash_decode_g3(q, rel, sink, bias, cache, md, float(scale), window, extent)
+    if (cuda_g3_ok and not blackwell.is_gb10(q.device)
+            and serial_attention and SPLITS > 1 and 2 <= width <= 8 and md.max_query_len <= 8
+            and os.getenv("KAILLM_INKLING_CUDA_ATTN_VERIFY", "1") != "0"):
+        from .attn_cuda import flash_verify_g3, quest_score_g3
+        if use_quest and bt.shape[1] > quest_budget_cfg and os.getenv("KAILLM_INKLING_CUDA_QUEST", "1") != "0":
+            if md.num_reqs <= 2:
+                requests = md.num_reqs
+                budget = min(quest_budget_cfg, bt.shape[1])
+                scores = quest_score_g3(q, quest_kmin, quest_kmax, md, requests, width, quest_sink_cfg, quest_local_cfg)
+                sel_pages = torch.topk(scores, k=budget, dim=-1, sorted=False).indices.to(torch.int32)
+                return flash_verify_g3(q, rel, sink, bias, cache, md, float(scale), window, extent,
+                                       width, sel_pages=sel_pages, budget=budget)
+        elif not (use_quest and bt.shape[1] > quest_budget_cfg):
+            # Roofline-optimal dispatch: CUDA G=3 Page-in-SMEM wins 1.75-1.87x on SWA (22/28 layers) & short ctx;
+            # Triton BF16 Tensor Cores win on long full-attention verify (86% of peak GDDR7 BW at 57k).
+            max_seq = int(getattr(md, "max_seq_len", 0) or 0)
+            if win_i > 0 or (0 < max_seq <= 1536):
+                return flash_verify_g3(q, rel, sink, bias, cache, md, float(scale), window, extent, width)
 
     qdt = torch.bfloat16 if fp8 and not FP8_QUERIES else (torch.float8_e4m3fn if fp8 else cache.dtype)
     q = q.contiguous()
@@ -1159,8 +1190,8 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
             sink_c = sink if sink.stride(-1) == 1 else sink.contiguous()
             if use_quest and bt.shape[1] > quest_budget_cfg:
                 budget = min(quest_budget_cfg, bt.shape[1])
-                sink_p = int(os.environ.get("KAILLM_QUEST_SINK_PAGES", "8"))
-                local_p = int(os.environ.get("KAILLM_QUEST_LOCAL_PAGES", "64"))
+                sink_p = quest_sink_cfg
+                local_p = quest_local_cfg
                 scores = torch.empty((requests, Hkv, bt.shape[1]), dtype=torch.float32, device=q.device)
                 score_s = 16 if requests <= 2 else (8 if requests <= 8 else 4)
                 _quest_score_pages_kernel[(requests, Hkv, score_s)](
@@ -1213,8 +1244,8 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
             sink_c = sink if sink.stride(-1) == 1 else sink.contiguous()
             if use_quest and bt.shape[1] > quest_budget_cfg:
                 budget = min(quest_budget_cfg, bt.shape[1])
-                sink_p = int(os.environ.get("KAILLM_QUEST_SINK_PAGES", "8"))
-                local_p = int(os.environ.get("KAILLM_QUEST_LOCAL_PAGES", "64"))
+                sink_p = quest_sink_cfg
+                local_p = quest_local_cfg
                 scores = torch.empty((requests, Hkv, bt.shape[1]), dtype=torch.float32, device=q.device)
                 score_s = 16 if requests <= 2 else (8 if requests <= 8 else 4)
                 _quest_score_verify_pages_kernel[(requests, Hkv, score_s)](
@@ -1239,10 +1270,14 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                     H=H, D=D, S=S, WIDTH=width, num_warps=4)
                 return out
+            gb10 = blackwell.is_gb10(q.device)
             if win_i > 0:
+                S = 16 if requests <= 2 else 8
+            elif gb10:
                 S = 16 if requests <= 2 else 8
             else:
                 S = 32 if requests <= 2 else 16
+            nw_v = 8 if (gb10 and win_i == 0) else 4
             bn_v = 128 if (bm_v == 16 and win_i == 0 and requests <= 2) else 64
             ml = torch.empty(T, H, S, 2, dtype=torch.float32, device=q.device)
             acc = torch.empty(T, H, S, D, dtype=torch.float32, device=q.device)
@@ -1252,7 +1287,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                 cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
                 float(scale) * LOG2E, win_i, int(extent),
                 H=H, G=G, D=D, PAGE=cache.shape[2], S=S, WIDTH=width, BLOCK_M=bm_v, BLOCK_N=bn_v,
-                num_warps=4, num_stages=2)
+                num_warps=nw_v, num_stages=2)
             _verify_fused_exp2_reduce[(requests * width, H)](
                 ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                 H=H, D=D, S=S, WIDTH=width, num_warps=4)
@@ -1290,7 +1325,8 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
         bias_h_l2 = _cached_bias_h_log2(bias)
         sink_c = sink if sink.stride(-1) == 1 else sink.contiguous()
         bytes_per_kv_head = max(1, T * G * extent * 2)
-        bias_budget = PREFILL_BIAS_BYTES_FP16 if torch.cuda.get_device_properties(q.device).total_memory >= 24 * (1024 ** 3) else (32 << 20)
+        total_mem = blackwell.total_memory_bytes(q.device) or torch.cuda.get_device_properties(q.device).total_memory
+        bias_budget = PREFILL_BIAS_BYTES_FP16 if total_mem >= 24 * (1024 ** 3) else ((16 << 20) if total_mem <= 12 * (1024 ** 3) else (32 << 20))
         group = min(Hkv, max(1, bias_budget // bytes_per_kv_head))
         use_contig = (getattr(md, "all_zero_ctx", False) and k_contig is not None and v_contig is not None
                       and k_contig.dtype == q.dtype and v_contig.dtype == q.dtype)

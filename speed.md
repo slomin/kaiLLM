@@ -4,11 +4,47 @@ Prefill and decode are aggregate tokens/s across the batch. Historical compariso
 
 [Prose source (Moby-Dick)](https://raw.githubusercontent.com/GITenberg/Moby-Dick--Or-The-Whale_2701/bdf1948e6cd00963730971e5624e764a35f238c3/2701-0.txt) · [Code source (CPython)](https://raw.githubusercontent.com/python/cpython/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Lib/ast.py) · [Benchmark code](benchmarks/long_context/) · [Checkpoints](#checkpoint-files) · [Timing data](benchmarks/long_context/results.jsonl) · [Availability](#availability)
 
-[1 × RTX 3060](#gpu-3060-1) · [1 × RTX 3090](#gpu-3090-1) · [4 × RTX 3090](#gpu-3090-4) · [1 × RTX 5070 Ti](#gpu-5070-ti-1) · [1 × RTX 5080](#gpu-5080-1) · [4 × RTX 5080](#gpu-5080-4) · [1 × RTX 5090](#gpu-5090-1) · [2 × RTX 5090](#gpu-5090-2) · [1 × RTX PRO 6000](#gpu-pro-6000-1) · [1 × DGX Spark](#gpu-dgx-spark-1)
+[1 × RTX 3050](#gpu-3050-1) · [1 × RTX 3060](#gpu-3060-1) · [1 × RTX 3080](#gpu-3080-1) · [1 × RTX 3090](#gpu-3090-1) · [4 × RTX 3090](#gpu-3090-4) · [1 × RTX 5070 Ti](#gpu-5070-ti-1) · [1 × RTX 5080](#gpu-5080-1) · [4 × RTX 5080](#gpu-5080-4) · [1 × RTX 5090](#gpu-5090-1) · [2 × RTX 5090](#gpu-5090-2) · [1 × RTX PRO 6000](#gpu-pro-6000-1) · [1 × DGX Spark](#gpu-dgx-spark-1)
 
 Red marks a kaiLLM rate when llama.cpp was more than 10% faster on the matched workload (**not optimized**). A dash indicates a missing measurement. † marks output that differed from a plain run on the same engine with the same sampler.
 
 **Archived greedy** selects the highest-probability token at each step (temperature 0). **Model-recommended** samples using the model publisher’s settings. Sampling can change the generated text and can affect draft acceptance and decode speed.
+
+<a id="gpu-3050-1"></a>
+
+## 1 × RTX 3050
+
+<a id="gpu-3050-1-model-inkling"></a>
+
+### Inkling 2 Mini
+
+#### Exact decoding with CPU-RAM expert offloading (December 3)
+
+Strictly **exact decoding only** (no `--trust-me-bro`) with an **exact BF16 KV cache** on a 6 GB RTX 3050 (5.69 GiB usable VRAM, PCIe x4 ~2.83 GB/s, 30 GiB DDR4 host RAM). On stock `main` (`1b8e1f3`), **0 of 5** checkpoints booted (all OOM, including `--cpu-fit 8k`). Automatic Looped-First CPU-RAM expert offloading (`inkling/expert_offload.py`), untied pinned-host `embed_tokens` (`KAILLM_HOST_EMBEDDING=1`), the persistent AVX2+FMA+F16C CUDA-Graph HostNode engine with 30 ms adaptive spin-then-sleep (`inkling_offload_cuda.cu`), and fused double-buffered async PCIe DMA prefill unlock all six checkpoints—including 16 GB `UD-Q4_K_M`—and up to 57,344-token BF16 context with zero OOMs and zero KV queuing.
+
+**Track 1 exact — 8,192-token prompts (Prose / Coding, aggregate tok/s, exact BF16 KV)**
+
+| Checkpoint (Disk Size) | Settings | Prefill (P / C) | 8k B1 Sampled (P / C) | 8k B1 Greedy (P / C) | 8k B4¹ (P / C) | 32k / 57k B1 (P / C) | VRAM Visits / Peak |
+|---|---|---:|---:|---:|---:|---:|---|
+| [kaiPTQ `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (6.1 GB) | `mbt=1024`, max-dec | 408.3 / 406.9 | **17.63 / 19.56** | **17.63 / 19.59** | **15.11 / 16.06** | 32k: **9.54 / 9.98**<br>57k: **8.19 / 9.25** | 75.0% (36/48) · 5,727 MiB |
+| kaiPTQ `Q2_K_XXS` (6.1 GB) | `mbt=2048`, max-pf | **463.9 / 457.6** | 15.26 / 16.88 | 15.24 / 16.90 | — | — | 67.8% (32.5/48) · 5,793 MiB |
+| [Dondon `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (6.1 GB) | `mbt=1024`, max-dec | 283.7 / 275.6 | **14.17 / 13.10** | **14.20 / 13.30** | **8.59 / 8.31** | 32k: **5.84 / 6.41** | 75.5% (36.2/48) · 5,443 MiB |
+| Dondon `Q2_K_XXS` (6.1 GB) | `mbt=2048`, max-pf | **330.4 / 323.9** | 11.95 / 12.02 | 11.96 / 11.95 | — | — | 68.4% (32.8/48) · 5,647 MiB |
+| [kaiPTQ `Q2_K_XS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (7.5 GB) | `mbt=2048` | **356.7 / 354.6** | 8.30 / 8.74 | 8.37 / 8.69 | — | — | 60.0% (28.8/48) · 5,775 MiB |
+| [Unsloth `UD-IQ1_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (7.5 GB) | `mbt=2048` | **307.5 / 299.7** | 8.07 / 8.17 | 9.12 / 8.45 | — | — | 57.0% (27.4/48) · 5,751 MiB |
+| [Unsloth `UD-Q2_K_XL`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (8.6 GB) | `mbt=2048` | **291.5 / 286.4** | 7.20 / 7.19 | 7.19 / 7.73 | — | — | 50.4% (24.2/48) · 5,735 MiB |
+| [Unsloth `UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (15.8 GB) | `mbt=2048` | **198.1 / 197.3** | 6.43 / 6.24 | **7.75 / 7.74** | **8.97 / 10.25** | 32k: **6.67 / 4.36** | 25.8% (12.4/48) · 5,701 MiB |
+
+¹ Zero-queuing B=4 + 32k runs allocate `50,890` exact BF16 KV tokens (`Running: 4, Waiting: 0`, peak KV `85.9%–87.3%`). The 57k run allocates `63,182` exact BF16 KV tokens (`max_kv = 78.4%`, peak `5,655 MiB`). Strategy ablation on 15.8 GB `UD-Q4_K_M` (8k B1 decode): zero-copy PCIe `0.96` → DMA+LRU `1.78` → CPU sequential `4.69` → CPU Looped-First `5.92` → final adaptive-spin v3 `7.75 tok/s` (**8.07×** over zero-copy).
+
+**Track 3 lossless `--dspark --spec-tokens 5` (8,192-token prompts, exact BF16 KV)**
+
+| Checkpoint | Prefill (P / C) | Prose B1 s / g (`ml`) | Code B1 s / g (`ml`) | Peak VRAM |
+|---|---:|---:|---:|---:|
+| kaiPTQ `Q2_K_XXS` + `--dspark K=5` | 304.6 / 306.4 | 5.59 (`1.59`) / 6.34 (`1.80`) | 13.44 (`3.53`) / **19.12** (`5.08`) | 5,745 MiB |
+| Dondon `Q2_K_XXS` + `--dspark K=5` | 252.8 / 246.3 | 3.01 (`1.68`) / 3.52 (`1.90`) | 8.40 (`4.57`) / 9.06 (`4.92`) | 5,475 MiB |
+
+**Exactness & quality (16,376 pos/domain `8×2k` exact PPL):** `kaiPTQ Q2_K_XXS` `7.34534 / 2.06498` (`+0.065% / +0.088%` vs RTX 3080 stock), `Dondon Q2_K_XXS` `7.82166 / 2.10052` (`-0.035% / -0.057%`), and 15.8 GB `UD-Q4_K_M` `6.99177 / 1.98955` (`+0.025% / +0.073%` vs RTX 5090 stock). Both `kaiPTQ Q2_K_XXS` and `UD-Q4_K_M` passed `0/8` loops (`uniq4_ratio = 0.944–1.000`, `max16_rep <= 2`) and `2/2` greedy Python AST.
 
 <a id="gpu-3060-1"></a>
 
@@ -51,6 +87,43 @@ The RTX 3060 runs use 512- and 2,048-token prompts from held-out text for prefil
 | Decode, batch 8 | 124 | Unsupported GGUF | BF16 KV |
 
 The 76,000-token cell and the Chimachima rows were measured on the same code before it reached main.
+
+<a id="gpu-3080-1"></a>
+
+## 1 × RTX 3080
+
+<a id="gpu-3080-1-model-inkling"></a>
+
+### Inkling 2 Mini
+
+#### Ampere `sm_86` exact kernels (December 3)
+
+Strictly **exact decoding only** (no `--trust-me-bro`) with an **exact BF16 KV cache** on a 10 GB RTX 3080 (`sm_86`, 9.64 GiB usable GDDR6X, 68 SMs, 5 MiB L2). Enabling `sm_86` fast kernels (`attn_cuda.py`, `iq_cuda.py`, `itq_moe.py`), 85 MiB L2/VRAM-chunked prefill workspaces (`bf16` ITQ prefill), `params.clear()` VRAM recovery, and `KAILLM_HOST_EMBEDDING=1` keeps 6.1–7.5 GB checkpoints 100% GPU-resident while unlocking true concurrent 8k B=4, 57k BF16 context, 8.6 GB `UD-Q2_K_XL`, and lossless `--dspark K=5` (all OOM on stock `1b8e1f3`).
+
+**Track 1 exact — stock `1b8e1f3` vs December 3 (8,192-token & 57,344-token prompts, Prose / Coding tok/s, exact BF16 KV)**
+
+| Checkpoint (Size) | Build & Placement | Prefill (P / C) | 8k B1 (P / C) | 8k B2 / B4 (P / C) | 57k B1 (P / C) | KV Toks / Peak |
+|---|---|---:|---:|---:|---:|---:|
+| [kaiPTQ `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (6.1 GB) | Stock `1b8e1f3` (100% GPU) | 858.9 / 861.5 | 65.8 / 67.0 | OOM / queued¹ | OOM | 28,043 / 9,827 MiB |
+| **kaiPTQ `Q2_K_XXS`** (6.1 GB) | **Dec 3 exact (100% GPU + host emb)** | **1,714.8 / 1,679.3** | **100.3 / 101.9** | **B4: 210.9 / 215.0** | **82.7 / 83.8** | 60,806 / 9,779 MiB |
+| [Dondon `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (6.1 GB) | Stock `1b8e1f3` (100% GPU) | 1,427.3 / 1,394.2 | 82.0 / 82.4 | B4: 193.5 / 194.7 | 70.1 / 70.1 | 61,164 / 9,715 MiB |
+| **Dondon `Q2_K_XXS`** (6.1 GB) | **Dec 3 exact (100% GPU + host emb)** | **1,691.3 / 1,570.5** | **107.7 / 107.3** | **B4: 195.4 / 194.8** | **87.3 / 87.1** | 58,418 / 9,811 MiB |
+| [kaiPTQ `Q2_K_XS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (7.5 GB) | Dec 3 exact (100% GPU; stock OOM) | **1,998.5 / 1,977.4** | **105.3 / 106.1** | **B2: 151.0 / 153.5** | — | 23,291 / 9,857 MiB |
+| [Dondon `Q2_K_XS`](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (7.5 GB) | Dec 3 exact (100% GPU + host emb) | 1,439.7 / 1,681.9 | 101.0 / 101.0 | — | — | 13,022 / 9,655 MiB |
+| [Unsloth `UD-IQ1_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (7.5 GB) | Stock `1b8e1f3` (100% GPU) | 1,412.3 / 1,408.3 | 79.5 / 78.8 | OOM | — | 9,511 MiB |
+| **Unsloth `UD-IQ1_M`** (7.5 GB) | **Dec 3 exact (100% GPU + host emb)** | **1,566.8 / 1,497.3** | **100.9 / 100.8** | — | — | 12,295 / 9,555 MiB |
+| [Unsloth `UD-Q2_K_XL`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (8.6 GB) | Dec 3 exact (96.2% VRAM; stock OOM) | 392.9 / 432.6 | 56.8 / 66.8 | — | — | 18,027 / 9,639 MiB |
+
+¹ Stock `1b8e1f3` `kaiPTQ Q2_K_XXS` only fit `28,043` BF16 KV tokens (`< 33,792` needed for 4×8k; larger KV OOM'd), queuing the 4th stream. Every December 3 run verified `Running: B, Waiting: 0` (`max_kv = 59.4%–87.0%`).
+
+**Track 3 lossless `--dspark --spec-tokens 5` (stock `1b8e1f3` OOM; exact BF16 KV)**
+
+| Checkpoint | Placement | Prefill (P / C) | Prose B1 s / g (`ml`) | Prose B2 s / g (`ml`) | Code B1 s / g (`ml`) | Code B2 s / g (`ml`) | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **kaiPTQ `Q2_K_XXS` + `--dspark K=5`** | 100% GPU (`20,878` KV) | 1,462–1,602 | 59.6 (`1.64`) / 71.6 (`1.98`) | 85.9 (`1.77`) / 106.6 (`2.15`) | **156.1** (`4.28`) / **209.0** (`5.63`) | 151.4 (`3.24`) / **261.1** (`5.19`) | 9,725 MiB |
+| kaiPTQ `Q2_K_XS` + `--dspark K=5` | 96.6% VRAM (`10,535` KV) | 1,386–1,701 | 23.5 (`1.67`) / 30.8 (`2.22`) | — | 47.3 (`3.40`) / 78.8 (`5.51`) | — | 9,773 MiB |
+
+**Exactness & quality (16,376 pos/domain `8×2k` exact PPL vs `KAILLM_INKLING_BLACKWELL_FAST=0`):** `kaiPTQ Q2_K_XXS` Prose `+0.030%` (`7.34060 → 7.34282`) / Coding `+0.094%` (`2.06316 → 2.06510`); `Dondon Q2_K_XXS` Prose `-0.020%` (`7.82441 → 7.82281`) / Coding `-0.030%` (`2.10172 → 2.10110`). At 57k context, `kaiPTQ Q2_K_XXS` achieved `2/3` code needle recall, `0/8` loops (`uniq4_ratio = 0.842–1.000`, `max16_rep <= 2`), and `2/2` greedy Python AST.
 
 <a id="gpu-3090-1"></a>
 
@@ -782,6 +855,71 @@ Lossy DSpark rows enable `KAILLM_T2_LOSSY_SPEC=1`, which changes the target dist
 
 ### Inkling 2 Mini
 
+<a id="gpu-5090-1-inkling-dec3"></a>
+
+#### Multi-GPU exact, 3-level `--trust-me-bro`, and DSpark kernels (December 3)
+
+Prose and Coding at `--max-model-len 73728` with an **exact BF16 KV cache** across every track and `--trust-me-bro` level (`1`, `2`, `3`). Decode rates are aggregate tokens/s across the batch (256 output tokens for 8k and 57k cells; 65,536 output tokens for the full-generation table).
+
+**Track 1 exact & Track 2 (`--trust-me-bro 1|2|3`) — 8,192-token & 57,344-token prompts (Prose / Coding tok/s)**
+
+| Checkpoint | Mode | Prefill (P / C) | 8k B1 (P / C) | 8k B4 (P / C) | 8k B8 / B16 (P / C) | 8k B32¹ (P / C) | 57k B1 (P / C) | 57k B4 (P / C) | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [kaiPTQ `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) | Stock `1b8e1f3` exact | 12,874 / 12,626 | 173.2 / 174.3 | 414.0 / 424.0 | B16: 771.0 / 790.5 | 962.3 / 989.9 | 150.3 / 151.8 | 312.4 / 317.6 | 28,744 MiB |
+| **kaiPTQ `Q2_K_XXS`** | **Dec 3 exact** | **13,013 / 12,862** | **193.9 / 196.2** | **460.7 / 468.2** | **B16: 846.6 / 873.8** | **1,047.8 / 1,079.6** | **166.1 / 167.5** | **337.1 / 340.9** | 28,784 MiB |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro 1` | 14,001 / 13,999 | 209.6 / 211.3 | 479.8 / 492.0 | B16: 873.8 / 899.7 | 1,124.2 / 1,155.9 | 210.3 / 211.9 | 491.5 / 496.8 | 29,654 MiB |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro 2` | 14,556 / 14,326 | 218.4 / 219.9 | 546.8 / 559.9 | B16: 1,087.0 / 1,118.2 | 1,433.7 / 1,479.9 | 219.6 / 220.8 | 556.3 / 562.8 | 29,336 MiB |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro 3` | 14,820 / 14,777 | 226.4 / 227.4 | 592.5 / 602.3 | B16: 1,198.5 / 1,237.9 | **1,605.5 / 1,658.8** | 227.8 / 229.0 | **601.3 / 601.4** | 29,262 MiB |
+| [kaiPTQ `Q2_K_XS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) | Dec 3 exact | 13,070 / 12,939 | 197.7 / 201.2 | 462.0 / 470.7 | B16: 800.8 / 813.4 | 975.0 / 997.8 | 169.8 / 169.5 | 339.1 / 341.7 | 28,878 MiB |
+| [kaiPTQ `Q3_K_M`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (12 GB) | Dec 3 exact | 12,038 / 11,946 | 190.6 / 191.2 | 412.7 / 417.2 | B16: 694.6 / 698.4 | —¹ | 162.9 / 163.6 | 313.0 / 315.2 | 29,520 MiB |
+| [Dondon `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) | Stock `1b8e1f3` exact | 9,837 / 9,666 | 222.7 / 221.2 | 438.1 / 435.5 | B16: 689.2 / 686.3 | 890.9 / 888.2 | 186.3 / 186.5 | 326.7 / 327.9 | 28,096 MiB |
+| **Dondon `Q2_K_XXS`** | **Dec 3 exact** | 9,741 / 9,698 | **222.8 / 221.9** | 438.0 / 436.7 | B16: 691.1 / 690.6 | **891.9 / 888.4** | 186.2 / 186.3 | 327.0 / 327.0 | 28,102 MiB |
+| Dondon `Q2_K_XXS` | `--trust-me-bro 1` | 14,002 / 14,004 | 231.2 / 230.0 | 442.5 / 441.0 | B16: 703.9 / 700.2 | 939.3 / 931.0 | 227.9 / 230.7 | 456.1 / 453.7 | 28,832 MiB |
+| Dondon `Q2_K_XXS` | `--trust-me-bro 2` | 15,035 / 14,764 | 257.3 / 255.8 | 557.0 / 555.0 | B16: 937.4 / 929.4 | 1,145.8 / 1,142.0 | 258.1 / 256.9 | 569.6 / 566.9 | 29,028 MiB |
+| Dondon `Q2_K_XXS` | `--trust-me-bro 3` | 15,454 / 15,416 | **262.8 / 261.2** | 617.7 / 615.2 | B16: 1,071.7 / 1,062.4 | 1,312.2 / 1,306.6 | **263.6 / 261.9** | **629.1 / 625.7** | 29,002 MiB |
+| [Unsloth `UD-IQ1_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) | Dec 3 exact | 9,800 / 9,672 | 208.6 / 207.7 | 418.1 / 417.5 | B16: 683.7 / 680.0 | 860.5 / 854.0 | 176.6 / 176.0 | 316.0 / 316.2 | 28,642 MiB |
+| [Unsloth `UD-Q2_K_XL`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) | Dec 3 exact | 9,715 / 9,642 | 211.4 / 210.7 | 415.4 / 413.0 | B16: 663.6 / 658.6 | 831.8 / 825.9 | 178.8 / 178.1 | 314.6 / 314.2 | 28,558 MiB |
+| [Unsloth `UD-Q3_K_XL`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (13 GB) | Dec 3 exact | 9,697 / 9,598 | 201.3 / 200.4 | 381.7 / 379.5 | B16: 612.6 / 599.9 | —¹ | 170.9 / 169.1 | 295.9 / 295.8 | 29,542 MiB |
+| [Unsloth `UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (16 GB) | Dec 3 exact | 9,668 / 9,611 | 196.9 / 194.7 | 375.4 / 372.2 | B16: 611.0 / 596.4 | —¹ | 166.4 / 166.1 | 292.2 / 292.1 | 30,078 MiB |
+| Unsloth `UD-Q4_K_M` (16 GB) | `--trust-me-bro 1` | 13,734 / 13,636 | 209.6 / 209.3 | 383.8 / 381.5 | B16: 621.7 / 606.5 | —¹ | 210.7 / 209.7 | 396.9 / 391.2 | 31,352 MiB |
+| Unsloth `UD-Q4_K_M` (16 GB) | `--trust-me-bro 2` | 14,743 / 14,383 | 239.0 / 238.8 | 482.7 / 478.2 | B16: 802.5 / 786.3 | —¹ | 241.0 / 235.9 | 494.9 / 492.1 | 31,160 MiB |
+| Unsloth `UD-Q4_K_M` (16 GB) | `--trust-me-bro 3` | 15,135 / 15,053 | 246.7 / 245.4 | 540.2 / 534.9 | B16: 904.1 / 894.4 | —¹ | 248.3 / 246.9 | 552.3 / 548.0 | 31,384 MiB |
+| [Unsloth `UD-Q8_K_XL`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (22 GB) | Dec 3 exact | 9,593 / 9,514 | 162.6 / 162.1 | 340.9 / 337.1 | **B8: 446.5 / 439.5** | —¹ | 142.6 / 140.8 | — | 30,368 MiB |
+
+¹ On 32 GB RTX 5090, 32 concurrent 8k sequences require ≥ 15.5 GiB exact BF16 KV cache (fits checkpoints ≤ 8.6 GB). For 12–16 GB checkpoints (`Q3_K_M`, `UD-Q3_K_XL`, `UD-Q4_K_M`), maximum zero-queuing concurrency is `B16` (57k `B4` fits cleanly at `70.6%–76.3%` KV); for 22 GB `UD-Q8_K_XL`, maximum zero-queuing concurrency is `B8`.
+
+**Track 3 lossless `--dspark` & Track 2+3 anti-looping lossy spec (Prose / Coding, sampled `s` / greedy `g`)**
+
+| Checkpoint | Mode | Prefill (P / C) | Prose B1 s / g | Prose B4 s / g | Prose 57k s / g | Code B1 s / g | Code B4 s / g | Code 57k s / g | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| kaiPTQ `Q2_K_XS` | Stock `1b8e1f3` `--dspark K=5` | 12,748 / 12,701 | 134.9 / 164.1 | 278.6 / 359.1 | 130.0 / 157.6 | 329.8 / 419.5 | 493.5 / 628.6 | 288.9 / 286.6 | 28,676 MiB |
+| **kaiPTQ `Q2_K_XS`** | **Dec 3 lossless `--dspark K=5`** | 12,951 / 12,844 | 134.1 / 157.4 | 286.8 / 370.7 | **140.8 / 168.1** | **363.0 / 438.4** | **555.9** / 589.3 | **339.6 / 303.8** | 28,704 MiB |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro 2 --dspark K=5` | 14,300 / 14,325 | 181.3 / 177.6 | 375.1 / 355.1 | 207.6 / 176.0 | **531.1** / 446.8 | 735.5 / 611.9 | 266.3 / 284.2 | 28,060 MiB |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro 3 --dspark K=6` | 14,892 / 14,729 | **235.5** / 168.3 | **456.2** / 402.8 | 198.1 / 175.6 | 442.4 / 449.9 | **792.8** / 699.4 | **354.5** / 297.7 | 28,206 MiB |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro 3 --dspark K=7` | 14,827 / 14,770 | 197.5 / 148.2 | 404.6 / 336.8 | **210.6** / 167.5 | 516.6 / 432.2 | 735.1 / 613.5 | 338.4 / 275.1 | 28,120 MiB |
+| kaiPTQ `Q2_K_XXS` | Dec 3 lossless `--dspark K=5` | 12,694 / 12,649 | 133.9 / 153.4 | 282.5 / 415.3 | 138.5 / 204.7 | 346.6 / 421.9 | 634.9 / 736.5 | 271.2 / 307.0 | 27,542 MiB |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro 2 --dspark K=5` | 14,141 / 13,884 | 195.3 / 210.4 | 440.3 / 419.8 | 175.4 / 162.2 | 470.5 / 385.8 | **868.7** / 706.1 | 283.4 / 305.6 | 27,042 MiB |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro 3 --dspark K=6` | 14,519 / 14,477 | 227.8 / 204.3 | **460.0** / 380.4 | 209.2 / 149.2 | 401.7 / 426.1 | 865.0 / 730.1 | 323.4 / 305.6 | 26,876 MiB |
+| Dondon `Q2_K_XS` | Dec 3 lossless `--dspark K=5` | 9,662 / 9,544 | 132.6 / 153.8 | 225.3 / 290.1 | 118.0 / 199.1 | 305.2 / 384.9 | 432.8 / 544.0 | 288.9 / 261.6 | 28,142 MiB |
+| Dondon `Q2_K_XS` | `--trust-me-bro 2 --dspark K=5` | 14,586 / 14,433 | 163.9 / 149.2 | 330.5 / 294.4 | 178.3 / 149.9 | 312.9 / 296.5 | 559.5 / 421.4 | 286.2 / 254.3 | 27,462 MiB |
+| Dondon `Q2_K_XS` | `--trust-me-bro 3 --dspark K=6` | 15,295 / 15,034 | 206.9 / 146.2 | 379.6 / 321.4 | 182.3 / 163.0 | 416.1 / 278.8 | 669.1 / 527.0 | 319.5 / 280.1 | 27,516 MiB |
+| Unsloth `UD-Q4_K_M` | Stock `1b8e1f3` `--dspark K=5` | 9,519 / 9,483 | 114.9 / 167.9 | 212.6 / 241.5 | 103.4 / 171.4 | 233.7 / 337.4 | 368.5 / 515.0 | 236.0 / 221.8 | 29,768 MiB |
+| **Unsloth `UD-Q4_K_M`** | **Dec 3 lossless `--dspark K=5`** | 9,549 / 9,467 | 103.9 / 171.8 | **220.1 / 275.4** | 111.2 / 114.3 | **283.2 / 348.7** | **421.3 / 559.8** | 211.3 / **255.4** | 29,826 MiB |
+| Unsloth `UD-Q4_K_M` | `--trust-me-bro 2 --dspark K=5` | 14,246 / 14,117 | 152.1 / 131.0 | 284.5 / 260.5 | 151.1 / 149.3 | **377.4** / 314.5 | 510.0 / 418.0 | **313.2** / 235.0 | 29,354 MiB |
+| Unsloth `UD-Q4_K_M` | `--trust-me-bro 3 --dspark K=6` | 14,840 / 14,987 | 157.8 / 165.6 | 344.4 / 277.9 | 171.6 / 124.7 | 373.6 / 378.6 | **615.8** / 439.3 | 263.8 / 275.3 | 29,060 MiB |
+
+**Full 65,536-token generation (`kaiPTQ Q2_K_XS`, 4,096-token prompts, temperature 1.0, `ignore_eos`, exact BF16 KV, 0 OOM)**
+
+| Mode | Prose B1 (tok/s) | Prose `rep8_late` | Code B1 (tok/s) | Spec `mean_len` (P / C) | Peak VRAM |
+|---|---:|---:|---:|---|---:|
+| Exact default | 179.9 | 0.711 | 181.0 | — | 27,676 MiB |
+| `--trust-me-bro 1` | 211.3 | 0.000 | 211.6 | — | 28,336 MiB |
+| `--trust-me-bro 2` | 212.3 | 0.509 | 221.0 | — | 28,208 MiB |
+| `--trust-me-bro 3` | **239.6** | 0.000 | 227.4 | — | 28,244 MiB |
+| `--trust-me-bro 3 --dspark --spec-tokens 6` | 230.2 | 0.000 | **378.2** | 2.49 / 4.12 | 28,000 MiB |
+
+**Exactness & quality:** 16,376 pos/domain exact PPL vs stock `main` `sm_120`: `kaiPTQ Q2_K_XXS` Prose `+0.015%` (`7.34489 → 7.34598`) / Coding `+0.051%` (`2.06249 → 2.06355`) plus 65,528-token Prose `+0.005%` (`6.47677 → 6.47711`); `UD-Q4_K_M` Prose `+0.056%` (`6.99004 → 6.99395`) / Coding `-0.078%` (`1.98809 → 1.98655`). G3 57k exact-copy prose needle (`kaiPTQ Q2_K_XXS`): Exact `100.0%`, L1 `100.0%`, L2 `76.6%`, L3 `58.4%`. With the hard 5-gram anti-loop guard, `kaiPTQ Q2_K_XS` L3 `K=6` passed `0/8` loops (`uniq4_ratio = 0.804–0.990`), `4/4` valid Python AST, and `3/3` 57k code needle; L2 `K=5` passed `0/4` sampled loops and `4/4` valid Python AST.
+
 <a id="gpu-5090-1-inkling-dec2"></a>
 
 #### Blackwell kernels on main (December 2)
@@ -1241,6 +1379,57 @@ The merged build uses eager MoE combine. For Dondon Q2_K_S it decoded at 58.3 to
 <a id="gpu-dgx-spark-1-model-inkling"></a>
 
 ### Inkling 2 Mini
+
+<a id="gpu-dgx-spark-1-inkling-dec3"></a>
+
+#### GB10 exact, B=64 high-batch, 3-level `--trust-me-bro`, and DSpark kernels (December 3)
+
+Prose and Coding on NVIDIA GB10 (`sm_121`, 48 SMs, 24 MiB L2, ~273 GB/s unified LPDDR5X, 121 GiB RAM) with an **exact BF16 KV cache** across every track and `--trust-me-bro` level (`1`, `2`, `3`), zero OOMs, and zero KV-exhaustion queuing. All seven Track 1 checkpoints—including 22 GB `UD-Q8_K_XL`—serve 64 concurrent 8k sequences on exact BF16 KV40 (`max_run=64`, `67.6%–68.6%` KV).
+
+**Track 1 exact & Track 2 (`--trust-me-bro 1|2|3`) — 8,192-token & 57,344-token prompts (Prose / Coding tok/s)**
+
+| Checkpoint | Mode | Prefill (P / C) | 8k B1 (P / C) | 8k B4 (P / C) | 8k B16 (P / C) | 8k B32 (P / C) | 8k B64¹ (P / C) | 57k B1 (P / C) | 57k B4 (P / C) | Peak RAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| [kaiPTQ `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) | Stock `1b8e1f3` exact | 729.4 / 733.3 | 40.0 / 40.8 | 95.1 / 97.3 | — | — | — | 31.7 / 32.5 | — | — |
+| **kaiPTQ `Q2_K_XXS`** | **Dec 3 exact** | **2,295.7 / 2,289.7** | **53.7 / 54.9** | **111.2 / 111.2** | **198.3 / 201.3** | **259.3 / 260.7** | **377.2 / 380.9** | **39.5 / 40.6** | **67.8 / 68.6** | 61.7 GiB |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro 1` | 2,350.1 / 2,354.7 | 65.4 / 67.3 | 131.8 / 136.6 | 226.9 / 228.0 | 292.9 / 296.2 | 434.7 / 438.1 | 63.7 / 65.8 | 135.8 / 139.4 | 63.5 GiB |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro 2` | 2,169.5 / 2,164.6 | 74.6 / 76.6 | 161.3 / 167.3 | 281.8 / 283.5 | 370.2 / 372.6 | 550.4 / 555.4 | 72.8 / 75.5 | 164.6 / 168.8 | 63.2 GiB |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro 3` | 2,226.2 / 2,214.6 | 78.5 / 80.3 | 176.9 / 184.7 | 311.3 / 312.9 | **409.6 / 410.2** | **615.1 / 617.5** | 77.1 / 78.6 | **178.7 / 183.3** | 63.1 GiB |
+| [kaiPTQ `Q2_K_XS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) | Dec 3 exact | 2,275.6 / 2,268.1 | 54.1 / 55.5 | 105.0 / 109.8 | 189.7 / 190.1 | 248.1 / 250.3 | 363.5 / 365.8 | 39.6 / 40.5 | 66.4 / 67.1 | 62.6 GiB |
+| [Dondon `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) | Stock `1b8e1f3` exact | 166.6 / 166.3 | 18.1 / 18.1 | — | — | — | — | — | — | — |
+| **Dondon `Q2_K_XXS`** | **Dec 3 exact** | **1,794.8 / 1,782.6** | **58.2 / 58.1** | 108.7 / 107.9 | 159.5 / 156.3 | 203.2 / 198.4 | 292.5 / 290.8 | 42.2 / 42.2 | 67.1 / 67.0 | 60.6 GiB |
+| Dondon `Q2_K_XXS` | `--trust-me-bro 1` | 2,337.1 / 2,328.4 | 67.5 / 67.5 | 123.9 / 123.9 | 174.5 / 172.1 | 222.0 / 219.8 | — | 66.3 / 65.9 | 128.9 / 128.8 | 53.5 GiB |
+| Dondon `Q2_K_XXS` | `--trust-me-bro 2` | 2,200.7 / 2,184.1 | 79.8 / 79.9 | 158.7 / 158.7 | 228.1 / 223.1 | 289.7 / 282.7 | — | 78.2 / 77.6 | 162.5 / 162.4 | 53.2 GiB |
+| Dondon `Q2_K_XXS` | `--trust-me-bro 3` | 2,273.9 / 2,241.8 | **84.0 / 84.2** | 176.6 / 176.7 | 256.6 / 251.3 | 327.8 / 322.0 | — | **82.6 / 82.0** | 179.4 / 179.5 | 53.4 GiB |
+| [Unsloth `UD-IQ1_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) | Dec 3 exact | 1,784.4 / 1,782.7 | 54.1 / 54.1 | 102.8 / 102.4 | 152.8 / 148.8 | 195.1 / 192.6 | 282.0 / 280.0 | 39.5 / 40.0 | 64.9 / 64.6 | 62.2 GiB |
+| [Unsloth `UD-Q2_K_XL`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) | Dec 3 exact | 1,777.8 / 1,722.2 | 54.2 / 54.0 | 98.9 / 98.5 | 148.4 / 145.5 | 190.2 / 187.3 | 273.8 / 271.8 | 40.0 / 40.0 | 61.8 / 63.4 | 63.4 GiB |
+| [Unsloth `UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) | Stock `1b8e1f3` exact | 611.9 / 613.3 | 33.3 / 33.3 | — | — | — | — | — | — | — |
+| **Unsloth `UD-Q4_K_M`** | **Dec 3 exact** | **1,750.9 / 1,738.7** | **43.2 / 43.2** | 73.7 / 73.3 | 133.1 / 130.3 | 172.2 / 169.8 | 251.2 / 249.7 | 33.8 / 33.5 | 53.5 / 53.0 | 69.4 GiB |
+| Unsloth `UD-Q4_K_M` | `--trust-me-bro 1` | 2,244.1 / 2,233.4 | 51.1 / 51.0 | 82.8 / 82.0 | 147.0 / 143.5 | 188.8 / 185.9 | — | 50.2 / 50.5 | 88.1 / 87.8 | 62.6 GiB |
+| Unsloth `UD-Q4_K_M` | `--trust-me-bro 2` | 2,116.2 / 2,084.3 | 63.6 / 63.7 | 109.4 / 108.6 | 188.5 / 178.9 | 244.0 / 236.6 | — | 62.8 / 62.4 | 116.1 / 114.9 | 62.5 GiB |
+| Unsloth `UD-Q4_K_M` | `--trust-me-bro 3` | 2,192.0 / 2,155.1 | 68.9 / 68.7 | 122.7 / 124.0 | 212.8 / 205.6 | 276.4 / 265.0 | — | 67.9 / 68.0 | 130.7 / 130.7 | 62.3 GiB |
+| [Unsloth `UD-Q8_K_XL`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (22 GB) | Dec 3 exact | 1,727.3 / 1,717.9 | 27.9 / 27.8 | 62.0 / 60.9 | 119.5 / 115.1 | 159.7 / 156.5 | **238.8 / 235.4** | 23.5 / 23.6 | 46.7 / 46.5 | 75.2 GiB |
+
+¹ All `B64` runs reached `Running: 64, Waiting: 0` at `67.0%–68.6%` exact BF16 KV40 (`805k` KV tokens). Under the `decode_tokens=160` streaming benchmark formula, 128 prefill chunks (`mbt=4096`) overlap early decode steps before `t0 = max(first_ts)`; steady-state `Running: 64` server-log decode on `kaiPTQ Q2_K_XXS` exact is `~241–290 tok/s`.
+
+**Track 3 lossless `--dspark` & Track 2+3 anti-looping lossy spec (Prose / Coding, sampled `s` / greedy `g`)**
+
+| Checkpoint | Mode | Prefill (P / C) | Prose B1 s / g | Prose B4 s / g | Prose 57k s / g | Code B1 s / g (`ml`) | Code B4 s / g | Code 57k s / g |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| kaiPTQ `Q2_K_XS` | Stock `1b8e1f3` `--dspark K=5` | 569.4 / 568.6 | 27.9 / 31.7 | — | — | 57.6 / 78.9 | — | — |
+| **kaiPTQ `Q2_K_XS`** | **Dec 3 lossless `--dspark K=5`** | **2,271.0 / 2,259.3** | 37.5 / 37.2 | 77.8 / 97.9 | 33.3 / 40.8 | **96.7** (`4.06`) / **113.7** (`4.78`) | 147.5 / 177.2 | 87.6 / 89.6 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro 2 --dspark K=5` | 2,162.5 / 2,137.1 | 52.6 / 47.9 | 109.1 / 102.7 | 51.5 / 49.9 | 118.3 (`3.82`) / 113.1 (`3.69`) | 192.6 / 162.8 | 99.0 / 74.2 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro 3 --dspark K=6` | 2,216.3 / 2,210.1 | **60.2** / 49.0 | **135.7** / 103.4 | **66.4** / 49.3 | **187.7** (`6.16`) / 142.3 (`4.66`) | **215.9** / 179.7 | **117.9** / 84.1 |
+| Unsloth `UD-Q4_K_M` | Dec 3 lossless `--dspark K=5` | 1,698.9 / 1,697.6 | 24.1 / 25.7 | 52.3 / 62.1 | 26.2 / 24.9 | 62.5 (`4.43`) / 67.2 (`4.66`) | 86.5 / 123.0 | 49.0 / 57.9 |
+| Unsloth `UD-Q4_K_M` | `--trust-me-bro 2 --dspark K=5` | 2,090.5 / 2,060.3 | 37.9 / 36.3 | 78.2 / 73.7 | 34.5 / 31.0 | 81.7 (`4.00`) / 83.2 (`4.06`) | 139.4 / 107.1 | 75.1 / 60.2 |
+| Unsloth `UD-Q4_K_M` | `--trust-me-bro 3 --dspark K=6` | 2,178.4 / 2,151.2 | 43.1 / 34.7 | 83.2 / 73.8 | 42.7 / 33.4 | 89.3 (`4.33`) / 81.5 (`3.92`) | 149.5 / 117.4 | 79.1 / 68.4 |
+
+**Full 65,536-token generation, exactness & quality (exact BF16 KV32, 0 OOM):**
+- Full 65,536-token prose (`4,096`-tok prompt, temperature 1.0, `ignore_eos`): `kaiPTQ Q2_K_XXS` Exact **`45.4 tok/s`** (`65,820` tok, `rep8_late=0.0`); `kaiPTQ Q2_K_XS` `--trust-me-bro 3 --dspark K=6` **`61.4 tok/s`** (`66,483` tok, `ml=2.13`, `rep8_late=0.0`).
+- 16,376 pos/domain exact PPL vs stock `main`: `kaiPTQ Q2_K_XXS` Prose `+0.094%` (`7.34248 → 7.34937`) / Coding `-0.005%` (`2.06415 → 2.06404`); `UD-Q4_K_M` vs stock `sm_121` Prose `-0.062%` (`6.99686 → 6.99252`) / Coding `+0.005%` (`1.98796 → 1.98805`) (vs `BLACKWELL_FAST=0` `+0.014% / +0.035%`).
+- Quality evals (`8×` configs across Exact, L1, L2, L3, L2 `K=5`, L3 `K=6`): `0/4` sampled loops on every config (`uniq4_ratio = 0.818–1.000`, `max16_rep <= 2`); L2 `K=5` `2/2` sampled AST & `2/3` 57k code needle; L3 `K=6` `2/2` greedy AST & `3/3` 57k code needle.
+
+**Earlier checkpoint and engine comparisons**
 
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS)
 

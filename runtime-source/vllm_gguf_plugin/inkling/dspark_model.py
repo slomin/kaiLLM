@@ -22,7 +22,10 @@ class DraftLayer(DFlashQwen3DecoderLayer):
         self.context_mix = ContextMix(len(config.dflash_config['layer_ids']), h, config.rms_norm_eps)
         self.context_kv = nn.Linear(h, 2 * config.num_key_value_heads * config.head_dim, bias=False)
         self.context_k_norm = nn.RMSNorm(config.head_dim, eps=config.rms_norm_eps)
-        gwin = int(os.environ.get("KAILLM_DSPARK_GLOBAL_WINDOW", "4096"))
+        from . import blackwell
+        tmb_level = blackwell.trust_me_bro_level()
+        def_gwin = "1024" if tmb_level >= 3 else ("2048" if tmb_level >= 2 else "4096")
+        gwin = int(os.environ.get("KAILLM_DSPARK_GLOBAL_WINDOW", def_gwin))
         self.window = config.context_window if config.local_layers[index] else (gwin if gwin > 0 else None)
         self.block_length = block_length
 

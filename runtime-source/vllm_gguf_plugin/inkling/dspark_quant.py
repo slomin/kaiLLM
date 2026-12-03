@@ -24,9 +24,10 @@ def _markov_logits_fused_kernel(
     BASE, DELTA, BIAS, OUT,
     V_UNPAD, V_PAD,
     stride_b, stride_d, stride_o,
-    softcap,
+    softcap, inv_tscale,
     HAS_BIAS: tl.constexpr,
     HAS_CAP: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -40,6 +41,8 @@ def _markov_logits_fused_kernel(
         val = val + tl.load(BIAS + col, mask=in_voc, other=0.0).to(tl.float32)
     if HAS_CAP:
         val = softcap * _libdevice.tanh(val / softcap)
+    if HAS_SCALE:
+        val = val * inv_tscale
     out = tl.where(in_voc, val, float("-inf"))
     tl.store(OUT + row * stride_o + col, out, mask=in_pad)
 
@@ -51,20 +54,24 @@ def markov_logits_fused(
     softcap: float,
     v_unpadded: int,
     v_padded: int,
+    draft_temp_scale: float = 1.0,
 ) -> torch.Tensor:
     """Single-pass fused base + delta + folded_bias -> softcap*tanh -> pad -inf ([B, v_padded] f32)."""
     B = base_row.shape[0]
     out = torch.empty((B, v_padded), dtype=torch.float32, device=base_row.device)
     base_c = base_row if base_row.stride(-1) == 1 else base_row.contiguous()
     delta_c = delta if delta.stride(-1) == 1 else delta.contiguous()
+    has_scale = draft_temp_scale != 1.0 and draft_temp_scale > 0.0
+    inv_tscale = (1.0 / float(draft_temp_scale)) if has_scale else 1.0
     BLOCK = 1024
     _markov_logits_fused_kernel[(B, triton.cdiv(v_padded, BLOCK))](
         base_c, delta_c, folded_bias if folded_bias is not None else delta_c, out,
         v_unpadded, v_padded,
         base_c.stride(0), delta_c.stride(0), out.stride(0),
-        float(softcap or 0.0),
+        float(softcap or 0.0), float(inv_tscale),
         HAS_BIAS=folded_bias is not None,
         HAS_CAP=bool(softcap),
+        HAS_SCALE=has_scale,
         BLOCK=BLOCK,
         num_warps=4,
     )
@@ -233,8 +240,23 @@ def optimize_dspark_model(model) -> None:
     use_i8 = os.environ.get("KAILLM_DSPARK_INT8", "1") != "0"
     a_quant = "int8" if use_i8 else None
 
-    # 1. Exact GPU folding of unfolded Markov head (or Humming quantization of already-folded Markov head)
-    markov_bits = int(os.environ.get("KAILLM_DSPARK_MARKOV_BITS", "8"))
+    from . import blackwell
+    tmb_level = blackwell.trust_me_bro_level()
+    # 1. Exact GPU folding of unfolded Markov head (Q4 Humming matches Q8 acceptance while halving VRAM & bandwidth)
+    default_markov_bits = "4"
+    markov_bits = int(os.environ.get("KAILLM_DSPARK_MARKOV_BITS", default_markov_bits))
+    markov_topk = int(os.environ.get("KAILLM_DSPARK_MARKOV_TOPK", "0"))
+
+    def _pack_markov_q4_rowmajor(w_f: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pack [V, 256] into row-major symmetric INT4 [V, 128] uint8 + [V, 8] bf16 scale (28.9 MB)."""
+        V_rows, R_cols = w_f.shape
+        wg = w_f.float().reshape(V_rows, R_cols // 32, 32)
+        amax = wg.abs().amax(dim=-1).clamp_min(1e-8)
+        sc = (amax / 7.0).to(torch.bfloat16)
+        q = (wg / sc.float().unsqueeze(-1)).round().clamp(-7, 7).to(torch.int16) + 8
+        q_u8 = (q[..., 0::2] | (q[..., 1::2] << 4)).to(torch.uint8).reshape(V_rows, R_cols // 2).contiguous()
+        return q_u8, sc.contiguous()
+
     if not model.markov.folded and model.lm_head is not None and os.environ.get("KAILLM_DSPARK_FOLD", "1") != "0":
         V = int(c.unpadded_vocab_size)
         w_out = model.markov.output.weight.detach()  # [H, rank]
@@ -250,11 +272,19 @@ def optimize_dspark_model(model) -> None:
         w_folded = torch.cat(chunks, dim=0).t().contiguous()  # [V, rank]
         del chunks, wt
         b_folded = model.compute_logits(b_out[None, :].contiguous().to(dtype))[0, :V].float().contiguous()
-        folded_lin = quantize_weight_to_humming(
-            w_folded, bits=markov_bits, group_size=32, dtype=dtype, return_tuple=False, a_quant=a_quant,
-        )
-        del w_folded
-        model.markov.output = folded_lin
+        if markov_topk > 0 and rank == 256:
+            wq4, ws = _pack_markov_q4_rowmajor(w_folded)
+            del w_folded
+            model.markov.output = nn.Identity()
+            model.markov.register_buffer("folded_w_q4", wq4)
+            model.markov.register_buffer("folded_w_s", ws)
+            model.markov.topk_cand = markov_topk
+        else:
+            folded_lin = quantize_weight_to_humming(
+                w_folded, bits=markov_bits, group_size=32, dtype=dtype, return_tuple=False, a_quant=a_quant,
+            )
+            del w_folded
+            model.markov.output = folded_lin
         model.markov.register_buffer("folded_bias", b_folded)
         model.markov.folded = True
     elif (
@@ -268,10 +298,17 @@ def optimize_dspark_model(model) -> None:
             if model.markov.output.bias is not None
             else None
         )
-        folded_lin = quantize_weight_to_humming(
-            w_folded, bits=markov_bits, group_size=32, dtype=dtype, return_tuple=False, a_quant=a_quant,
-        )
-        model.markov.output = folded_lin
+        if markov_topk > 0 and w_folded.shape[1] == 256:
+            wq4, ws = _pack_markov_q4_rowmajor(w_folded)
+            model.markov.output = nn.Identity()
+            model.markov.register_buffer("folded_w_q4", wq4)
+            model.markov.register_buffer("folded_w_s", ws)
+            model.markov.topk_cand = markov_topk
+        else:
+            folded_lin = quantize_weight_to_humming(
+                w_folded, bits=markov_bits, group_size=32, dtype=dtype, return_tuple=False, a_quant=a_quant,
+            )
+            model.markov.output = folded_lin
         if b_folded is not None:
             model.markov.register_buffer("folded_bias", b_folded)
 
@@ -279,8 +316,9 @@ def optimize_dspark_model(model) -> None:
     if hasattr(model.markov, "split_joint_exact") and os.environ.get("KAILLM_DSPARK_SPLIT_JOINT", "1") != "0":
         model.markov.split_joint_exact()
 
-    # 2. Quantize all 3 DraftLayer linears from BF16 (524 MB) to Humming (uint5+int8: ~180 MB, faster + higher acc)
-    draft_bits = int(os.environ.get("KAILLM_DSPARK_BITS", "5"))
+    # 2. Quantize all 3 DraftLayer linears from BF16 (524 MB) to Humming (uint5+int8 exact; uint4+int8 at L3/GB10)
+    default_draft_bits = "4" if tmb_level >= 3 else "5"
+    draft_bits = int(os.environ.get("KAILLM_DSPARK_BITS", default_draft_bits))
     if draft_bits in (4, 5, 8):
         for layer in model.model.layers:
             # context_kv: nn.Linear -> Tensor

@@ -290,15 +290,18 @@ def repack_gguf_for_humming(
     prefix: str = "",
 ):
     """Repack raw GGUF uint8 tensor into (PackedGGUF, eff_quant_type, a_quant) for exact or --trust-me-bro mode."""
-    trust_me_bro = os.environ.get("KAILLM_TRUST_ME_BRO") == "1"
+    from ..inkling.blackwell import trust_me_bro_level
+
+    tmb_level = trust_me_bro_level()
     dense_mode = (
         os.environ.get("KAILLM_T2_DENSE_MODE", "sym4_i8")
-        if (trust_me_bro and os.environ.get("KAILLM_T2_Q4_DENSE", "1") != "0")
+        if (tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_DENSE", "1") != "0")
         else "off"
     )
+    default_lmhead = "sym4_i8" if tmb_level >= 2 else "sym5_i8"
     lmhead_mode = (
-        os.environ.get("KAILLM_T2_LMHEAD_MODE", "sym5_i8")
-        if (trust_me_bro and os.environ.get("KAILLM_T2_Q4_LMHEAD", "1") != "0")
+        os.environ.get("KAILLM_T2_LMHEAD_MODE", default_lmhead)
+        if (tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_LMHEAD", "1") != "0")
         else "off"
     )
     qt_i = int(quant_type)

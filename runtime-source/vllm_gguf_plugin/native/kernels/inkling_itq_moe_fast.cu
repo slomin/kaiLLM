@@ -213,7 +213,6 @@ __device__ __noinline__ void decode_oct_rare(int f, const uint32_t* __restrict__
                                              const int* __restrict__ t4, const int* __restrict__ t2,
                                              uint4* my_stile) {
   switch (f) {
-    case 4:  decode_oct_item<4, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
     case 10: decode_oct_item<10, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
     case 12: decode_oct_item<12, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
     case 35: decode_oct_item<35, 10>(ebase, base_tile, r, half, lane_base, t2, my_stile); break;
@@ -222,6 +221,7 @@ __device__ __noinline__ void decode_oct_rare(int f, const uint32_t* __restrict__
   }
 }
 
+template <bool USE_STCS>
 __global__ void __launch_bounds__(128)
 itq_decode_i8_all_128b_kernel(const uint32_t* __restrict__ words, const long long* __restrict__ woff,
                               const int* __restrict__ fmt, const int* __restrict__ table4_g,
@@ -253,6 +253,7 @@ itq_decode_i8_all_128b_kernel(const uint32_t* __restrict__ words, const long lon
     if (f == 0) continue;
     const uint32_t* ebase = words + __ldg(woff + e);
     switch (f) {
+      case 4:  decode_oct_item<4, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
       case 5:  decode_oct_item<5, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
       case 6:  decode_oct_item<6, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
       case 7:  decode_oct_item<7, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
@@ -271,7 +272,13 @@ itq_decode_i8_all_128b_kernel(const uint32_t* __restrict__ words, const long lon
     int8_t* dst = w8 + (size_t(e) * m + size_t(rb * 16 + row_lo)) * n + size_t(o * 8 + c8) * 16;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      __stcs(reinterpret_cast<uint4*>(dst + size_t(k * 4) * n), my_stile[(row_lo + k * 4) * 8 + c8]);
+      uint4* dp = reinterpret_cast<uint4*>(dst + size_t(k * 4) * n);
+      const uint4 val = my_stile[(row_lo + k * 4) * 8 + c8];
+      if constexpr (USE_STCS) {
+        __stcs(dp, val);
+      } else {
+        *dp = val;
+      }
     }
   }
 }
@@ -325,7 +332,6 @@ __device__ __noinline__ float gemv_slice_rare(int f, const uint32_t* __restrict_
                                               const int* __restrict__ t2, const int* __restrict__ xq,
                                               const float* __restrict__ xs, int nb, int b, int lane) {
   switch (f) {
-    case 4:  return gemv_slice_single<4, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane);
     case 10: return gemv_slice_single<10, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane);
     case 12: return gemv_slice_single<12, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane);
     case 35: return gemv_slice_single<35, 10, 2>(ebase, rb, ct, p_begin, p_end, t2, xq, xs, nb, b, lane);
@@ -367,18 +373,19 @@ itq_moe_gemv_sk2_kernel(const uint32_t* __restrict__ words, const long long* __r
   for (int it = 0; it < total_iters; ++it) {
     const int item = (it * gridDim.x + blockIdx.x) * 2 + grp;
     float total = 0.f;
-    int row = 0, rb = 0, e = -1;
+    int row = 0, rb = 0, e = -1, f = 0;
     if (item < items) {
       row = item / rt;
       rb = item - row * rt;
       e = __ldg(ids + row);
-      if (e >= 0 && p_begin < p_end) {
-        const int b = row / act_div;
-        const int f = __ldg(fmt + e);
-        if (f != 0) {
+      if (e >= 0) {
+        f = __ldg(fmt + e);
+        if (f != 0 && p_begin < p_end) {
+          const int b = row / act_div;
           const uint32_t* ebase = words + __ldg(woff + e);
           float acc = 0.f;
           switch (f) {
+            case 4:  acc = gemv_slice_single<4, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane); break;
             case 5:  acc = gemv_slice_single<5, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane); break;
             case 6:  acc = gemv_slice_single<6, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane); break;
             case 7:  acc = gemv_slice_single<7, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane); break;
@@ -397,7 +404,7 @@ itq_moe_gemv_sk2_kernel(const uint32_t* __restrict__ words, const long long* __r
     }
     if (half == 0) red[(grp * 2 + ks) * 16 + r] = total;
     __syncthreads();
-    if (ks == 0 && half == 0 && item < items && e >= 0) {
+    if (ks == 0 && half == 0 && item < items && e >= 0 && f != 0) {
       const float sum = red[(grp * 2 + 0) * 16 + r] + red[(grp * 2 + 1) * 16 + r];
       y[size_t(row) * m + rb * 16 + r] = sum * __ldg(wscale + e);
     }
@@ -405,22 +412,146 @@ itq_moe_gemv_sk2_kernel(const uint32_t* __restrict__ words, const long long* __r
   }
 }
 
+// 2b. Intra-CTA Split-K=4 Decode GEMV (WARPS=4, SK=4, 1 row-tile/CTA — ideal for small R <= 8)
+__global__ void __launch_bounds__(128)
+itq_moe_gemv_sk4_kernel(const uint32_t* __restrict__ words, const long long* __restrict__ woff,
+                        const int* __restrict__ fmt, const float* __restrict__ wscale, const int* __restrict__ ids,
+                        int rows, int act_div, const int* __restrict__ table4_g, const int* __restrict__ table2_g,
+                        const int* __restrict__ xq, const float* __restrict__ xs, int nb, float* __restrict__ y,
+                        int m, int n) {
+  extern __shared__ int smem_raw[];
+  int* t4 = smem_raw;
+  int* t2 = t4 + (table4_g ? 4096 : 0);
+  float* red = reinterpret_cast<float*>(t2 + (table2_g ? 1024 : 0));  // [4 sk][16]
+
+  if (table4_g) for (int i = threadIdx.x; i < 4096; i += 128) t4[i] = table4_g[i];
+  if (table2_g) for (int i = threadIdx.x; i < 1024; i += 128) t2[i] = table2_g[i];
+  __syncthreads();
+  pdl_trigger();
+  pdl_wait();
+
+  const int lane = threadIdx.x & 31;
+  const int ks = threadIdx.x >> 5;  // 0..3
+  const int r = lane & 15, half = lane >> 4;
+  const int rt = m >> 4, ct = n >> 4, pairs = ct >> 1;
+  const int items = rows * rt;
+
+  const int chunk = (pairs + 3) >> 2;
+  const int p_begin = ks * chunk;
+  const int p_end = (ks == 3) ? pairs : min(pairs, p_begin + chunk);
+
+  const int total_iters = (items + gridDim.x - 1) / gridDim.x;
+  for (int it = 0; it < total_iters; ++it) {
+    const int item = it * gridDim.x + blockIdx.x;
+    float total = 0.f;
+    int row = 0, rb = 0, e = -1, f = 0;
+    if (item < items) {
+      row = item / rt;
+      rb = item - row * rt;
+      e = __ldg(ids + row);
+      if (e >= 0) {
+        f = __ldg(fmt + e);
+        if (f != 0 && p_begin < p_end) {
+          const int b = row / act_div;
+          const uint32_t* ebase = words + __ldg(woff + e);
+          float acc = 0.f;
+          switch (f) {
+            case 4:  acc = gemv_slice_single<4, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane); break;
+            case 5:  acc = gemv_slice_single<5, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane); break;
+            case 6:  acc = gemv_slice_single<6, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane); break;
+            case 7:  acc = gemv_slice_single<7, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane); break;
+            case 8:  acc = gemv_slice_single<8, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane); break;
+            case 9:  acc = gemv_slice_single<9, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane); break;
+            case 11: acc = gemv_slice_single<11, 12, 2>(ebase, rb, ct, p_begin, p_end, t4, xq, xs, nb, b, lane); break;
+            case 37: acc = gemv_slice_single<37, 10, 2>(ebase, rb, ct, p_begin, p_end, t2, xq, xs, nb, b, lane); break;
+            case 38: acc = gemv_slice_single<38, 10, 2>(ebase, rb, ct, p_begin, p_end, t2, xq, xs, nb, b, lane); break;
+            case 39: acc = gemv_slice_single<39, 10, 2>(ebase, rb, ct, p_begin, p_end, t2, xq, xs, nb, b, lane); break;
+            case 40: acc = gemv_slice_single<40, 10, 2>(ebase, rb, ct, p_begin, p_end, t2, xq, xs, nb, b, lane); break;
+            default: acc = gemv_slice_rare(f, ebase, rb, ct, p_begin, p_end, t4, t2, xq, xs, nb, b, lane); break;
+          }
+          total = acc + __shfl_xor_sync(0xffffffffu, acc, 16);
+        }
+      }
+    }
+    if (half == 0) red[ks * 16 + r] = total;
+    __syncthreads();
+    if (ks == 0 && half == 0 && item < items && e >= 0 && f != 0) {
+      const float sum = (red[0 * 16 + r] + red[1 * 16 + r]) + (red[2 * 16 + r] + red[3 * 16 + r]);
+      y[size_t(row) * m + rb * 16 + r] = sum * __ldg(wscale + e);
+    }
+    if (it + 1 < total_iters) __syncthreads();
+  }
+}
+
+// 2c. Single-warp-per-row-tile Decode GEMV (WARPS=4, PF=2 or PF=4, inlined case 4, skips f==0/e<0 without writing y)
+//     Bit-exact with itq_moe_gemv_all_pdl AND safe for concurrent hybrid ITQ+NVFP4 side-stream execution!
+template <int PF>
+__global__ void __launch_bounds__(128)
+itq_moe_gemv_all_fast_kernel(const uint32_t* __restrict__ words, const long long* __restrict__ woff,
+                             const int* __restrict__ fmt, const float* __restrict__ wscale, const int* __restrict__ ids,
+                             int rows, int act_div, const int* __restrict__ table4_g, const int* __restrict__ table2_g,
+                             const int* __restrict__ xq, const float* __restrict__ xs, int nb, float* __restrict__ y,
+                             int m, int n) {
+  extern __shared__ int smem_raw[];
+  int* t4 = smem_raw;
+  int* t2 = t4 + (table4_g ? 4096 : 0);
+
+  if (table4_g) for (int i = threadIdx.x; i < 4096; i += 128) t4[i] = table4_g[i];
+  if (table2_g) for (int i = threadIdx.x; i < 1024; i += 128) t2[i] = table2_g[i];
+  __syncthreads();
+  pdl_trigger();
+  pdl_wait();
+
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int r = lane & 15, half = lane >> 4;
+  const int rt = m >> 4, ct = n >> 4, pairs = ct >> 1;
+  const int items = rows * rt;
+
+  for (int item = blockIdx.x * 4 + warp; item < items; item += gridDim.x * 4) {
+    const int row = item / rt;
+    const int rb = item - row * rt;
+    const int e = __ldg(ids + row);
+    if (e < 0) continue;
+    const int f = __ldg(fmt + e);
+    if (f == 0) continue;
+    const int b = row / act_div;
+    const uint32_t* ebase = words + __ldg(woff + e);
+    float acc = 0.f;
+    switch (f) {
+      case 4:  acc = gemv_slice_single<4, 12, PF>(ebase, rb, ct, 0, pairs, t4, xq, xs, nb, b, lane); break;
+      case 5:  acc = gemv_slice_single<5, 12, PF>(ebase, rb, ct, 0, pairs, t4, xq, xs, nb, b, lane); break;
+      case 6:  acc = gemv_slice_single<6, 12, PF>(ebase, rb, ct, 0, pairs, t4, xq, xs, nb, b, lane); break;
+      case 7:  acc = gemv_slice_single<7, 12, PF>(ebase, rb, ct, 0, pairs, t4, xq, xs, nb, b, lane); break;
+      case 8:  acc = gemv_slice_single<8, 12, PF>(ebase, rb, ct, 0, pairs, t4, xq, xs, nb, b, lane); break;
+      case 9:  acc = gemv_slice_single<9, 12, PF>(ebase, rb, ct, 0, pairs, t4, xq, xs, nb, b, lane); break;
+      case 11: acc = gemv_slice_single<11, 12, PF>(ebase, rb, ct, 0, pairs, t4, xq, xs, nb, b, lane); break;
+      case 37: acc = gemv_slice_single<37, 10, PF>(ebase, rb, ct, 0, pairs, t2, xq, xs, nb, b, lane); break;
+      case 38: acc = gemv_slice_single<38, 10, PF>(ebase, rb, ct, 0, pairs, t2, xq, xs, nb, b, lane); break;
+      case 39: acc = gemv_slice_single<39, 10, PF>(ebase, rb, ct, 0, pairs, t2, xq, xs, nb, b, lane); break;
+      case 40: acc = gemv_slice_single<40, 10, PF>(ebase, rb, ct, 0, pairs, t2, xq, xs, nb, b, lane); break;
+      default: acc = gemv_slice_rare(f, ebase, rb, ct, 0, pairs, t4, t2, xq, xs, nb, b, lane); break;
+    }
+    const float total = acc + __shfl_xor_sync(0xffffffffu, acc, 16);
+    if (half == 0) y[size_t(row) * m + rb * 16 + r] = total * __ldg(wscale + e);
+  }
+}
+
 // ============================================================================
-// 3. Expert-Grouped BM=4 Decode/Verify GEMV (shares weight decode across <=4 tokens)
+// 3. Expert-Grouped BM=4 / BM=8 Decode/Verify GEMV (shares weight decode across <=BM tokens)
 //    Bit-exact with itq_moe_gemv_all_pdl, zero extra workspace VRAM!
 // ============================================================================
-template <int BPS, int TB>
+template <int BPS, int TB, int BM>
 __device__ __forceinline__ void gemv_grouped_tile(const uint32_t* __restrict__ ebase, int rb, int ct,
                                                   const int* __restrict__ table,
                                                   const int* __restrict__ xq, const float* __restrict__ xs,
-                                                  int nb, const int (&b_idx)[4], int cnt, int lane,
-                                                  float (&acc)[4]) {
+                                                  int nb, const int (&b_idx)[BM], int cnt, int lane,
+                                                  float (&acc)[BM]) {
   constexpr int TW = fmt_words(BPS);
   const int r = lane & 15, half = lane >> 4, lane_base = lane & 16;
   const int pairs = ct >> 1;
   const uint32_t* rowtiles = ebase + size_t(rb) * ct * TW;
 #pragma unroll
-  for (int g = 0; g < 4; ++g) acc[g] = 0.f;
+  for (int g = 0; g < BM; ++g) acc[g] = 0.f;
 
   for (int q = 0; q < pairs; q += 4) {
     TileWords<BPS> wbuf[2][2];
@@ -443,7 +574,7 @@ __device__ __forceinline__ void gemv_grouped_tile(const uint32_t* __restrict__ e
       if (valid[i]) {
         const size_t p_nb = size_t(pidx[i]) * nb;
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < BM; ++g) {
           if (g < cnt) {
             const int b = b_idx[g];
             const int4 xv0 = __ldg(reinterpret_cast<const int4*>(xq) + (p_nb + b) * 2 + 0);
@@ -465,23 +596,24 @@ __device__ __forceinline__ void gemv_grouped_tile(const uint32_t* __restrict__ e
   }
 }
 
+template <int BM>
 __device__ __noinline__ void gemv_grouped_rare(int f, const uint32_t* __restrict__ ebase, int rb, int ct,
                                                const int* __restrict__ t4, const int* __restrict__ t2,
                                                const int* __restrict__ xq, const float* __restrict__ xs,
-                                               int nb, const int (&b_idx)[4], int cnt, int lane, float (&acc)[4]) {
+                                               int nb, const int (&b_idx)[BM], int cnt, int lane, float (&acc)[BM]) {
   switch (f) {
-    case 4:  gemv_grouped_tile<4, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
-    case 10: gemv_grouped_tile<10, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
-    case 12: gemv_grouped_tile<12, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
-    case 35: gemv_grouped_tile<35, 10>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
-    case 36: gemv_grouped_tile<36, 10>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+    case 10: gemv_grouped_tile<10, 12, BM>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+    case 12: gemv_grouped_tile<12, 12, BM>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+    case 35: gemv_grouped_tile<35, 10, BM>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+    case 36: gemv_grouped_tile<36, 10, BM>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
     default:
 #pragma unroll
-      for (int g = 0; g < 4; ++g) acc[g] = 0.f;
+      for (int g = 0; g < BM; ++g) acc[g] = 0.f;
       break;
   }
 }
 
+template <int BM>
 __global__ void __launch_bounds__(128)
 itq_moe_gemv_grouped_kernel(const uint32_t* __restrict__ words, const long long* __restrict__ woff,
                             const int* __restrict__ fmt, const float* __restrict__ wscale,
@@ -516,9 +648,9 @@ itq_moe_gemv_grouped_kernel(const uint32_t* __restrict__ words, const long long*
     const int r1 = __ldg(tile_row_end + tile);
     const int cnt = r1 - r0;
     if (cnt <= 0) continue;
-    int ridx[4], b_idx[4];
+    int ridx[BM], b_idx[BM];
 #pragma unroll
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < BM; ++g) {
       if (g < cnt) {
         ridx[g] = __ldg(perm + r0 + g);
         b_idx[g] = ridx[g] / act_div;
@@ -528,23 +660,24 @@ itq_moe_gemv_grouped_kernel(const uint32_t* __restrict__ words, const long long*
       }
     }
     const uint32_t* ebase = words + __ldg(woff + e);
-    float acc[4];
+    float acc[BM];
     switch (f) {
-      case 5:  gemv_grouped_tile<5, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
-      case 6:  gemv_grouped_tile<6, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
-      case 7:  gemv_grouped_tile<7, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
-      case 8:  gemv_grouped_tile<8, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
-      case 9:  gemv_grouped_tile<9, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
-      case 11: gemv_grouped_tile<11, 12>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
-      case 37: gemv_grouped_tile<37, 10>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
-      case 38: gemv_grouped_tile<38, 10>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
-      case 39: gemv_grouped_tile<39, 10>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
-      case 40: gemv_grouped_tile<40, 10>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
-      default: gemv_grouped_rare(f, ebase, rb, ct, t4, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 4:  gemv_grouped_tile<4, 12, BM>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 5:  gemv_grouped_tile<5, 12, BM>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 6:  gemv_grouped_tile<6, 12, BM>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 7:  gemv_grouped_tile<7, 12, BM>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 8:  gemv_grouped_tile<8, 12, BM>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 9:  gemv_grouped_tile<9, 12, BM>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 11: gemv_grouped_tile<11, 12, BM>(ebase, rb, ct, t4, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 37: gemv_grouped_tile<37, 10, BM>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 38: gemv_grouped_tile<38, 10, BM>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 39: gemv_grouped_tile<39, 10, BM>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      case 40: gemv_grouped_tile<40, 10, BM>(ebase, rb, ct, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
+      default: gemv_grouped_rare<BM>(f, ebase, rb, ct, t4, t2, xq, xs, nb, b_idx, cnt, lane, acc); break;
     }
     const float ws = __ldg(wscale + e);
 #pragma unroll
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < BM; ++g) {
       if (g < cnt) {
         const float total = acc[g] + __shfl_xor_sync(0xffffffffu, acc[g], 16);
         if (half == 0) y[size_t(ridx[g]) * m + rb * 16 + r] = total * ws;
@@ -758,7 +891,8 @@ itq_moe_hybrid_post_combine_kernel(
     const uint8_t* __restrict__ nv_is,
     const int* __restrict__ ids,
     const float* __restrict__ weights,
-    float* __restrict__ out) {
+    float* __restrict__ out,
+    int k_slots) {
   __shared__ float sm[8][256];
 
   const int blk = blockIdx.x;
@@ -772,35 +906,40 @@ itq_moe_hybrid_post_combine_kernel(
   pdl_wait();
   pdl_trigger();
 
-  const int r = t * 8 + s;
-  const int e = __ldg(ids + r);
-  if (e < 0) {
+  if (s >= k_slots) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) sm[s][lane * 8 + i] = 0.0f;
   } else {
-    const float w = __ldg(weights + r);
-    const bool is_nv = (nv_is != nullptr && __ldg(nv_is + e) != 0);
-    float v[8];
-    load8_f32_h(y + size_t(r) * 2304 + e0, v);
-    float pos8[8];
-    if (pos) load8_f32_h(pos + size_t(e) * 2304 + e0, pos8);
-
-    if (is_nv) {
-      const float ws = __ldg(wscale + e);
+    const int r = t * k_slots + s;
+    const int e = __ldg(ids + r);
+    if (e < 0) {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        float val = v[i] * ws;
-        if (pos) val *= pos8[i];
-        sm[s][lane * 8 + i] = val * w;
-      }
+      for (int i = 0; i < 8; ++i) sm[s][lane * 8 + i] = 0.0f;
     } else {
-      fwht256_regs8_h(v);
+      const float w = __ldg(weights + r);
+      const bool is_nv = (nv_is != nullptr && __ldg(nv_is + e) != 0);
+      float v[8];
+      load8_f32_h(y + size_t(r) * 2304 + e0, v);
+      float pos8[8];
+      if (pos) load8_f32_h(pos + size_t(e) * 2304 + e0, pos8);
+
+      if (is_nv) {
+        const float ws = __ldg(wscale + e);
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        float val = round_bf16_f32_h(
-            v[i] * 0.0625f * float(int8_t(((i < 4 ? sv8.x : sv8.y) >> (8 * (i & 3))) & 0xffu)));
-        if (pos) val *= pos8[i];
-        sm[s][lane * 8 + i] = val * w;
+        for (int i = 0; i < 8; ++i) {
+          float val = v[i] * ws;
+          if (pos) val *= pos8[i];
+          sm[s][lane * 8 + i] = val * w;
+        }
+      } else {
+        fwht256_regs8_h(v);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          float val = round_bf16_f32_h(
+              v[i] * 0.0625f * float(int8_t(((i < 4 ? sv8.x : sv8.y) >> (8 * (i & 3))) & 0xffu)));
+          if (pos) val *= pos8[i];
+          sm[s][lane * 8 + i] = val * w;
+        }
       }
     }
   }
@@ -810,8 +949,7 @@ itq_moe_hybrid_post_combine_kernel(
     float acc[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) acc[i] = sm[0][lane * 8 + i];
-#pragma unroll
-    for (int k = 1; k < 8; ++k) {
+    for (int k = 1; k < k_slots; ++k) {
 #pragma unroll
       for (int i = 0; i < 8; ++i) acc[i] += sm[k][lane * 8 + i];
     }
@@ -831,10 +969,18 @@ extern "C" int itq_decode_i8_all_128b(const void* words, const void* woff, const
   const size_t smem = sizeof(int) * ((table4 ? 4096 : 0) + (table2 ? 1024 : 0)) + sizeof(uint4) * 4 * 128;
   const int total_octs = E * (m >> 4) * (n >> 7);
   const int blocks = std::max(1, std::min(sm_count() * 6, (total_octs + 3) / 4));
-  itq_decode_i8_all_128b_kernel<<<blocks, 128, smem, stream>>>(
-      reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
-      reinterpret_cast<const int*>(fmt), reinterpret_cast<const int*>(table4),
-      reinterpret_cast<const int*>(table2), reinterpret_cast<int8_t*>(w8), E, m, n);
+  // Small L2-resident expert chunks (E <= 16): write-allocate into L2 so the immediately following GEMM hits L2!
+  if (E <= 16) {
+    itq_decode_i8_all_128b_kernel<false><<<blocks, 128, smem, stream>>>(
+        reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
+        reinterpret_cast<const int*>(fmt), reinterpret_cast<const int*>(table4),
+        reinterpret_cast<const int*>(table2), reinterpret_cast<int8_t*>(w8), E, m, n);
+  } else {
+    itq_decode_i8_all_128b_kernel<true><<<blocks, 128, smem, stream>>>(
+        reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
+        reinterpret_cast<const int*>(fmt), reinterpret_cast<const int*>(table4),
+        reinterpret_cast<const int*>(table2), reinterpret_cast<int8_t*>(w8), E, m, n);
+  }
   return int(cudaGetLastError());
 }
 
@@ -856,6 +1002,51 @@ extern "C" int itq_moe_gemv_sk2(const void* words, const void* woff, const void*
                   reinterpret_cast<float*>(y), m, n);
 }
 
+extern "C" int itq_moe_gemv_sk4(const void* words, const void* woff, const void* fmt, const void* wscale,
+                                const void* ids, int rows, int act_div, const void* table4, const void* table2,
+                                const void* xq, const void* xs, int nb, void* y, int m, int n,
+                                void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (m % 16 || n % 32 || rows < 1 || act_div < 1 || nb < 1 || (!table4 && !table2)) return int(cudaErrorInvalidValue);
+  const int items = rows * (m >> 4);
+  const size_t smem = sizeof(int) * ((table4 ? 4096 : 0) + (table2 ? 1024 : 0)) + sizeof(float) * 64;
+  const int blocks = std::max(1, std::min(sm_count() * 4, items));
+  return launch_k(itq_moe_gemv_sk4_kernel, dim3(blocks), dim3(128), smem, stream,
+                  reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
+                  reinterpret_cast<const int*>(fmt), reinterpret_cast<const float*>(wscale),
+                  reinterpret_cast<const int*>(ids), rows, act_div,
+                  reinterpret_cast<const int*>(table4), reinterpret_cast<const int*>(table2),
+                  reinterpret_cast<const int*>(xq), reinterpret_cast<const float*>(xs), nb,
+                  reinterpret_cast<float*>(y), m, n);
+}
+
+extern "C" int itq_moe_gemv_all_fast(const void* words, const void* woff, const void* fmt, const void* wscale,
+                                     const void* ids, int rows, int act_div, const void* table4, const void* table2,
+                                     const void* xq, const void* xs, int nb, void* y, int m, int n, int pf,
+                                     void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (m % 16 || n % 32 || rows < 1 || act_div < 1 || nb < 1 || (!table4 && !table2)) return int(cudaErrorInvalidValue);
+  const int items = rows * (m >> 4);
+  const size_t smem = sizeof(int) * ((table4 ? 4096 : 0) + (table2 ? 1024 : 0));
+  const int blocks = std::max(1, std::min(sm_count() * 4, (items + 3) / 4));
+  auto wp = reinterpret_cast<const uint32_t*>(words);
+  auto wop = reinterpret_cast<const long long*>(woff);
+  auto fp = reinterpret_cast<const int*>(fmt);
+  auto wsp = reinterpret_cast<const float*>(wscale);
+  auto idp = reinterpret_cast<const int*>(ids);
+  auto t4p = reinterpret_cast<const int*>(table4);
+  auto t2p = reinterpret_cast<const int*>(table2);
+  auto xqp = reinterpret_cast<const int*>(xq);
+  auto xsp = reinterpret_cast<const float*>(xs);
+  auto yp = reinterpret_cast<float*>(y);
+  if (pf >= 4) {
+    return launch_k(itq_moe_gemv_all_fast_kernel<4>, dim3(blocks), dim3(128), smem, stream,
+                    wp, wop, fp, wsp, idp, rows, act_div, t4p, t2p, xqp, xsp, nb, yp, m, n);
+  }
+  return launch_k(itq_moe_gemv_all_fast_kernel<2>, dim3(blocks), dim3(128), smem, stream,
+                  wp, wop, fp, wsp, idp, rows, act_div, t4p, t2p, xqp, xsp, nb, yp, m, n);
+}
+
 extern "C" int itq_moe_gemv_grouped(const void* words, const void* woff, const void* fmt, const void* wscale,
                                     const void* perm, const void* tile_row0, const void* tile_row_end,
                                     const void* tile_expert, int max_tiles, int act_div,
@@ -868,7 +1059,30 @@ extern "C" int itq_moe_gemv_grouped(const void* words, const void* woff, const v
   const int items = max_tiles * (m >> 4);
   const size_t smem = sizeof(int) * ((table4 ? 4096 : 0) + (table2 ? 1024 : 0));
   const int blocks = std::max(1, std::min(sm_count() * 4, (items + 3) / 4));
-  return launch_k(itq_moe_gemv_grouped_kernel, dim3(blocks), dim3(128), smem, stream,
+  return launch_k(itq_moe_gemv_grouped_kernel<4>, dim3(blocks), dim3(128), smem, stream,
+                  reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
+                  reinterpret_cast<const int*>(fmt), reinterpret_cast<const float*>(wscale),
+                  reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0),
+                  reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert),
+                  max_tiles, act_div,
+                  reinterpret_cast<const int*>(table4), reinterpret_cast<const int*>(table2),
+                  reinterpret_cast<const int*>(xq), reinterpret_cast<const float*>(xs), nb,
+                  reinterpret_cast<float*>(y), m, n);
+}
+
+extern "C" int itq_moe_gemv_grouped_bm8(const void* words, const void* woff, const void* fmt, const void* wscale,
+                                        const void* perm, const void* tile_row0, const void* tile_row_end,
+                                        const void* tile_expert, int max_tiles, int act_div,
+                                        const void* table4, const void* table2,
+                                        const void* xq, const void* xs, int nb, void* y, int m, int n,
+                                        void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (m % 16 || n % 32 || max_tiles < 1 || act_div < 1 || nb < 1 || (!table4 && !table2))
+    return int(cudaErrorInvalidValue);
+  const int items = max_tiles * (m >> 4);
+  const size_t smem = sizeof(int) * ((table4 ? 4096 : 0) + (table2 ? 1024 : 0));
+  const int blocks = std::max(1, std::min(sm_count() * 4, (items + 3) / 4));
+  return launch_k(itq_moe_gemv_grouped_kernel<8>, dim3(blocks), dim3(128), smem, stream,
                   reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
                   reinterpret_cast<const int*>(fmt), reinterpret_cast<const float*>(wscale),
                   reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0),
@@ -910,12 +1124,12 @@ extern "C" int itq_moe_hybrid_post_situ_prep(
 
 extern "C" int itq_moe_hybrid_post_combine(
     const void* y, const void* sv, const void* pos, const void* wscale, const void* nv_is,
-    const void* ids, const void* weights, void* out, int T, void* stream_pointer) {
+    const void* ids, const void* weights, void* out, int T, int k_slots, void* stream_pointer) {
   auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (T < 1) return int(cudaErrorInvalidValue);
+  if (T < 1 || k_slots < 1 || k_slots > 8) return int(cudaErrorInvalidValue);
   return launch_k(itq_moe_hybrid_post_combine_kernel, dim3(9, T), dim3(256), 0, stream,
                   reinterpret_cast<const float*>(y), reinterpret_cast<const int8_t*>(sv),
                   reinterpret_cast<const float*>(pos), reinterpret_cast<const float*>(wscale),
                   reinterpret_cast<const uint8_t*>(nv_is), reinterpret_cast<const int*>(ids),
-                  reinterpret_cast<const float*>(weights), reinterpret_cast<float*>(out));
+                  reinterpret_cast<const float*>(weights), reinterpret_cast<float*>(out), k_slots);
 }

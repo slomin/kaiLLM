@@ -101,6 +101,7 @@ class InklingLayer(nn.Module):
                 setattr(self, f"ctrl_{cc}_gain", _param(D, r))
                 setattr(self, f"ctrl_{cc}_forget", _param(D, r))
         self.eps = c.rms_norm_eps
+        self.loop_count = c.loop_count
         self.qk_clip, self.rel_clip_thr = c.qk_clip, c.relative_clip
         self.window = c.sliding_window if self.swa else None
         self.block = c.attn_res_block_size
@@ -170,8 +171,9 @@ class InklingLayer(nn.Module):
                     else None)
         release = self.release_projection_inputs
         if has_fused:
+            proj_streams = (T <= 32) and os.getenv("KAILLM_INKLING_FUSED_PROJ_STREAMS", "1") != "0"
             values = fused_proj.run_fused_projections(self, inputs, self._lin, self._lin_dynamic,
-                                                      use_streams=(T <= 32))
+                                                      use_streams=proj_streams)
             take = values.pop if release else values.get
             q, kp, vp = take('q_proj'), take('k_proj'), take('v_proj')
             dk, dv = take('k_conv_proj', None), take('v_conv_proj', None)
@@ -232,7 +234,7 @@ class InklingLayer(nn.Module):
                 sink = torch.cat([self._lin(a.sink_proj, row) for row in query_input.split(1, dim=0)], dim=0)
             else:
                 sink = take('sink_proj') if use_precomputed else self._lin(a.sink_proj, query_input)
-            if (not self.swa and os.environ.get("KAILLM_TRUST_ME_BRO") == "1"
+            if (not self.swa and blackwell.trust_me_bro_level() >= 1
                     and os.environ.get("KAILLM_T2_QUEST", "1") != "0"):
                 att = attend_prepped(kv, q, rel, sink, a.rel_bias, positions, 1.0 / math.sqrt(self.hd),
                                      self.window, self.extent)
@@ -321,29 +323,42 @@ class InklingLayer(nn.Module):
                 h = glue_cuda.ctrl_fused_ffn(h, messages, self, self.eps)
             else:
                 h = G.control(h, messages[:, 3], self.ctrl_ffn_down, self.ctrl_ffn_gain, self.ctrl_ffn_forget)
-        if os.environ.get("KAILLM_TRUST_ME_BRO") == "1":
-            k_eff = int(os.environ.get("KAILLM_T2_TOP_K", str(self.experts.k)))
+        tmb_level = blackwell.trust_me_bro_level()
+        if tmb_level >= 1:
+            is_inner_loop = self.looped and pass_index < (self.loop_count - 1)
+            if tmb_level >= 3:
+                def_k = 4 if is_inner_loop else 5
+            elif tmb_level == 2:
+                def_k = 5 if is_inner_loop else 6
+            else:
+                def_k = self.experts.k
+            env_k = os.environ.get("KAILLM_T2_LOOP_TOP_K") if is_inner_loop else None
+            if env_k is None:
+                env_k = os.environ.get("KAILLM_T2_TOP_K")
+            k_eff = max(1, min(self.experts.k, int(env_k) if env_k is not None else def_k))
             prune_ratio = float(os.environ.get("KAILLM_T2_PRUNE_RATIO", "0.0"))
-            k_min = int(os.environ.get("KAILLM_T2_K_MIN", str(k_eff)))
+            k_min = max(1, min(k_eff, int(os.environ.get("KAILLM_T2_K_MIN", str(k_eff)))))
         else:
             k_eff = self.experts.k
             prune_ratio = 0.0
             k_min = k_eff
-        custom_route = (k_eff != self.experts.k or prune_ratio > 0.0)
         # hn: the float32 ffn_norm output, the compensators' input (the fused routes write it into hn when given)
-        if (not custom_route and h.is_cuda and 1 <= T <= 24 and D == 2304 and dt == torch.bfloat16
+        if (h.is_cuda and 1 <= T <= 24 and D == 2304 and dt == torch.bfloat16
                 and self.router.shape[0] == 128 and self.experts.k == 8
                 and not chima_verifier.active() and os.getenv("KAILLM_INKLING_CUDA_ROUTE", "1") != "0"):
             hn = None if self.comp is None else torch.empty(T, D, dtype=torch.float32, device=h.device)
             h_dt, ids, w = glue_cuda.rms_pair_route(h, self.ffn_norm, self.eps, self.router, self.router_bias,
-                                                    self.experts.w_scale, h_f32=hn)
-        elif (not custom_route and h.is_cuda and T > 24 and D == 2304 and dt == torch.bfloat16
+                                                    self.experts.w_scale,
+                                                    k_eff=k_eff, prune_ratio=prune_ratio, k_min=k_min, h_f32=hn)
+        elif (h.is_cuda and T > 24 and D == 2304 and dt == torch.bfloat16
                 and self.router.shape[0] == 128 and self.experts.k == 8
                 and not chima_verifier.active() and os.getenv("KAILLM_INKLING_PREFILL_GLUE", "1") != "0"
                 and os.getenv("KAILLM_INKLING_CUDA_ROUTE", "1") != "0"):
             hn = None if self.comp is None else torch.empty(T, D, dtype=torch.float32, device=h.device)
             h_dt, ids, w = glue_cuda.rms_pair_route_prefill(h, self.ffn_norm, self.eps, self.router,
-                                                            self.router_bias, self.experts.w_scale, h_f32=hn)
+                                                            self.router_bias, self.experts.w_scale,
+                                                            k_eff=k_eff, prune_ratio=prune_ratio, k_min=k_min,
+                                                            h_f32=hn)
         else:
             h, h_dt = chima_verifier.ffn_pair(G.rms_pair, h, self.ffn_norm, self.eps, dt)
             ids, w = G.route(h, self.router, self.router_bias, k_eff, self.experts.w_scale,
@@ -499,7 +514,15 @@ class InklingModel(nn.Module, EagleModelMixin):
             x = visit(il, 0, x, blocks)
         prelude, prelude_blocks = x, list(blocks)
         bank = bank_out = None
+        skip_pass_raw = os.environ.get("KAILLM_T2_SKIP_PASS", "").strip() if blackwell.trust_me_bro_level() >= 3 else ""
+        skip_pass = int(skip_pass_raw) if skip_pass_raw.isdigit() else -1
         for p in range(c.loop_count):
+            if p == skip_pass and 0 < p < c.loop_count - 1:
+                for ip in range(c.loop_start, c.loop_end):
+                    if visit_index in self.aux_hidden_state_layers:
+                        aux.append(x.to(self.model_dtype))
+                    visit_index += 1
+                continue
             if p > 0:
                 bank, bank_out = blocks[len(prelude_blocks) + 1:], x
                 x, blocks = prelude, list(prelude_blocks)

@@ -175,10 +175,11 @@ def run_iq_moe(
     if packed.ndim == 3:
         from .iq_cuda import compute_fp8_prescale, run_iq_moe_cuda
         prescale = _FP8_PRESCALE.get(id(packed))
+        from . import blackwell
         if (
             prescale is None
             and ids.numel() >= 2048
-            and os.environ.get("KAILLM_TRUST_ME_BRO") == "1"
+            and blackwell.trust_me_bro_level() >= 1
             and os.environ.get("KAILLM_T2_FP8_MOE", "1") != "0"
             and os.environ.get("KAILLM_T2_FP8_WSCALE") is None
         ):

@@ -76,9 +76,10 @@ def fuse_inkling_projections(model, device: torch.device) -> int:
     if not humming_available() or torch.cuda.get_device_capability(device) < (8, 0):
         return 0
 
-    trust_me_bro = os.environ.get("KAILLM_TRUST_ME_BRO") == "1"
-    t2_quant_bf16 = trust_me_bro and os.environ.get("KAILLM_T2_Q4_DENSE", "1") != "0"
-    t2_quant_lmhead = trust_me_bro and os.environ.get("KAILLM_T2_Q4_LMHEAD", "1") != "0"
+    tmb_level = blackwell.trust_me_bro_level()
+    t2_quant_bf16 = tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_DENSE", "1") != "0"
+    t2_quant_lmhead = tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_LMHEAD", "1") != "0"
+    t2_lmhead_bits = int(os.environ.get("KAILLM_T2_BF16_LMHEAD_BITS", "4" if tmb_level >= 2 else "5"))
 
     total_fused = 0
     for layer in model.model.layers:
@@ -248,7 +249,7 @@ def fuse_inkling_projections(model, device: torch.device) -> int:
                 else:
                     del lm.qweight
                 hlin = quantize_weight_to_humming(
-                    w_b, bits=5, group_size=32, dtype=torch.bfloat16, a_quant="int8"
+                    w_b, bits=t2_lmhead_bits, group_size=32, dtype=torch.bfloat16, a_quant="int8"
                 ).humming
                 del w_b
                 if kind == "weight":

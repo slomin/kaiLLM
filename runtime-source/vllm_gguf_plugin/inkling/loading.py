@@ -11,12 +11,19 @@ _GGML_FROM_DTYPE = {torch.float32: 0, torch.float16: 1, torch.bfloat16: 30}
 def load_inkling_weights(model, weights) -> set[str]:
     from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+    from . import expert_offload
     from .moe import InklingExperts
 
+    device = next(model.parameters()).device
+    plan = expert_offload.begin_load_plan(model, device)
     params = dict(model.named_parameters())
     mods = dict(model.named_modules())
     loaded: set[str] = set()
     for name, w in weights:
+        if plan.host_embedding and name.startswith("model.embed_tokens."):
+            if expert_offload.store_host_gguf_embedding(model, name, w, device):
+                loaded.add(name)
+                continue
         if ".experts." in name:
             head, part, kind = name.rsplit(".", 2)
             experts = mods[head]
@@ -43,12 +50,18 @@ def load_inkling_weights(model, weights) -> set[str]:
         else:
             getattr(p, "weight_loader", default_weight_loader)(p, w)
         loaded.add(name)
-    device = next(model.parameters()).device
-    load_itq_experts(model, device)
+    # Release local parameter dict BEFORE fuse_inkling_projections / finalize_load_plan so
+    # deleted raw pre-Humming GGUF weights (570-650 MiB!) are freed immediately on GPU!
+    params.clear()
+    del params
+    if plan.host_embedding:
+        expert_offload.finalize_host_embedding(model)
     from .fused_proj import fuse_inkling_projections
     fuse_inkling_projections(model, device)
     from .comp import load_compensators
     load_compensators(model, device)       # nothing for a file without kaillm.inkling.comp.version
+    plan = expert_offload.finalize_load_plan(model, device, plan)
+    load_itq_experts(model, device)
     for name, m in mods.items():
         if isinstance(m, InklingExperts):
             m.finalize(device)
@@ -63,7 +76,8 @@ def load_itq_experts(model, device) -> int:
     import gguf
 
     from ..yaqa_gguf import load_yaqa_components, read_yaqa_manifest
-    from .itq_moe import ITQExpertStage, SplitGateUp
+    from . import expert_offload
+    from .itq_moe import SplitGateUp
 
     found: dict = {}
     for path in getattr(model, "gguf_paths", []):
@@ -74,7 +88,10 @@ def load_itq_experts(model, device) -> int:
             m = re.match(r"blk\.(\d+)\.ffn_(gate_up|gate|up|down)_exps\.weight$", name)
             if m is None:
                 raise ValueError(f"itq-moe tensor with an unknown name: {name}")
-            found[(int(m.group(1)), m.group(2))] = ITQExpertStage(desc, load_yaqa_components(reader, desc), device)
+            layer_idx = int(m.group(1))
+            found[(layer_idx, m.group(2))] = expert_offload.load_itq_stage_with_plan(
+                model, layer_idx, desc, load_yaqa_components(reader, desc), device
+            )
     layers = model.model.layers
     for (L, part), stage in found.items():
         ex = layers[L].experts

@@ -51,11 +51,13 @@ def build_cuda_library(source, contract, stem, architecture=None):
         frozen = resolve(native_assets, source, effective_contract, stem, target)
         if frozen is not None:
             return frozen
-    nvcc = shutil.which("nvcc")
-    if nvcc is None and os.getenv("CUDA_HOME"):
+    nvcc = None
+    if os.getenv("CUDA_HOME"):
         cand = Path(os.environ["CUDA_HOME"]) / "bin/nvcc"
         if cand.is_file():
             nvcc = str(cand)
+    if nvcc is None:
+        nvcc = shutil.which("nvcc")
     if nvcc is None:
         import sys as _sys
         for _cand in (

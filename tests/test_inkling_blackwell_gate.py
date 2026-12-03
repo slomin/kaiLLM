@@ -25,12 +25,21 @@ class BlackwellGate(unittest.TestCase):
                 patch.dict("os.environ", env or {}, clear=True):
             return blackwell.enabled(cuda())
 
-    def test_auto_is_compute_capability_12_0_only(self):
+    def test_auto_is_compute_capability_8_6_12_0_and_12_1(self):
+        self.assertTrue(self.check((8, 6)))
         self.assertTrue(self.check((12, 0)))
-        for capability in ((8, 6), (12, 1), (8, 9), (9, 0), (10, 0)):
+        self.assertTrue(self.check((12, 1)))
+        for capability in ((8, 9), (9, 0), (10, 0)):
             with self.subTest(capability=capability):
                 self.assertFalse(self.check(capability))
+        self.assertTrue(self.check((8, 6), {blackwell.ENV: "auto"}))
         self.assertTrue(self.check((12, 0), {blackwell.ENV: "auto"}))
+        self.assertTrue(self.check((12, 1), {blackwell.ENV: "auto"}))
+
+    def test_trust_me_bro_levels(self):
+        for raw, expected in (("", 0), ("0", 0), ("1", 1), ("2", 2), ("3", 3), ("9", 3), ("true", 1)):
+            with patch.dict("os.environ", {"KAILLM_TRUST_ME_BRO": raw}, clear=True):
+                self.assertEqual(blackwell.trust_me_bro_level(), expected)
 
     def test_overrides(self):
         self.assertFalse(self.check((12, 0), {blackwell.ENV: "0"}))

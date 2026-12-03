@@ -152,7 +152,7 @@
           "forward_context.py": "86959aa929096135a7384fb8391f8b17fbd6e5b7d68db83b5b6dced9878c9de2",
           "model_executor/layers/mamba/short_conv.py": "4e90df098f1b62fd985281aee685f061b69d0180e8307e6e7b543fa093cb1dde",
           "model_executor/models/hy_v4_flash.py": "a97b997d738583b20aa736b1f5effa72ce584e44f83d8674ac447117e6145ec6",
-          "model_executor/models/inkling2_loop.py": "5e1cc6bdff26cd8cf5cf67841bce74ae48a449f2a5c44d7c85b2539f8010586d",
+          "model_executor/models/inkling2_loop.py": "588cfc97aebb21cf82697f1f7d7b0747d12958b2e9a387219710e26c03867b03",
           "model_executor/models/lfm3.py": "e379d909654f57862bfd5b796d1ab831915333d4ee644bc4db432e1e35877d95",
           "transformers_utils/configs/hy_v4_flash.py": "769f5a368ca73692eef504cc596a69dab4ec13059a1f9128d7ae112d4238520d",
           "transformers_utils/configs/inkling2_loop.py": "a5aca699d3e25c6daff338d319059ef8901024c9a2f298157fdfa375e043c972",
@@ -169,7 +169,7 @@
           "v1/worker/gpu/warmup.py": "f567db5befe462f4ef5f5be0aeb4aad461c1e729f8066dc3987a1db3e79d055c",
           "entrypoints/openai/chat_completion/protocol.py": "f82ad6194b8f3dd9f490667a82fdee337a3df2664b27cb2a98b848374b18dd84",
           "entrypoints/generate/base/protocol.py": "07eb8f33c12d44406f66e2050381b1f7fde7df94632d89026391f190d1656653",
-          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "df6510082ad84bc0af622d23b18ba9ce9c98a99c405e4e37fcecaa5dd4276a07"
+          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "41defdd1412cb7e73d5c78d2b11b2820861ae752f3b2664fe0845574f95e8120"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
@@ -304,7 +304,7 @@
           "forward_context.py": "86959aa929096135a7384fb8391f8b17fbd6e5b7d68db83b5b6dced9878c9de2",
           "model_executor/layers/mamba/short_conv.py": "4e90df098f1b62fd985281aee685f061b69d0180e8307e6e7b543fa093cb1dde",
           "model_executor/models/hy_v4_flash.py": "a97b997d738583b20aa736b1f5effa72ce584e44f83d8674ac447117e6145ec6",
-          "model_executor/models/inkling2_loop.py": "5e1cc6bdff26cd8cf5cf67841bce74ae48a449f2a5c44d7c85b2539f8010586d",
+          "model_executor/models/inkling2_loop.py": "588cfc97aebb21cf82697f1f7d7b0747d12958b2e9a387219710e26c03867b03",
           "model_executor/models/lfm3.py": "e379d909654f57862bfd5b796d1ab831915333d4ee644bc4db432e1e35877d95",
           "transformers_utils/configs/hy_v4_flash.py": "769f5a368ca73692eef504cc596a69dab4ec13059a1f9128d7ae112d4238520d",
           "transformers_utils/configs/inkling2_loop.py": "a5aca699d3e25c6daff338d319059ef8901024c9a2f298157fdfa375e043c972",
@@ -321,7 +321,7 @@
           "v1/worker/gpu/warmup.py": "f567db5befe462f4ef5f5be0aeb4aad461c1e729f8066dc3987a1db3e79d055c",
           "entrypoints/openai/chat_completion/protocol.py": "f82ad6194b8f3dd9f490667a82fdee337a3df2664b27cb2a98b848374b18dd84",
           "entrypoints/generate/base/protocol.py": "07eb8f33c12d44406f66e2050381b1f7fde7df94632d89026391f190d1656653",
-          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "df6510082ad84bc0af622d23b18ba9ce9c98a99c405e4e37fcecaa5dd4276a07"
+          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "41defdd1412cb7e73d5c78d2b11b2820861ae752f3b2664fe0845574f95e8120"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
@@ -413,7 +413,7 @@
           "forward_context.py": "86959aa929096135a7384fb8391f8b17fbd6e5b7d68db83b5b6dced9878c9de2",
           "model_executor/layers/mamba/short_conv.py": "4e90df098f1b62fd985281aee685f061b69d0180e8307e6e7b543fa093cb1dde",
           "model_executor/models/hy_v4_flash.py": "a97b997d738583b20aa736b1f5effa72ce584e44f83d8674ac447117e6145ec6",
-          "model_executor/models/inkling2_loop.py": "5e1cc6bdff26cd8cf5cf67841bce74ae48a449f2a5c44d7c85b2539f8010586d",
+          "model_executor/models/inkling2_loop.py": "588cfc97aebb21cf82697f1f7d7b0747d12958b2e9a387219710e26c03867b03",
           "model_executor/models/lfm3.py": "e379d909654f57862bfd5b796d1ab831915333d4ee644bc4db432e1e35877d95",
           "transformers_utils/configs/hy_v4_flash.py": "769f5a368ca73692eef504cc596a69dab4ec13059a1f9128d7ae112d4238520d",
           "transformers_utils/configs/inkling2_loop.py": "a5aca699d3e25c6daff338d319059ef8901024c9a2f298157fdfa375e043c972",
@@ -428,7 +428,7 @@
           "v1/worker/gpu/spec_decode/ngram/single_active.py": "a5d90b20aa5246e32d3271edd23b61c456d598f143d99496df990a00ac6f8987",
           "v1/worker/gpu/spec_decode/ngram/speculator.py": "65d44f7a062d80c0d1a7fb0537b1b72ee82a4418d9aee06c068e3f6db26ac6a7",
           "v1/worker/gpu/warmup.py": "f567db5befe462f4ef5f5be0aeb4aad461c1e729f8066dc3987a1db3e79d055c",
-          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "df6510082ad84bc0af622d23b18ba9ce9c98a99c405e4e37fcecaa5dd4276a07"
+          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "41defdd1412cb7e73d5c78d2b11b2820861ae752f3b2664fe0845574f95e8120"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."

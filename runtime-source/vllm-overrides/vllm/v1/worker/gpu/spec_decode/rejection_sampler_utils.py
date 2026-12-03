@@ -13,6 +13,22 @@ from vllm.v1.worker.gpu.sample.gumbel import (
 )
 from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_block_argmax
 
+# Persistent per-(device, max_num_reqs) rolling 128-token history ring buffers
+# used ONLY when LOSSY_MODE=True (--trust-me-bro 2/3) to prevent n-gram loops.
+_LOSSY_HIST_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_lossy_hist(device: torch.device, max_num_reqs: int) -> tuple[torch.Tensor, torch.Tensor]:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (idx, int(max_num_reqs))
+    buf = _LOSSY_HIST_CACHE.get(key)
+    if buf is None:
+        hist = torch.full((max_num_reqs, 128), -1, dtype=torch.int32, device=device)
+        last_pos = torch.full((max_num_reqs,), -1, dtype=torch.int64, device=device)
+        buf = (hist, last_pos)
+        _LOSSY_HIST_CACHE[key] = buf
+    return buf
+
 
 @triton.jit
 def _compute_max_and_sumexp(logits):
@@ -578,7 +594,16 @@ def _rejection_kernel(
     lossy_log_beta,
     lossy_log_min_p,
     lossy_max_gap,
+    lossy_tight_gap,
+    lossy_log_conf_thr,
     lossy_greedy_gap,
+    lossy_exact_period,
+    # [max_num_reqs, 128] int32 rolling token history (LOSSY_MODE only)
+    lossy_hist_ptr,
+    # [max_num_reqs] int64 last verified pos (LOSSY_MODE only)
+    lossy_last_pos_ptr,
+    # [num_reqs] int64 banned loop token for _resample_kernel (LOSSY_MODE only)
+    lossy_ban_tok_ptr,
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
@@ -595,6 +620,36 @@ def _rejection_kernel(
     seed = tl.load(seed_ptr + req_state_idx)
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
     is_greedy = temp == 0.0
+
+    ban_tok = tl.full((), -1, tl.int64)
+    if LOSSY_MODE:
+        pos0 = tl.load(pos_ptr + start_idx).to(tl.int64)
+        anchor_tok0 = tl.load(draft_sampled_ptr + start_idx).to(tl.int32)
+        last_p = tl.load(lossy_last_pos_ptr + req_state_idx)
+        hist_base = lossy_hist_ptr + req_state_idx * 128
+        hist_at_pos0 = tl.load(hist_base + (pos0 & 127))
+        is_new_req = (
+            (last_p < 0)
+            | (pos0 < last_p)
+            | (pos0 > last_p + 32)
+            | ((pos0 == last_p) & (hist_at_pos0 != anchor_tok0))
+        )
+        idx128 = tl.arange(0, 128)
+        if is_new_req:
+            tl.store(hist_base + idx128, tl.full((128,), -1, tl.int32))
+        s0 = (pos0 - 127 + idx128) & 127
+        s1 = (pos0 - 128 + idx128) & 127
+        s2 = (pos0 - 129 + idx128) & 127
+        s3 = (pos0 - 130 + idx128) & 127
+        s4 = (pos0 - 131 + idx128) & 127
+        hist_t0 = tl.where(is_new_req, -1, tl.load(hist_base + s0))
+        hist_t1 = tl.where(is_new_req, -1, tl.load(hist_base + s1))
+        hist_t2 = tl.where(is_new_req, -1, tl.load(hist_base + s2))
+        hist_t3 = tl.where(is_new_req, -1, tl.load(hist_base + s3))
+        hist_t4 = tl.where(is_new_req, -1, tl.load(hist_base + s4))
+        hist_pm1 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 1) & 127))).to(tl.int64)
+        hist_pm2 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 2) & 127))).to(tl.int64)
+        hist_pm3 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 3) & 127))).to(tl.int64)
 
     accepted_length = tl.zeros((), tl.int64)
     # Freeze the accepted prefix and recovery stats until the window is confirmed.
@@ -639,6 +694,81 @@ def _rejection_kernel(
                     rate = tl.load(synthetic_conditional_rates_ptr + i)
                     accepted = u < rate
                 elif LOSSY_MODE:
+                    prev_token = tl.load(draft_sampled_ptr + logit_idx).to(tl.int64)
+                    prev2_token = tl.where(
+                        i == 0,
+                        hist_pm1,
+                        tl.load(
+                            draft_sampled_ptr + tl.maximum(0, logit_idx - 1),
+                            mask=i > 0,
+                            other=-1,
+                        ).to(tl.int64),
+                    )
+                    prev3_token = tl.where(
+                        i == 0,
+                        hist_pm2,
+                        tl.where(
+                            i == 1,
+                            hist_pm1,
+                            tl.load(
+                                draft_sampled_ptr + tl.maximum(0, logit_idx - 2),
+                                mask=i > 1,
+                                other=-1,
+                            ).to(tl.int64),
+                        ),
+                    )
+                    prev4_token = tl.where(
+                        i == 0,
+                        hist_pm3,
+                        tl.where(
+                            i == 1,
+                            hist_pm2,
+                            tl.where(
+                                i == 2,
+                                hist_pm1,
+                                tl.load(
+                                    draft_sampled_ptr + tl.maximum(0, logit_idx - 3),
+                                    mask=i > 2,
+                                    other=-1,
+                                ).to(tl.int64),
+                            ),
+                        ),
+                    )
+                    c32 = draft_sampled.to(tl.int32)
+                    p1_32 = prev_token.to(tl.int32)
+                    p2_32 = prev2_token.to(tl.int32)
+                    p3_32 = prev3_token.to(tl.int32)
+                    p4_32 = prev4_token.to(tl.int32)
+                    bi_rep = tl.sum(
+                        ((idx128 >= 104) & (hist_t1 == p1_32) & (hist_t0 == c32)).to(tl.int32)
+                    ) > 0
+                    tri_rep = tl.sum(
+                        (
+                            (idx128 >= 2)
+                            & (hist_t2 == p2_32)
+                            & (hist_t1 == p1_32)
+                            & (hist_t0 == c32)
+                        ).to(tl.int32)
+                    ) > 0
+                    gram5_rep = tl.sum(
+                        (
+                            (idx128 >= 4)
+                            & (hist_t4 == p4_32)
+                            & (hist_t3 == p3_32)
+                            & (hist_t2 == p2_32)
+                            & (hist_t1 == p1_32)
+                            & (hist_t0 == c32)
+                        ).to(tl.int32)
+                    ) > 0
+                    in_loop = (
+                        (draft_sampled == prev_token)
+                        | (draft_sampled == prev2_token)
+                        | bi_rep
+                        | tri_rep
+                    )
+                    allow_relax = (~in_loop) & (~is_new_req) & (
+                        (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
+                    )
                     target_logit = tl.load(
                         target_logits_ptr
                         + logit_idx * target_logits_stride
@@ -654,9 +784,13 @@ def _rejection_kernel(
                         PADDED_VOCAB_NUM_BLOCKS,
                     )
                     accepted = (target_argmax == draft_sampled) | (
-                        (lossy_greedy_gap > 0.0)
+                        allow_relax
+                        & (lossy_greedy_gap > 0.0)
                         & (target_logit >= target_max_logit - lossy_greedy_gap)
                     )
+                    hit_g5 = gram5_rep & is_valid_draft
+                    accepted = tl.where(hit_g5, False, accepted)
+                    ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
                 else:
                     accepted = target_argmax == draft_sampled
                 accepted &= is_valid_draft
@@ -737,6 +871,82 @@ def _rejection_kernel(
                     rate = tl.load(synthetic_conditional_rates_ptr + i)
                     accepted = u < rate
                 elif LOSSY_MODE:
+                    prev_token = tl.load(draft_sampled_ptr + logit_idx).to(tl.int64)
+                    prev2_token = tl.where(
+                        i == 0,
+                        hist_pm1,
+                        tl.load(
+                            draft_sampled_ptr + tl.maximum(0, logit_idx - 1),
+                            mask=i > 0,
+                            other=-1,
+                        ).to(tl.int64),
+                    )
+                    prev3_token = tl.where(
+                        i == 0,
+                        hist_pm2,
+                        tl.where(
+                            i == 1,
+                            hist_pm1,
+                            tl.load(
+                                draft_sampled_ptr + tl.maximum(0, logit_idx - 2),
+                                mask=i > 1,
+                                other=-1,
+                            ).to(tl.int64),
+                        ),
+                    )
+                    prev4_token = tl.where(
+                        i == 0,
+                        hist_pm3,
+                        tl.where(
+                            i == 1,
+                            hist_pm2,
+                            tl.where(
+                                i == 2,
+                                hist_pm1,
+                                tl.load(
+                                    draft_sampled_ptr + tl.maximum(0, logit_idx - 3),
+                                    mask=i > 2,
+                                    other=-1,
+                                ).to(tl.int64),
+                            ),
+                        ),
+                    )
+                    c32 = draft_sampled.to(tl.int32)
+                    p1_32 = prev_token.to(tl.int32)
+                    p2_32 = prev2_token.to(tl.int32)
+                    p3_32 = prev3_token.to(tl.int32)
+                    p4_32 = prev4_token.to(tl.int32)
+                    bi_rep = tl.sum(
+                        ((idx128 >= 104) & (hist_t1 == p1_32) & (hist_t0 == c32)).to(tl.int32)
+                    ) > 0
+                    tri_rep = tl.sum(
+                        (
+                            (idx128 >= 2)
+                            & (hist_t2 == p2_32)
+                            & (hist_t1 == p1_32)
+                            & (hist_t0 == c32)
+                        ).to(tl.int32)
+                    ) > 0
+                    gram5_rep = tl.sum(
+                        (
+                            (idx128 >= 4)
+                            & (hist_t4 == p4_32)
+                            & (hist_t3 == p3_32)
+                            & (hist_t2 == p2_32)
+                            & (hist_t1 == p1_32)
+                            & (hist_t0 == c32)
+                        ).to(tl.int32)
+                    ) > 0
+                    in_loop = (
+                        (draft_sampled == prev_token)
+                        | (draft_sampled == prev2_token)
+                        | bi_rep
+                        | tri_rep
+                    )
+                    allow_relax = (~in_loop) & (~is_new_req) & (
+                        (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
+                    )
+                    exact_accept = target_logprob > tl.log(u) + draft_logprob
                     target_max_logit = _compute_global_target_max(
                         target_local_max_ptr,
                         target_local_max_stride,
@@ -745,14 +955,23 @@ def _rejection_kernel(
                         PADDED_VOCAB_NUM_BLOCKS,
                     )
                     target_max_logprob = target_max_logit - step_target_lse
-                    accepted = (
-                        (target_logprob + lossy_log_beta > tl.log(u) + draft_logprob)
-                        | (target_logprob >= lossy_log_min_p)
+                    is_high_conf = target_max_logprob >= lossy_log_conf_thr
+                    eff_gap = tl.where(is_high_conf, lossy_tight_gap, lossy_max_gap)
+                    eff_log_beta = tl.where(is_high_conf, 0.5 * lossy_log_beta, lossy_log_beta)
+                    relaxed_accept = (
+                        (target_logprob + eff_log_beta > tl.log(u) + draft_logprob)
+                        | ((~is_high_conf) & (target_logprob >= lossy_log_min_p))
                         | (
-                            (lossy_max_gap >= 0.0)
-                            & (target_logprob >= target_max_logprob - lossy_max_gap)
+                            (eff_gap >= 0.0)
+                            & (target_logprob >= target_max_logprob - eff_gap)
                         )
-                    ) & (target_logprob > float("-inf"))
+                    )
+                    accepted = (exact_accept | (allow_relax & relaxed_accept)) & (
+                        target_logprob > float("-inf")
+                    )
+                    hit_g5 = gram5_rep & is_valid_draft & (target_logprob < -0.05)
+                    accepted = tl.where(hit_g5, False, accepted)
+                    ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
                 else:
                     # Probability ratio test: p(x) > u * q(x)
                     # Equivalent log form: log_p(x) > log(u) + log_q(x)
@@ -825,6 +1044,8 @@ def _rejection_kernel(
             )
     tl.store(target_rejected_logsumexp_ptr + req_idx, target_lse)
     tl.store(draft_rejected_logsumexp_ptr + req_idx, draft_lse)
+    if LOSSY_MODE:
+        tl.store(lossy_ban_tok_ptr + req_idx, ban_tok)
 
 
 @triton.jit
@@ -906,6 +1127,8 @@ def _resample_kernel(
     watermark_key_0,
     watermark_key_1,
     lossy_log_beta,
+    # [num_reqs] int64 banned loop token (LOSSY_MODE only)
+    lossy_ban_tok_ptr,
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
@@ -925,7 +1148,9 @@ def _resample_kernel(
 
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
     is_bonus = resample_token_idx == end_idx - 1
-    if temp == 0.0 and not is_bonus:
+    ban_tok = tl.load(lossy_ban_tok_ptr + req_idx) if LOSSY_MODE else tl.full((), -1, tl.int64)
+    has_ban = LOSSY_MODE and (ban_tok >= 0) and (not is_bonus)
+    if temp == 0.0 and not is_bonus and not has_ban:
         # Greedy + non-bonus token. No resampling needed because
         # the target argmax is already in the sampled tensor.
         return
@@ -966,7 +1191,14 @@ def _resample_kernel(
             & (temp != 0.0)
         )
 
-    if is_bonus or not is_valid_rejected_draft:
+    if has_ban:
+        # Hard 5-gram loop break: sample cleanly from target excluding the repeating token.
+        residual_logits = tl.where(
+            block != ban_tok,
+            target_logits,
+            float("-inf"),
+        ).to(tl.float32)
+    elif is_bonus or not is_valid_rejected_draft:
         # Bonus token (no rejections) or -1 placeholder token. In either case,
         # directly use the target logits.
         residual_logits = target_logits
@@ -1100,55 +1332,75 @@ def _insert_resampled_kernel(
     resample_num_blocks,
     # [num_reqs + 1]
     cu_num_logits_ptr,
-    # [num_reqs]
+    # [num_logits]
     expanded_idx_mapping_ptr,
     # [max_num_reqs]
     temp_ptr,
+    # [num_logits] (LOSSY_MODE only)
+    draft_sampled_ptr,
+    # [num_logits] (LOSSY_MODE only)
+    pos_ptr,
+    # [max_num_reqs, 128] int32 (LOSSY_MODE only)
+    lossy_hist_ptr,
+    # [max_num_reqs] int64 (LOSSY_MODE only)
+    lossy_last_pos_ptr,
+    # [num_reqs] int64 (LOSSY_MODE only)
+    lossy_ban_tok_ptr,
     PADDED_RESAMPLE_NUM_BLOCKS: tl.constexpr,
+    LOSSY_MODE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     num_sampled = tl.load(num_sampled_ptr + req_idx)
-    start_idx = tl.load(cu_num_logits_ptr + req_idx)
-    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
     resample_token_idx = start_idx + num_sampled
-    req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx)
+    req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx).to(tl.int64)
 
     # Increment the number of sampled tokens.
     tl.store(num_sampled_ptr + req_idx, num_sampled + 1)
 
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
     is_bonus = resample_token_idx == end_idx - 1
-    if temp == 0.0 and not is_bonus:
-        # Greedy + non-bonus token. The target argmax is already
-        # in the sampled tensor.
-        return
+    ban_tok = tl.load(lossy_ban_tok_ptr + req_idx) if LOSSY_MODE else tl.full((), -1, tl.int64)
+    has_ban = LOSSY_MODE and (ban_tok >= 0) and (not is_bonus)
+    if not (temp == 0.0 and not is_bonus and not has_ban):
+        # Insert the resampled token.
+        block = tl.arange(0, PADDED_RESAMPLE_NUM_BLOCKS)
+        mask = block < resample_num_blocks
+        resampled_local_max = tl.load(
+            resampled_local_max_ptr + req_idx * resampled_local_max_stride + block,
+            mask=mask,
+            other=float("-inf"),
+        )
+        # NaN max values (from NaN target logits) make tl.argmax return an
+        # out-of-range block index (into the padded region), causing an OOB read
+        # of resampled_local_argmax. Map NaN to -inf so argmax stays in range.
+        resampled_local_max = tl.where(
+            resampled_local_max != resampled_local_max,
+            float("-inf"),
+            resampled_local_max,
+        )
+        resampled_max_block_idx = tl.argmax(resampled_local_max, axis=0)
+        resampled = tl.load(
+            resampled_local_argmax_ptr
+            + req_idx * resampled_local_argmax_stride
+            + resampled_max_block_idx,
+        )
+        tl.store(
+            sampled_ptr + req_idx * sampled_stride + num_sampled,
+            resampled,
+        )
 
-    # Insert the resampled token.
-    block = tl.arange(0, PADDED_RESAMPLE_NUM_BLOCKS)
-    mask = block < resample_num_blocks
-    resampled_local_max = tl.load(
-        resampled_local_max_ptr + req_idx * resampled_local_max_stride + block,
-        mask=mask,
-        other=float("-inf"),
-    )
-    # NaN max values (from NaN target logits) make tl.argmax return an
-    # out-of-range block index (into the padded region), causing an OOB read
-    # of resampled_local_argmax. Map NaN to -inf so argmax stays in range.
-    resampled_local_max = tl.where(
-        resampled_local_max != resampled_local_max,
-        float("-inf"),
-        resampled_local_max,
-    )
-    resampled_max_block_idx = tl.argmax(resampled_local_max, axis=0)
-    resampled = tl.load(
-        resampled_local_argmax_ptr
-        + req_idx * resampled_local_argmax_stride
-        + resampled_max_block_idx,
-    )
-    tl.store(
-        sampled_ptr + req_idx * sampled_stride + num_sampled,
-        resampled,
-    )
+    if LOSSY_MODE:
+        pos0 = tl.load(pos_ptr + start_idx).to(tl.int64)
+        anchor_tok = tl.load(draft_sampled_ptr + start_idx).to(tl.int32)
+        hist_base = lossy_hist_ptr + req_state_idx * 128
+        tl.store(hist_base + (pos0 & 127), anchor_tok)
+        n_emit = num_sampled + 1
+        for k in range(n_emit):
+            tok = tl.load(sampled_ptr + req_idx * sampled_stride + k).to(tl.int32)
+            tl.store(hist_base + ((pos0 + 1 + k) & 127), tok)
+        tl.store(lossy_last_pos_ptr + req_state_idx, pos0 + n_emit)
 
 
 def rejection_sample(
@@ -1364,28 +1616,62 @@ def rejection_sample(
         cumulative_log_p = None
         local_residual_mass = None
 
-    # Opt-in (--trust-me-bro + KAILLM_T2_LOSSY_SPEC=1) relaxed speculative acceptance:
-    # Default is exact speculative acceptance (KAILLM_T2_LOSSY_SPEC=0) so --trust-me-bro --dspark
-    # keeps exact speculative verification while retaining dense/MoE and Quest-in-Verify speedups.
+    # Opt-in (--trust-me-bro) relaxed speculative acceptance:
+    #   Level 1: exact by default (KAILLM_T2_LOSSY_SPEC=0); opt-in KAILLM_T2_LOSSY_SPEC=1 uses mild beta=1.35.
+    #   Level 2: calibrated anti-looping entropy-gated lossy spec enabled by default.
+    #   Level 3: wild anti-looping entropy-gated lossy spec enabled by default.
+    _tmb_raw = os.environ.get("KAILLM_TRUST_ME_BRO", "0").strip().lower()
+    if _tmb_raw in ("true", "yes", "on"):
+        tmb_level = 1
+    else:
+        try:
+            tmb_level = max(0, min(3, int(_tmb_raw)))
+        except ValueError:
+            tmb_level = 0
+    default_lossy = "1" if tmb_level >= 2 else "0"
     lossy_mode = (
-        os.environ.get("KAILLM_TRUST_ME_BRO") == "1"
-        and os.environ.get("KAILLM_T2_LOSSY_SPEC", "0") == "1"
+        tmb_level >= 1
+        and os.environ.get("KAILLM_T2_LOSSY_SPEC", default_lossy) == "1"
         and not use_block_verification
         and synthetic_conditional_rates is None
         and fly_window_size == 0
     )
     if lossy_mode:
-        lossy_beta = max(1.0, float(os.environ.get("KAILLM_T2_SPEC_BETA", "1.35")))
+        if tmb_level >= 3:
+            def_beta, def_min_p, def_gap, def_tight, def_conf, def_ggap, def_per = (
+                "3.0", "0.02", "2.2", "0.40", "0.85", "0.75", "12"
+            )
+        elif tmb_level == 2:
+            def_beta, def_min_p, def_gap, def_tight, def_conf, def_ggap, def_per = (
+                "1.6", "0.0", "1.0", "0.20", "0.80", "0.25", "16"
+            )
+        else:
+            def_beta, def_min_p, def_gap, def_tight, def_conf, def_ggap, def_per = (
+                "1.35", "0.0", "-1.0", "-1.0", "1.0", "0.10", "0"
+            )
+        lossy_beta = max(1.0, float(os.environ.get("KAILLM_T2_SPEC_BETA", def_beta)))
         lossy_log_beta = math.log(lossy_beta)
-        min_p = float(os.environ.get("KAILLM_T2_SPEC_MIN_P", "0.0"))
+        min_p = float(os.environ.get("KAILLM_T2_SPEC_MIN_P", def_min_p))
         lossy_log_min_p = math.log(min_p) if 0.0 < min_p <= 1.0 else 1.0
-        lossy_max_gap = float(os.environ.get("KAILLM_T2_SPEC_MAX_GAP", "-1.0"))
-        lossy_greedy_gap = float(os.environ.get("KAILLM_T2_SPEC_GREEDY_GAP", "0.10"))
+        lossy_max_gap = float(os.environ.get("KAILLM_T2_SPEC_MAX_GAP", def_gap))
+        lossy_tight_gap = float(os.environ.get("KAILLM_T2_SPEC_TIGHT_GAP", def_tight))
+        conf_thr = float(os.environ.get("KAILLM_T2_SPEC_CONF_THR", def_conf))
+        lossy_log_conf_thr = math.log(conf_thr) if 0.0 < conf_thr < 1.0 else 1.0
+        lossy_greedy_gap = float(os.environ.get("KAILLM_T2_SPEC_GREEDY_GAP", def_ggap))
+        lossy_exact_period = int(os.environ.get("KAILLM_T2_SPEC_EXACT_PERIOD", def_per))
+        lossy_hist, lossy_last_pos = _get_lossy_hist(target_logits.device, temperature.shape[0])
+        lossy_ban_tok = draft_sampled.new_empty(num_reqs, dtype=torch.int64)
     else:
         lossy_log_beta = 0.0
         lossy_log_min_p = 1.0
         lossy_max_gap = -1.0
+        lossy_tight_gap = -1.0
+        lossy_log_conf_thr = 1.0
         lossy_greedy_gap = 0.0
+        lossy_exact_period = 0
+        lossy_hist = None
+        lossy_last_pos = None
+        lossy_ban_tok = None
 
     # Sample up until the first rejected/bonus token, and store
     # the step.
@@ -1431,7 +1717,13 @@ def rejection_sample(
         lossy_log_beta,
         lossy_log_min_p,
         lossy_max_gap,
+        lossy_tight_gap,
+        lossy_log_conf_thr,
         lossy_greedy_gap,
+        lossy_exact_period,
+        lossy_hist,
+        lossy_last_pos,
+        lossy_ban_tok,
         vocab_num_blocks,
         PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
         HAS_DRAFT_LOGITS=has_draft_logits,
@@ -1481,6 +1773,7 @@ def rejection_sample(
         watermark_key_0,
         watermark_key_1,
         lossy_log_beta,
+        lossy_ban_tok,
         vocab_size,
         BLOCK_SIZE=RESAMPLE_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
@@ -1505,6 +1798,12 @@ def rejection_sample(
         cu_num_logits,
         expanded_idx_mapping,
         temperature,
+        draft_sampled,
+        pos,
+        lossy_hist,
+        lossy_last_pos,
+        lossy_ban_tok,
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
+        LOSSY_MODE=lossy_mode,
     )
     return sampled, num_sampled

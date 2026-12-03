@@ -12,6 +12,23 @@ inference, and exposes an OpenAI-compatible API. [vLLM](https://github.com/vllm-
 
 ## Updates
 
+- **December 3, 2026 · Available on `main`.** Cross-architecture Inkling 2 Mini
+  optimizations across Blackwell (`sm_120` RTX 5090, `sm_121` DGX Spark GB10)
+  and Ampere (`sm_86` RTX 3080 10 GB and RTX 3050 6 GB), keeping an exact BF16
+  KV cache across all GPUs and modes: Triton Tensor-Core Split-K paged draft
+  attention (`19.4×` faster draft attention on RTX 5090), inlined ITQ `(4,4)`
+  decode with race-free hybrid ITQ+NVFP4 side-stream overlap, GB10 L2-aware
+  chunking and batch-64 exact serving (up to 22 GB `UD-Q8_K_XL`), Ampere
+  `sm_86` exact kernel tuning, automatic Looped-First CPU-RAM expert offloading
+  with an AVX2+FMA+F16C CUDA-Graph HostNode engine and host input embeddings
+  (running up to 16 GB `UD-Q4_K_M` and 57k BF16 context on a 6 GB RTX 3050),
+  and 3-level [`--trust-me-bro 1|2|3`](#opt-in-approximate-optimizations---trust-me-bro)
+  with a hard 5-gram anti-looping lossy speculation guard.
+  [Release notes](docs/release-notes.md#december-3-2026) ·
+  [RTX 5090](speed.md#gpu-5090-1-model-inkling) ·
+  [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) ·
+  [RTX 3080](speed.md#gpu-3080-1-model-inkling) ·
+  [RTX 3050](speed.md#gpu-3050-1-model-inkling)
 - **December 3, 2026 · Available on `main`.** Support for the new 5 GB Inkling 2 Mini
   [Chimachima](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) `Q1_0_XS`.
   kaiLLM now loads the dense low-rank MoE compensators stored in this file
@@ -65,10 +82,12 @@ These batch-one decode highlights each use 65,536 output tokens.
 
 | GPU | Checkpoint | Input and mode | Decode (tok/s) |
 |---|---|---|---:|
-| [RTX 5090](speed.md#gpu-5090-1-inkling-dec2) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose tokens, exact, temperature 1.0 | 177.2 |
+| [RTX 5090](speed.md#gpu-5090-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose / code tokens, exact, temperature 1.0 | 179.9 / 181.0 |
+| [RTX 5090](speed.md#gpu-5090-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose / code tokens, `--trust-me-bro 3 --dspark --spec-tokens 6` | 230.2 / 378.2 |
 | [RTX 5080](speed.md#gpu-5080-1-inkling-dec2) | Inkling 2 Mini kaiPTQ `Q2_K_XXS` | 4,096 prose tokens, exact, temperature 1.0 | 119.6 |
 | [RTX 5080](speed.md#gpu-5080-1-model-lfm) | LFM3 1.7B `QAD-Q4_0` | 8,192 code tokens, plain, greedy | 366.0 |
-| [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) | Inkling 2 Mini kaiPTQ `Q3_K_S` | 8,192 prose tokens, DSpark-3, model-recommended sampling | 45.1 |
+| [DGX Spark](speed.md#gpu-dgx-spark-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XXS` | 4,096 prose tokens, exact, temperature 1.0 | 45.4 |
+| [DGX Spark](speed.md#gpu-dgx-spark-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose tokens, `--trust-me-bro 3 --dspark --spec-tokens 6` | 61.4 |
 
 ## Models
 
@@ -82,7 +101,7 @@ The GPU links open the corresponding results in the speed report.
 | **LFM3 1.7B** | [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) (QAD-Q4_0) · [kaitchup/LFM3-1.7B-suisui-GGUF](https://huggingface.co/kaitchup/LFM3-1.7B-suisui-GGUF) (Q4_0_XS) · [kaitchup/LFM3-1.7B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/LFM3-1.7B-chimachima-kaiPTQ) (ITQ 750 MB) | [RTX 3090](speed.md#gpu-3090-1-model-lfm) · [RTX 5070 Ti](speed.md#gpu-5070-ti-1-model-lfm) · [RTX 5080](speed.md#gpu-5080-1-model-lfm) · [RTX 5090](speed.md#gpu-5090-1-model-lfm) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-lfm) |
 | **DaisyRose 27B** | [kaitchup/DaisyRose-27B-dondon-GGUF](https://huggingface.co/kaitchup/DaisyRose-27B-dondon-GGUF) (IQ2_M) · [kaitchup/DaisyRose-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/DaisyRose-27B-chimachima-kaiPTQ) (Q2_K_XS) | [RTX 3090](speed.md#gpu-3090-1-model-daisy) · [RTX 5090](speed.md#gpu-5090-1-model-daisy) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-daisy) |
 | **Qwen3.8 27B** | [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (UD-Q2_K_XL) · [kaitchup/Qwen3.8-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen3.8-27B-chimachima-kaiPTQ) (Q2_K_XXS) | [RTX 3090](speed.md#gpu-3090-1-model-qwen) · [RTX 5080](speed.md#gpu-5080-1-model-qwen) · [RTX 5090](speed.md#gpu-5090-1-model-qwen) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen) |
-| **Inkling 2 Mini** | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (UD-IQ1_M, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL) · [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) (IQ4_NL) · [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) (Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) · [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (Q1_0_XS, Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) | [RTX 3060](speed.md#gpu-3060-1-model-inkling) · [RTX 3090](speed.md#gpu-3090-1-model-inkling) · [RTX 5070 Ti](speed.md#gpu-5070-ti-1-model-inkling) · [RTX 5080](speed.md#gpu-5080-1-model-inkling) · [RTX 5090](speed.md#gpu-5090-1-model-inkling) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-inkling) · [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) |
+| **Inkling 2 Mini** | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (UD-IQ1_M, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL) · [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) (IQ4_NL) · [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) (Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) · [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (Q1_0_XS, Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) | [RTX 3050](speed.md#gpu-3050-1-model-inkling) · [RTX 3060](speed.md#gpu-3060-1-model-inkling) · [RTX 3080](speed.md#gpu-3080-1-model-inkling) · [RTX 3090](speed.md#gpu-3090-1-model-inkling) · [RTX 5070 Ti](speed.md#gpu-5070-ti-1-model-inkling) · [RTX 5080](speed.md#gpu-5080-1-model-inkling) · [RTX 5090](speed.md#gpu-5090-1-model-inkling) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-inkling) · [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) |
 | **Hy4 Flash** | [Xylolabs/Hy4-flash-GGUF](https://huggingface.co/Xylolabs/Hy4-flash-GGUF) (IQ2_M-E4) | [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-hy4) |
 
 Earlier measurements cover LFM3 on RTX 3060 and A40 and Qwen3.8 Chimachima
@@ -190,44 +209,71 @@ kaillm serve kaitchup/Qwen3.8-27B-chimachima-kaiPTQ:Qwen3.8-27B-chimachima-Q2_K_
 kaillm serve /path/to/Inkling.gguf --max-num-seqs 1 --dspark /path/to/drafter.gguf
 ```
 
+### Exact CPU-RAM expert offloading (low-VRAM GPUs)
+
+On low-VRAM discrete GPUs where an Inkling 2 Mini checkpoint plus its exact BF16
+KV cache exceeds VRAM (for example, 6 GB RTX 3050 or large checkpoints on 10 GB
+RTX 3080), kaiLLM automatically enables Looped-First CPU-RAM expert offloading
+(`KAILLM_EXPERT_OFFLOAD=auto`) while keeping an exact BF16 KV cache. After
+repacking dense Humming weights and measuring live free VRAM, kaiLLM keeps
+Inkling's 3×-visited looped core (`L6..17`, 75% of MoE visits) in VRAM first,
+splits the boundary layer at per-expert granularity, and runs offloaded experts
+via a persistent AVX2+FMA+F16C CUDA-Graph HostNode engine during decode and
+fused double-buffered async PCIe DMA during prefill. Setting
+`KAILLM_HOST_EMBEDDING=1` moves untied `embed_tokens` (190–926 MiB) to pinned
+zero-copy host memory to free an extra VRAM layer. Unified-memory systems such
+as DGX Spark skip automatic CPU offloading unless explicitly forced.
+[RTX 3050 results](speed.md#gpu-3050-1-model-inkling) ·
+[RTX 3080 results](speed.md#gpu-3080-1-model-inkling)
+
 ### Opt-in approximate optimizations (`--trust-me-bro`)
 
-Pass `--trust-me-bro` to `kaillm serve` on Inkling 2 Mini checkpoints to enable
-approximate speedups while keeping an exact BF16 KV cache: Quest sparse global
-attention (256-page budget on long contexts), auto-scaled FP8 prefill MoE,
-W4A8/W5A8 INT8 dense and untied `lm_head` projections, and Quest-in-Verify
-under `--dspark` with exact speculative verification. Without `--trust-me-bro`,
-all of these paths stay off and exact serving behavior is unchanged.
+Pass `--trust-me-bro [1|2|3]` (bare `--trust-me-bro` defaults to `1`) to
+`kaillm serve` on Inkling 2 Mini checkpoints on Blackwell GPUs to enable
+opt-in approximate speedups while always keeping an exact BF16 KV cache:
 
-#### Opt-in lossy speculative decoding (`KAILLM_T2_LOSSY_SPEC=1`)
+- **Level 1 (`--trust-me-bro` or `--trust-me-bro 1`, balanced):** CUDA-fused
+  Quest256 BF16 sparse global attention, auto-scaled FP8 prefill MoE, W4A8/W5A8
+  INT8 dense and untied `lm_head` projections, and exact speculative
+  verification under `--dspark` (`KAILLM_T2_LOSSY_SPEC=0` by default). Preserves
+  100% 57k exact-copy prose recall on RTX 5090 with `+0.96%` prose / `+0.05%`
+  coding PPL delta.
+- **Level 2 (`--trust-me-bro 2`, aggressive):** Tighter Quest112 sparse global
+  attention, CUDA-fused pass-aware MoE top-k (`5` inner loop / `6` outer), W4A8
+  `lm_head`, and calibrated anti-looping lossy `--dspark` verification (`K=5`,
+  `draft_temp_scale=0.75`).
+- **Level 3 (`--trust-me-bro 3`, max speed):** Quest64 sparse global attention,
+  pass-aware MoE top-k (`4` inner loop / `5` outer), W4A8 drafter linears, and
+  wild anti-looping lossy `--dspark` verification (default `K=6`,
+  `draft_temp_scale=0.55`).
 
-When using `--trust-me-bro --dspark`, setting `KAILLM_T2_LOSSY_SPEC=1` enables
-Triton-fused relaxed speculative verification instead of exact target-matching
-rejection sampling. Rather than accepting a draft token only when
-$p_{\text{target}}(x) > u \cdot p_{\text{draft}}(x)$, it accepts when any of
-the configured criteria hold:
+Without `--trust-me-bro`, all approximate paths stay off and exact serving
+behavior is unchanged (`< 0.1%` 16k PPL delta verified across all four GPUs).
 
-- **Ratio boost** (`KAILLM_T2_SPEC_BETA`, default `1.35`): accepts when
-  $\beta \cdot p_{\text{target}}(x) > u \cdot p_{\text{draft}}(x)$.
-- **Target plausibility thresholds** (`KAILLM_T2_SPEC_MIN_P` for absolute
-  probability floor, `KAILLM_T2_SPEC_MAX_GAP` for log-probability gap from the
-  target's top token, and `KAILLM_T2_SPEC_GREEDY_GAP`, default `0.10`, for
-  greedy logit tolerance).
+#### Anti-looping lossy speculative decoding (`KAILLM_T2_LOSSY_SPEC=1`)
 
-**Speed & quality impact:** On sampled prose (`temperature=1.0`, BF16 KV),
-relaxing acceptance pushes average accepted tokens per step from `1.5–1.8` up
-to `2.0–2.6` (and up to `3.5+` over 64k), turning `--dspark` into a net speedup
-over plain decoding: up to **232.1 tok/s B1 / 596.2 tok/s B4** on RTX 5090
-(`Chimachima Q2_K_XS`, `K=4`, `beta=5.0`), **252.5 tok/s B1 / 533.8 tok/s B4**
-on `Dondon Q2_K_XS` (`K=3`, `beta=5.0`), and **200.9–208.3 tok/s B1** on
-RTX 5080 16 GB. Trade-offs: outputs no longer match the target model's exact
-distribution and shift toward the small drafter's phrasing; moderate settings
-(`K=3, beta=5.0`) kept 99.8%–100% 57k needle-copy recall and low repetition over
-1,024-token outputs (`rep8 <= 0.04`), whereas high `beta` increases late-stage
-repetition loops over 65,536-token unconditional outputs (which is why
-`KAILLM_T2_LOSSY_SPEC` defaults to `0`), and extreme settings (`beta >= 6`)
-degrade both coherence and long-context recall.
-[RTX 5090 results](speed.md#gpu-5090-1-inkling-dec2) ·
+Enabled by default at `--trust-me-bro 2` and `3` under `--dspark` (and opt-in
+at level `1` via `KAILLM_T2_LOSSY_SPEC=1`), Triton-fused relaxed speculative
+verification combines ratio boost (`KAILLM_T2_SPEC_BETA`), confidence-gated
+log-probability gaps (`KAILLM_T2_SPEC_MAX_GAP`, `KAILLM_T2_SPEC_TIGHT_GAP`,
+`KAILLM_T2_SPEC_CONF_THR`), greedy logit tolerance (`KAILLM_T2_SPEC_GREEDY_GAP`),
+and a CUDA-graph-safe 128-token rolling history ring buffer with exact
+bigram/trigram fallback and hard 5-gram loop-breaking (`lossy_ban_tok`). When
+lossy mode is off, the rejection sampler takes the exact unmodified path with
+zero overhead.
+
+**Speed & quality impact:** On RTX 5090 (`Chimachima Q2_K_XS`), `--trust-me-bro 3 --dspark --spec-tokens 6`
+reaches **235.5 / 456.2 tok/s** on sampled prose (B1 / B4), **442.4 / 792.8 tok/s**
+on sampled coding (B1 / B4; **531.1 tok/s** B1 at L2 `K=5`), and **230.2 / 378.2 tok/s**
+over full 65,536-token prose / coding generations (`rep8_late=0.0` on prose,
+`0/8` loops and `4/4` valid Python AST on 768-token evals, `3/3` 57k code
+needle). On DGX Spark, L3 `K=6` reaches **60.2 / 135.7 tok/s** prose and
+**187.7 / 215.9 tok/s** coding (`61.4 tok/s`, `rep8_late=0.0` over 65,536
+tokens). Trade-offs: outputs shift toward the drafter's distribution, and 57k
+exact-copy prose recall moves from `100%` (Exact / L1) to `76.6%` (L2) and
+`58.4%` (L3).
+[RTX 5090 results](speed.md#gpu-5090-1-inkling-dec3) ·
+[DGX Spark results](speed.md#gpu-dgx-spark-1-inkling-dec3) ·
 [RTX 5080 results](speed.md#gpu-5080-1-inkling-dec2)
 
 ### LFM3 tools and reasoning

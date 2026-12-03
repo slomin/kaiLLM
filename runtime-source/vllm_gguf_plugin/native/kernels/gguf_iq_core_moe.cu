@@ -1051,7 +1051,7 @@ iq3_xxs_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8
   }
 }
 
-template <int WARPS>
+template <int WARPS, int BM>
 __global__ void __launch_bounds__(WARPS * 32)
 iq4_nl_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w,
                                const int* __restrict__ perm, const int* __restrict__ tile_row0,
@@ -1068,10 +1068,10 @@ iq4_nl_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_
 
   const int row0 = __ldg(tile_row0 + tile);
   const int cnt = __ldg(tile_row_end + tile) - row0;
-  int ridx[4];
-  const __nv_bfloat16* xptr[4];
+  int ridx[BM];
+  const __nv_bfloat16* xptr[BM];
 #pragma unroll
-  for (int g = 0; g < 4; ++g) {
+  for (int g = 0; g < BM; ++g) {
     if (g < cnt) {
       ridx[g] = __ldg(perm + row0 + g);
       xptr[g] = x + size_t(ridx[g] / act_div) * K;
@@ -1087,7 +1087,9 @@ iq4_nl_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_
   const int half = lane >> 4;
   const int j = lane & 15;
 
-  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc[BM];
+#pragma unroll
+  for (int g = 0; g < BM; ++g) acc[g] = 0.f;
   for (int b = half; b < n_blk; b += 2) {
     const uint8_t* bp = wrow + b * 18;
     const float d = load_f16_unaligned(bp);
@@ -1095,7 +1097,7 @@ iq4_nl_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_
     const float w0 = float(c_iq4nl_vals[q & 15]);
     const float w1 = float(c_iq4nl_vals[q >> 4]);
 #pragma unroll
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < BM; ++g) {
       if (g < cnt) {
         const float x0 = __bfloat162float(xptr[g][b * 32 + j]);
         const float x1 = __bfloat162float(xptr[g][b * 32 + j + 16]);
@@ -1104,7 +1106,7 @@ iq4_nl_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_
     }
   }
 #pragma unroll
-  for (int g = 0; g < 4; ++g) {
+  for (int g = 0; g < BM; ++g) {
     if (g < cnt) {
       float tot = warp_reduce_sum(acc[g]);
       if (lane == 0) y[size_t(ridx[g]) * rows + r] = tot;
@@ -1166,7 +1168,21 @@ extern "C" int iq4_nl_moe_gemv_grouped(const void* x, const void* w, const void*
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
   constexpr int WARPS = 4;
   dim3 grid_dim((rows + WARPS - 1) / WARPS, max_tiles);
-  iq4_nl_moe_gemv_grouped_kernel<WARPS><<<grid_dim, WARPS * 32, 0, stream>>>(
+  iq4_nl_moe_gemv_grouped_kernel<WARPS, 4><<<grid_dim, WARPS * 32, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const uint8_t*>(w),
+      reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0),
+      reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert),
+      reinterpret_cast<float*>(y), max_tiles, act_div, rows, K);
+  return int(cudaGetLastError());
+}
+
+extern "C" int iq4_nl_moe_gemv_grouped_bm8(const void* x, const void* w, const void* perm,
+                                           const void* tile_row0, const void* tile_row_end, const void* tile_expert,
+                                           void* y, int max_tiles, int act_div, int rows, int K, void* stream_ptr) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  constexpr int WARPS = 4;
+  dim3 grid_dim((rows + WARPS - 1) / WARPS, max_tiles);
+  iq4_nl_moe_gemv_grouped_kernel<WARPS, 8><<<grid_dim, WARPS * 32, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const uint8_t*>(w),
       reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0),
       reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert),
@@ -1177,7 +1193,8 @@ extern "C" int iq4_nl_moe_gemv_grouped(const void* x, const void* w, const void*
 namespace {
 
 __global__ void __launch_bounds__(256)
-sort_and_build_tiles_small_kernel(const int* __restrict__ ids, int* __restrict__ perm,
+sort_and_build_tiles_small_kernel(const int* __restrict__ ids, const int* __restrict__ slot_lut,
+                                  int* __restrict__ perm,
                                   int* __restrict__ tile_row0, int* __restrict__ tile_row_end,
                                   int* __restrict__ tile_expert,
                                   int R, int E, int BM, int max_tiles) {
@@ -1189,6 +1206,7 @@ sort_and_build_tiles_small_kernel(const int* __restrict__ ids, int* __restrict__
   __syncthreads();
   for (int i = tid; i < R; i += 256) {
     int e = ids[i];
+    if (slot_lut != nullptr) e = (e >= 0) ? __ldg(slot_lut + e) : -1;
     if (e >= 0 && e < E) atomicAdd(&sm_cnt[e], 1);
   }
   __syncthreads();
@@ -1211,6 +1229,7 @@ sort_and_build_tiles_small_kernel(const int* __restrict__ ids, int* __restrict__
   __syncthreads();
   for (int i = tid; i < R; i += 256) {
     int e = ids[i];
+    if (slot_lut != nullptr) e = (e >= 0) ? __ldg(slot_lut + e) : -1;
     if (e >= 0 && e < E) {
       int pos = atomicAdd(&sm_cnt[e], 1);
       perm[pos] = i;
@@ -1241,8 +1260,21 @@ extern "C" int sort_and_build_tiles_small(const void* ids, void* perm,
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
   if (E < 1 || E > 256 || R < 1 || BM < 1) return int(cudaErrorInvalidValue);
   sort_and_build_tiles_small_kernel<<<1, 256, 0, stream>>>(
-      reinterpret_cast<const int*>(ids), reinterpret_cast<int*>(perm),
+      reinterpret_cast<const int*>(ids), nullptr, reinterpret_cast<int*>(perm),
       reinterpret_cast<int*>(tile_row0), reinterpret_cast<int*>(tile_row_end),
       reinterpret_cast<int*>(tile_expert), R, E, BM, max_tiles);
+  return int(cudaGetLastError());
+}
+
+extern "C" int sort_and_build_tiles_small_lut(const void* ids, const void* slot_lut, void* perm,
+                                              void* tile_row0, void* tile_row_end, void* tile_expert,
+                                              int R, int E, int BM, int max_tiles, void* stream_ptr) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  if (E < 1 || E > 256 || R < 1 || BM < 1) return int(cudaErrorInvalidValue);
+  sort_and_build_tiles_small_kernel<<<1, 256, 0, stream>>>(
+      reinterpret_cast<const int*>(ids), reinterpret_cast<const int*>(slot_lut),
+      reinterpret_cast<int*>(perm), reinterpret_cast<int*>(tile_row0),
+      reinterpret_cast<int*>(tile_row_end), reinterpret_cast<int*>(tile_expert),
+      R, E, BM, max_tiles);
   return int(cudaGetLastError());
 }

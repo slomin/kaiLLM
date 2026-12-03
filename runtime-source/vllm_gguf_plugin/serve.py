@@ -93,10 +93,11 @@ def parser():
         help="Explicit target for a CPU-only dry run, for example 12.0",
     )
     result.add_argument(
-        "--trust-me-bro", action="store_true",
-        help="Enable opt-in approximate optimizations (Quest256 BF16 sparse global attention, auto-scaled FP8 prefill MoE, "
-             "W4A8/W5A8 INT8 dense & lm_head, and Quest-in-Verify with --dspark; "
-             "strict no-op without this flag, keeps exact BF16 KV cache)",
+        "--trust-me-bro", nargs="?", const=1, default=0, type=int, choices=(1, 2, 3), metavar="LEVEL",
+        help="Enable opt-in approximate optimizations (levels 1, 2, 3; bare flag defaults to 1; exact BF16 KV cache only): "
+             "1 = balanced (Quest256 BF16 sparse global attention, FP8 prefill MoE, W4A8/W5A8 dense & lm_head, exact spec verify); "
+             "2 = aggressive (tighter Quest112, CUDA-fused dynamic MoE expert pruning, W4A8 lm_head, calibrated anti-looping lossy spec); "
+             "3 = wild / max speed (Quest64, aggressive MoE expert pruning, W4A8 drafter + wild anti-looping lossy spec)",
     )
     return result
 
@@ -169,8 +170,11 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
             raise ValueError('--dspark requires a fixed-loop Inkling GGUF target')
         from .inkling.dspark_weights import prepare
         directory, config = prepare(args.dspark, args.model, materialize=not getattr(args, 'dry_run', False))
-        t2_lossy = getattr(args, 'trust_me_bro', False) and os.getenv('KAILLM_T2_LOSSY_SPEC', '0') == '1'
-        default_tokens = min(5, config['block_size'] - 1)
+        tmb_raw = getattr(args, 'trust_me_bro', 0)
+        tmb_level = int(tmb_raw) if isinstance(tmb_raw, (bool, int)) else 0
+        default_lossy = '1' if tmb_level >= 2 else '0'
+        t2_lossy = tmb_level >= 1 and os.getenv('KAILLM_T2_LOSSY_SPEC', default_lossy) == '1'
+        default_tokens = min(6 if tmb_level >= 3 else 5, config['block_size'] - 1)
         tokens = default_tokens if args.spec_tokens is None else args.spec_tokens
         if not 1 <= tokens < config['block_size']:
             raise ValueError(f"Inkling DSpark requires between 1 and {config['block_size'] - 1} draft tokens")
@@ -317,8 +321,10 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         environment["CUDA_VISIBLE_DEVICES"] = args.device
     if args.cpu_cache_dir is not None:
         environment["VLLM_GGUF_YAQA_PREFILL_CPU_CACHE_DIR"] = args.cpu_cache_dir
-    if getattr(args, "trust_me_bro", False):
-        environment["KAILLM_TRUST_ME_BRO"] = "1"
+    tmb_raw = getattr(args, "trust_me_bro", 0)
+    tmb_level = int(tmb_raw) if isinstance(tmb_raw, (bool, int)) else 0
+    if tmb_level >= 1:
+        environment["KAILLM_TRUST_ME_BRO"] = str(min(tmb_level, 3))
     return {
         "command": command, "environment": environment,
         "num_speculative_tokens": tokens, "capture_sizes": captures,
@@ -327,9 +333,30 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     }
 
 
+def _normalize_argv(argv):
+    if argv is None:
+        return None
+    items = list(argv)
+    out = []
+    i = 0
+    while i < len(items):
+        tok = items[i]
+        if tok == "--trust-me-bro":
+            if i + 1 < len(items) and items[i + 1] in ("1", "2", "3"):
+                out.append(f"--trust-me-bro={items[i + 1]}")
+                i += 2
+            else:
+                out.append("--trust-me-bro=1")
+                i += 1
+        else:
+            out.append(tok)
+            i += 1
+    return out
+
+
 def main(argv=None):
     arguments = parser()
-    args = arguments.parse_args(argv)
+    args = arguments.parse_args(_normalize_argv(sys.argv[1:] if argv is None else argv))
     if args.compute_capability is not None and not args.dry_run:
         arguments.error("--compute-capability is only available with --dry-run")
     if args.device is not None:

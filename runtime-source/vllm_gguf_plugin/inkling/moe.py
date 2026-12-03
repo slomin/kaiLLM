@@ -236,7 +236,7 @@ class ExpertStage:
             if (
                 self._fp8_prescale is None
                 and T * k >= 2048
-                and os.environ.get("KAILLM_TRUST_ME_BRO") == "1"
+                and blackwell.trust_me_bro_level() >= 1
                 and os.environ.get("KAILLM_T2_FP8_MOE", "1") != "0"
                 and os.environ.get("KAILLM_T2_FP8_WSCALE") is None
             ):
@@ -425,16 +425,25 @@ class InklingExperts(nn.Module):
     def offer(self, part: str, kind: str, value: torch.Tensor) -> None:
         """Collect the loader's tensors: part in (gate_up, down, gate_up_scale, down_scale), kind in (type, data)."""
         self._pending.setdefault(part, {})[kind] = value
+        plan = getattr(self, "_offload_plan", None)
+        skip_gpu = plan is not None and (
+            plan.defer_expert_gpu or plan.is_layer_offloaded(getattr(self, "_offload_layer_idx", -1))
+        )
         for stage, rows, cols in (("gate_up", 2 * self.F, self.D), ("down", self.D, self.F)):
             p = self._pending.get(stage, {})
             if "type" in p and "data" in p and getattr(self, stage) is None:
                 data = p["data"]
-                if _stream_experts() and data.device != self._device:
+                if _stream_experts() and not skip_gpu and data.device != self._device:
                     data = p.pop("data").to(self._device)     # drop the host copy now (same bytes on the device)
                     p["data"] = data
                 setattr(self, stage, ExpertStage(int(p["type"].item()), data, rows, cols, None))
 
     def finalize(self, device) -> None:
+        plan = getattr(self, "_offload_plan", None)
+        if plan is not None and plan.is_layer_offloaded(getattr(self, "_offload_layer_idx", -1)):
+            from . import expert_offload
+            if expert_offload.finalize_experts_with_plan(self, device):
+                return
         for stage in ("gate_up", "down"):
             st = getattr(self, stage)
             if st is None and getattr(self, "itq_" + stage) is None:
@@ -447,7 +456,14 @@ class InklingExperts(nn.Module):
 
     def _forward_fast(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, pass_index=None,
                       out_dtype: torch.dtype | None = None) -> torch.Tensor:
-        """forward() with the fused Blackwell ITQ stage pairs (inkling/blackwell.py)."""
+        """forward() with the fused Blackwell/Ampere ITQ & GGUF MoE paths (inkling/blackwell.py)."""
+        ctrl = getattr(self, "_offload_ctrl", None)
+        if ctrl is not None:
+            return ctrl.forward(x, ids, weights, pass_index, out_dtype)
+        return self._forward_fast_inner(x, ids, weights, pass_index, out_dtype)
+
+    def _forward_fast_inner(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, pass_index=None,
+                            out_dtype: torch.dtype | None = None) -> torch.Tensor:
         T = x.shape[0]
         k = ids.shape[1]
         target_dtype = out_dtype or x.dtype
@@ -457,6 +473,16 @@ class InklingExperts(nn.Module):
             from .itq_moe import can_fuse_itq_combine, can_fuse_itq_pair, run_fused_itq_down_combine, run_fused_itq_pair
             if can_fuse_itq_pair(self.itq_gate_up, self.itq_down, k, target_dtype):
                 return run_fused_itq_pair(self.itq_gate_up, self.itq_down, x, ids, weights, self.beta, self.lb)
+        if x.is_cuda:
+            _vram = blackwell.total_memory_bytes(x)
+            _chunk = 512 if _vram <= 8 * (1024 ** 3) else (1024 if _vram <= 12 * (1024 ** 3) else 0)
+            if _chunk and T > _chunk:
+                out = torch.empty((T, self.D), dtype=target_dtype, device=x.device)
+                for t0 in range(0, T, _chunk):
+                    t1 = min(t0 + _chunk, T)
+                    out[t0:t1] = self._forward_fast_inner(
+                        x[t0:t1], ids[t0:t1], weights[t0:t1], pass_index, target_dtype)
+                return out
         gate_up = self.itq_gate_up if self.itq_gate_up is not None else self.gate_up
         gu = gate_up.run(x, ids, True, pass_index)
         st = self.gate_up
@@ -480,6 +506,9 @@ class InklingExperts(nn.Module):
         """x [T, D] (model dtype) -> [T, D] out_dtype (default x.dtype)."""
         if blackwell.enabled(x):
             return self._forward_fast(x, ids, weights, pass_index, out_dtype)
+        ctrl = getattr(self, "_offload_ctrl", None)
+        if ctrl is not None:
+            return ctrl.forward(x, ids, weights, pass_index, out_dtype)
         from . import chima_verifier, glue as G
         T = x.shape[0]
         k = ids.shape[1]

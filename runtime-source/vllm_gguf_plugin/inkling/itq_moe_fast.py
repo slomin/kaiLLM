@@ -14,7 +14,7 @@ from ..native.cuda_architecture import bind_library_architecture, device_archite
 from ..quantization.yaqa_cuda import build_cuda_library
 
 SOURCE = Path(__file__).parents[1] / "native/kernels/inkling_itq_moe_fast.cu"
-BUILD_CONTRACT = "sm86-inkling-itq-moe-fast-v3"
+BUILD_CONTRACT = "sm86-inkling-itq-moe-fast-v5"
 
 _LIBRARIES: dict[str, ctypes.CDLL] = {}
 _F32_WS: dict[int, torch.Tensor] = {}
@@ -40,11 +40,17 @@ def library(device: torch.device) -> ctypes.CDLL:
         lib.itq_decode_i8_all_128b.restype = i
         lib.itq_moe_gemv_sk2.argtypes = [p, p, p, p, p, i, i, p, p, p, p, i, p, i, i, p]
         lib.itq_moe_gemv_sk2.restype = i
+        lib.itq_moe_gemv_sk4.argtypes = [p, p, p, p, p, i, i, p, p, p, p, i, p, i, i, p]
+        lib.itq_moe_gemv_sk4.restype = i
+        lib.itq_moe_gemv_all_fast.argtypes = [p, p, p, p, p, i, i, p, p, p, p, i, p, i, i, i, p]
+        lib.itq_moe_gemv_all_fast.restype = i
         lib.itq_moe_gemv_grouped.argtypes = [p, p, p, p, p, p, p, p, i, i, p, p, p, p, i, p, i, i, p]
         lib.itq_moe_gemv_grouped.restype = i
+        lib.itq_moe_gemv_grouped_bm8.argtypes = [p, p, p, p, p, p, p, p, i, i, p, p, p, p, i, p, i, i, p]
+        lib.itq_moe_gemv_grouped_bm8.restype = i
         lib.itq_moe_hybrid_post_situ_prep.argtypes = [p, p, p, p, p, p, p, p, p, p, p, f, f, i, i, p]
         lib.itq_moe_hybrid_post_situ_prep.restype = i
-        lib.itq_moe_hybrid_post_combine.argtypes = [p, p, p, p, p, p, p, p, i, p]
+        lib.itq_moe_hybrid_post_combine.argtypes = [p, p, p, p, p, p, p, p, i, i, p]
         lib.itq_moe_hybrid_post_combine.restype = i
         _LIBRARIES[key] = lib
     return _LIBRARIES[key]

@@ -114,6 +114,34 @@ class InklingDSparkSpeculator(DSparkSpeculator):
             from .dspark_quant import markov_logits_fused
             base = self.model.compute_logits(h.reshape(n, -1)).reshape(num_reqs, steps, -1)
         static_all = head.precompute_static(h, self.anchor_context[:num_reqs]) if head.joint_dyn is not None else None
+        from . import blackwell
+        tmb = blackwell.trust_me_bro_level()
+        lossy_on = (tmb >= 1 and os.environ.get("KAILLM_T2_LOSSY_SPEC", "1" if tmb >= 2 else "0") == "1")
+        def_tscale = "0.55" if (lossy_on and tmb >= 3) else ("0.75" if (lossy_on and tmb == 2) else "1.0")
+        draft_tscale = float(os.environ.get("KAILLM_T2_DRAFT_TEMP_SCALE", def_tscale)) if lossy_on else 1.0
+        topk_cand = int(getattr(head, 'topk_cand', 0) or 0)
+        if (topk_cand > 0 and head.folded and static_all is not None and head.rank == 256
+                and self.draft_watermarker is None and self._d2t_scatter_index is None
+                and hasattr(head, 'folded_w_q4') and h.is_cuda):
+            from . import glue_cuda
+            base_vals, cand_ids = torch.topk(base[..., :c.unpadded_vocab_size], k=topk_cand, dim=-1, sorted=False)
+            if self.draft_logits is not None:
+                glue_cuda.fill_rows_neginf(self.draft_logits, indices[:, 0], num_reqs, steps)
+            for i in range(steps):
+                state, readout = glue_cuda.markov_gru_step_256(
+                    prev, head.token.weight, state, head.joint_dyn.weight, static_all[:, i]
+                )
+                prev = glue_cuda.markov_topk_gather_sample(
+                    readout, base_vals[:, i], cand_ids[:, i],
+                    head.folded_w_q4, head.folded_w_s, folded_bias,
+                    self.draft_logits, indices[:, i], self.temperature,
+                    self.seeds, positions[:, i], i, head.softcap,
+                    draft_temp_scale=draft_tscale,
+                )
+                self.draft_tokens[:num_reqs, i] = prev
+            if self._capturing_query and torch.cuda.is_current_stream_capturing():
+                self._captured_markov = True
+            return
         for i in range(steps):
             hidden = h[:, i]
             if static_all is not None:
@@ -122,9 +150,12 @@ class InklingDSparkSpeculator(DSparkSpeculator):
                 state, delta = head.step(prev, state, hidden, self.anchor_context[:num_reqs])
             if head.folded:
                 logits = markov_logits_fused(base[:, i], delta, folded_bias, head.softcap,
-                                             c.unpadded_vocab_size, c.vocab_size)
+                                             c.unpadded_vocab_size, c.vocab_size,
+                                             draft_temp_scale=draft_tscale)
             else:
                 logits = head.logits(hidden, delta, self.model.compute_logits)[:, :c.unpadded_vocab_size]
+                if draft_tscale != 1.0 and draft_tscale > 0.0:
+                    logits = logits / draft_tscale
                 logits = F.pad(logits, (0, c.vocab_size - c.unpadded_vocab_size), value=-float('inf'))
             prev = self._sample_logits(logits, indices[:, i], positions[:, i], i)
             self.draft_tokens[:num_reqs, i] = prev

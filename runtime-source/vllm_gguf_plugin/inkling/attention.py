@@ -276,7 +276,7 @@ class InklingKVCache(nn.Module):
         """Lazily allocate BF16 per-page K min/max metadata for Quest sparse global attention."""
         if self.window is not None:
             return None, None
-        if os.environ.get("KAILLM_TRUST_ME_BRO") != "1" or os.environ.get("KAILLM_T2_QUEST", "1") == "0":
+        if blackwell.trust_me_bro_level() < 1 or os.environ.get("KAILLM_T2_QUEST", "1") == "0":
             return None, None
         c = self.kv_cache
         if not c.is_cuda or c.numel() == 0 or c.dtype != torch.bfloat16 or c.shape[2] != 16:

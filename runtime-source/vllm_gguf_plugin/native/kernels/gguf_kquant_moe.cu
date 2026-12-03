@@ -281,7 +281,7 @@ kq_moe_gemv_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restric
   if (lane == 0) y[size_t(route) * rows + r] = acc;
 }
 
-template <int KIND, int WARPS>
+template <int KIND, int WARPS, int BM>
 __global__ void __launch_bounds__(WARPS * 32)
 kq_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w,
                            const int* __restrict__ perm, const int* __restrict__ tile_row0,
@@ -298,10 +298,10 @@ kq_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* _
 
   const int row0 = __ldg(tile_row0 + tile);
   const int cnt = __ldg(tile_row_end + tile) - row0;
-  int ridx[4];
-  const __nv_bfloat16* xptr[4];
+  int ridx[BM];
+  const __nv_bfloat16* xptr[BM];
 #pragma unroll
-  for (int g = 0; g < 4; ++g) {
+  for (int g = 0; g < BM; ++g) {
     if (g < cnt) {
       ridx[g] = __ldg(perm + row0 + g);
       xptr[g] = x + size_t(ridx[g] / act_div) * K;
@@ -314,12 +314,14 @@ kq_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* _
   constexpr int BB = kq_block_bytes<KIND>();
   const int n_sb = K >> 8;
   const uint8_t* wrow = w + (size_t(e) * rows + r) * (size_t(n_sb) * BB);
-  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc[BM];
+#pragma unroll
+  for (int g = 0; g < BM; ++g) acc[g] = 0.f;
   for (int sb = 0; sb < n_sb; ++sb) {
     float wv[8];
     decode_kq_lane<KIND>(wrow + size_t(sb) * BB, lane, wv);
 #pragma unroll
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < BM; ++g) {
       if (g < cnt) {
         float xv[8];
         load_bf16x8(xptr[g] + sb * 256 + lane * 8, xv);
@@ -329,7 +331,7 @@ kq_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* _
     }
   }
 #pragma unroll
-  for (int g = 0; g < 4; ++g) {
+  for (int g = 0; g < BM; ++g) {
     if (g < cnt) {
       float tot = warp_reduce_sum(acc[g]);
       if (lane == 0) y[size_t(ridx[g]) * rows + r] = tot;
@@ -417,7 +419,7 @@ q8_0_moe_gemv_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restr
   if (lane == 0) y[size_t(route) * rows + r] = acc;
 }
 
-template <int WARPS>
+template <int WARPS, int BM>
 __global__ void __launch_bounds__(WARPS * 32)
 q8_0_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w,
                              const int* __restrict__ perm, const int* __restrict__ tile_row0,
@@ -434,10 +436,10 @@ q8_0_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t*
 
   const int row0 = __ldg(tile_row0 + tile);
   const int cnt = __ldg(tile_row_end + tile) - row0;
-  int ridx[4];
-  const __nv_bfloat16* xptr[4];
+  int ridx[BM];
+  const __nv_bfloat16* xptr[BM];
 #pragma unroll
-  for (int g = 0; g < 4; ++g) {
+  for (int g = 0; g < BM; ++g) {
     if (g < cnt) {
       ridx[g] = __ldg(perm + row0 + g);
       xptr[g] = x + size_t(ridx[g] / act_div) * K;
@@ -452,7 +454,9 @@ q8_0_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t*
   const int b_off = lane >> 2;
   const int q4 = lane & 3;
 
-  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc[BM];
+#pragma unroll
+  for (int g = 0; g < BM; ++g) acc[g] = 0.f;
   for (int b0 = 0; b0 < n_blk; b0 += 8) {
     const int b = b0 + b_off;
     if (b < n_blk) {
@@ -468,7 +472,7 @@ q8_0_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t*
       }
       const int col = b * 32 + 8 * q4;
 #pragma unroll
-      for (int g = 0; g < 4; ++g) {
+      for (int g = 0; g < BM; ++g) {
         if (g < cnt) {
           float xv[8];
           load_bf16x8(xptr[g] + col, xv);
@@ -479,7 +483,7 @@ q8_0_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t*
     }
   }
 #pragma unroll
-  for (int g = 0; g < 4; ++g) {
+  for (int g = 0; g < BM; ++g) {
     if (g < cnt) {
       float tot = warp_reduce_sum(acc[g]);
       if (lane == 0) y[size_t(ridx[g]) * rows + r] = tot;
@@ -585,7 +589,7 @@ q45_0_moe_gemv_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __rest
   if (lane == 0) y[size_t(route) * rows + r] = acc;
 }
 
-template <bool IS_Q5, int WARPS>
+template <bool IS_Q5, int WARPS, int BM>
 __global__ void __launch_bounds__(WARPS * 32)
 q45_0_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w,
                               const int* __restrict__ perm, const int* __restrict__ tile_row0,
@@ -602,10 +606,10 @@ q45_0_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t
 
   const int row0 = __ldg(tile_row0 + tile);
   const int cnt = __ldg(tile_row_end + tile) - row0;
-  int ridx[4];
-  const __nv_bfloat16* xptr[4];
+  int ridx[BM];
+  const __nv_bfloat16* xptr[BM];
 #pragma unroll
-  for (int g = 0; g < 4; ++g) {
+  for (int g = 0; g < BM; ++g) {
     if (g < cnt) {
       ridx[g] = __ldg(perm + row0 + g);
       xptr[g] = x + size_t(ridx[g] / act_div) * K;
@@ -622,7 +626,9 @@ q45_0_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t
   const int b_off = lane >> 2;
   const int q4 = lane & 3;
 
-  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc[BM];
+#pragma unroll
+  for (int g = 0; g < BM; ++g) acc[g] = 0.f;
   for (int b0 = 0; b0 < n_blk; b0 += 8) {
     const int b = b0 + b_off;
     if (b < n_blk) {
@@ -648,7 +654,7 @@ q45_0_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t
       }
       const int k_lo = b * 32 + 4 * q4;
 #pragma unroll
-      for (int g = 0; g < 4; ++g) {
+      for (int g = 0; g < BM; ++g) {
         if (g < cnt) {
           float xl[4], xh[4];
           load_bf16x4(xptr[g] + k_lo, xl);
@@ -663,7 +669,7 @@ q45_0_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t
     }
   }
 #pragma unroll
-  for (int g = 0; g < 4; ++g) {
+  for (int g = 0; g < BM; ++g) {
     if (g < cnt) {
       float tot = warp_reduce_sum(acc[g]);
       if (lane == 0) y[size_t(ridx[g]) * rows + r] = tot;
@@ -756,7 +762,21 @@ extern "C" int NAME##_moe_gemv_grouped(const void* x, const void* w, const void*
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr); \
   constexpr int WARPS = 4; \
   dim3 grid((rows + WARPS - 1) / WARPS, max_tiles); \
-  kq_moe_gemv_grouped_kernel<KIND, WARPS><<<grid, WARPS * 32, 0, stream>>>( \
+  kq_moe_gemv_grouped_kernel<KIND, WARPS, 4><<<grid, WARPS * 32, 0, stream>>>( \
+      reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const uint8_t*>(w), \
+      reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0), \
+      reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert), \
+      reinterpret_cast<float*>(y), max_tiles, act_div, rows, K); \
+  return int(cudaGetLastError()); \
+} \
+extern "C" int NAME##_moe_gemv_grouped_bm8(const void* x, const void* w, const void* perm, \
+                                           const void* tile_row0, const void* tile_row_end, \
+                                           const void* tile_expert, void* y, int max_tiles, \
+                                           int act_div, int rows, int K, void* stream_ptr) { \
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr); \
+  constexpr int WARPS = 4; \
+  dim3 grid((rows + WARPS - 1) / WARPS, max_tiles); \
+  kq_moe_gemv_grouped_kernel<KIND, WARPS, 8><<<grid, WARPS * 32, 0, stream>>>( \
       reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const uint8_t*>(w), \
       reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0), \
       reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert), \
@@ -808,7 +828,21 @@ extern "C" int NAME##_moe_gemv_grouped(const void* x, const void* w, const void*
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr); \
   constexpr int WARPS = 4; \
   dim3 grid((rows + WARPS - 1) / WARPS, max_tiles); \
-  KERN_PREFIX##_moe_gemv_grouped_kernel<__VA_ARGS__ WARPS><<<grid, WARPS * 32, 0, stream>>>( \
+  KERN_PREFIX##_moe_gemv_grouped_kernel<__VA_ARGS__ WARPS, 4><<<grid, WARPS * 32, 0, stream>>>( \
+      reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const uint8_t*>(w), \
+      reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0), \
+      reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert), \
+      reinterpret_cast<float*>(y), max_tiles, act_div, rows, K); \
+  return int(cudaGetLastError()); \
+} \
+extern "C" int NAME##_moe_gemv_grouped_bm8(const void* x, const void* w, const void* perm, \
+                                           const void* tile_row0, const void* tile_row_end, \
+                                           const void* tile_expert, void* y, int max_tiles, \
+                                           int act_div, int rows, int K, void* stream_ptr) { \
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr); \
+  constexpr int WARPS = 4; \
+  dim3 grid((rows + WARPS - 1) / WARPS, max_tiles); \
+  KERN_PREFIX##_moe_gemv_grouped_kernel<__VA_ARGS__ WARPS, 8><<<grid, WARPS * 32, 0, stream>>>( \
       reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const uint8_t*>(w), \
       reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0), \
       reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert), \

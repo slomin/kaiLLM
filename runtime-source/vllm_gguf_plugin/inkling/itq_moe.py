@@ -48,6 +48,40 @@ def _itq_glue(device) -> bool:
 # 6.5 GB: prefill 2,048 tokens 690 -> 727 tok/s, 512 level; card set bit-identical); 0: off
 PREFILL_TILE_ROWS = 4096          # sm_86 default (KAILLM_ITQ_PREFILL_TILE_ROWS overrides; other GPUs: 0 until measured)
 _WORKSPACE: dict = {}
+_HYBRID_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _get_hybrid_stream(dev: torch.device) -> torch.cuda.Stream:
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    s = _HYBRID_STREAMS.get(idx)
+    if s is None:
+        s = _HYBRID_STREAMS[idx] = torch.cuda.Stream(device=dev)
+    return s
+
+
+def _use_hybrid_stream(dev: torch.device) -> bool:
+    env = os.getenv("KAILLM_ITQ_HYBRID_STREAM")
+    if env is not None:
+        return env != "0"
+    # On Ampere sm_86 (68-SM RTX 3080 / 20-SM RTX 3050), side-stream sync hurts hybrid ITQ+NVFP4 by 13-24%.
+    return not blackwell.is_ampere(dev)
+
+
+def _default_prefill_mode(dev: torch.device) -> str:
+    env = os.getenv("KAILLM_ITQ_PREFILL_MODE")
+    if env is not None:
+        return env
+    # On Ampere sm_86 exact mode, BF16 ITQ prefill cuts per-layer numerical error 174x (0.007% vs 1.22%),
+    # saves ~36 MiB peak VRAM (no int8 quant scratch), and stays within ~4% of int8_128 (1477 vs 1538 tok/s).
+    if blackwell.is_ampere(dev) and blackwell.trust_me_bro_level() == 0:
+        return "bf16"
+    return "int8_128"
+
+
+def _lut_neg_safe(lut: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    """Index a 1-D expert lookup table safely when pruned slots have id == -1."""
+    out = lut[ids.clamp_min(0).long()]
+    return torch.where(ids >= 0, out, torch.full_like(out, -1))
 
 
 def _block(kind: str, width: int) -> int:
@@ -198,7 +232,7 @@ class ITQExpertStage:
         if self.pis is not None and self.pis.dim() == 2:
             if shared:
                 raise ValueError("per-expert post_input_scale needs one activation row per slot (down projections)")
-            return (x.float() * self.pis[ids.reshape(-1)]).contiguous(), None     # float32 rows: no extra rounding
+            return (x.float() * self.pis[ids.reshape(-1).clamp_min(0)]).contiguous(), None     # float32 rows: no extra rounding
         return x.contiguous(), (None if self.pis is None else self.pis.data_ptr())
 
     def _finish(self, y, ids, pass_index):
@@ -257,39 +291,50 @@ class ITQExpertStage:
     def _decode_all_i8(self, dev, stream):
         return self._decode_chunk_i8(dev, stream, 0, self.E)
 
-    def _run_decode_gemv(self, xq, xs, rows_act, ids32, R, act_div, dev, stream):
-        y = torch.empty(R, self.m, dtype=torch.float32, device=dev)
+    def _run_decode_gemv(self, xq, xs, rows_act, ids32, R, act_div, dev, stream, out=None):
+        y = torch.empty(R, self.m, dtype=torch.float32, device=dev) if out is None else out
         if ONE_LAUNCH:
             t4, t2 = self.tables.get(4), self.tables.get(2)
             if R <= 8 and os.getenv("KAILLM_ITQ_GEMV_SK2", "1") != "0":
                 from . import itq_moe_fast
                 flib = itq_moe_fast.library(dev)
-                _check(flib.itq_moe_gemv_sk2(self.words.data_ptr(), self.woff.data_ptr(), self.fmt.data_ptr(),
-                                             self.wscale.data_ptr(), ids32.data_ptr(), R, act_div,
-                                             None if t4 is None else t4.data_ptr(), None if t2 is None else t2.data_ptr(),
-                                             xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(), self.m, self.n,
-                                             stream), "gemv_sk2")
+                use_sk4 = (
+                    (R <= 6 or os.getenv("KAILLM_ITQ_GEMV_SK4", "0") == "1")
+                    and self.n >= 1152
+                    and os.getenv("KAILLM_ITQ_GEMV_SK4", "1") != "0"
+                )
+                fn = flib.itq_moe_gemv_sk4 if use_sk4 else flib.itq_moe_gemv_sk2
+                _check(fn(self.words.data_ptr(), self.woff.data_ptr(), self.fmt.data_ptr(),
+                          self.wscale.data_ptr(), ids32.data_ptr(), R, act_div,
+                          None if t4 is None else t4.data_ptr(), None if t2 is None else t2.data_ptr(),
+                          xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(), self.m, self.n,
+                          stream), "gemv_sk4" if use_sk4 else "gemv_sk2")
                 return y
-            grouped_min_r = int(os.getenv("KAILLM_ITQ_GROUPED_MIN_R", "384"))
+            default_grp_r = "64" if blackwell.is_gb10(dev) else ("128" if blackwell.is_ampere(dev) else "384")
+            grouped_min_r = int(os.getenv("KAILLM_ITQ_GROUPED_MIN_R", default_grp_r))
             if grouped_min_r > 0 and R >= grouped_min_r and self.E <= 256:
                 from . import itq_moe_fast
                 from .iq_cuda import build_grouped_tiles_small
-                perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, self.E, 4)
+                use_bm8 = R >= int(os.getenv("KAILLM_ITQ_GROUPED_BM8_MIN_R", "1024"))
+                bm = 8 if use_bm8 else 4
+                perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, self.E, bm)
                 flib = itq_moe_fast.library(dev)
-                _check(flib.itq_moe_gemv_grouped(
+                fn_g = flib.itq_moe_gemv_grouped_bm8 if use_bm8 else flib.itq_moe_gemv_grouped
+                _check(fn_g(
                     self.words.data_ptr(), self.woff.data_ptr(), self.fmt.data_ptr(), self.wscale.data_ptr(),
                     perm32.data_ptr(), t0.data_ptr(), t1.data_ptr(), te.data_ptr(), int(te.shape[0]), act_div,
                     None if t4 is None else t4.data_ptr(), None if t2 is None else t2.data_ptr(),
                     xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(), self.m, self.n, stream,
-                ), "gemv_grouped")
+                ), "gemv_grouped_bm8" if use_bm8 else "gemv_grouped")
                 return y
-            lib = _lib(dev)
+            from . import itq_moe_fast
+            flib = itq_moe_fast.library(dev)
             pf = 4 if self.n >= 2304 else 2
-            _check(lib.itq_moe_gemv_all_pdl(self.words.data_ptr(), self.woff.data_ptr(), self.fmt.data_ptr(),
-                                            self.wscale.data_ptr(), ids32.data_ptr(), R, act_div,
-                                            None if t4 is None else t4.data_ptr(), None if t2 is None else t2.data_ptr(),
-                                            xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(), self.m, self.n, pf,
-                                            stream), "gemv_all")
+            _check(flib.itq_moe_gemv_all_fast(self.words.data_ptr(), self.woff.data_ptr(), self.fmt.data_ptr(),
+                                              self.wscale.data_ptr(), ids32.data_ptr(), R, act_div,
+                                              None if t4 is None else t4.data_ptr(), None if t2 is None else t2.data_ptr(),
+                                              xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(), self.m, self.n, pf,
+                                              stream), "gemv_all_fast")
             return y
         lib = _lib(dev)
         for code, V in self.present:
@@ -299,7 +344,7 @@ class ITQExpertStage:
                                     self.m, self.n, code, 2, stream), "gemv")
         return y
 
-    def run_raw_decode(self, x, ids, shared):
+    def run_raw_decode(self, x, ids, shared, out=None, ids32=None):
         lib = _lib(x.device)
         T, k = ids.shape
         R = T * k
@@ -315,8 +360,9 @@ class ITQExpertStage:
         _check(lib.itq_prep_rows_fast(xin.data_ptr(), bf16, pis_ptr, self.su.data_ptr(), xq.data_ptr(),
                                       xs.data_ptr(), rows_act, self.n, xin.stride(0), self.block_in, rows_act,
                                       stream), "prep_rows_fast")
-        ids32 = ids.reshape(-1).to(torch.int32).contiguous()
-        return self._run_decode_gemv(xq, xs, rows_act, ids32, R, k if shared else 1, dev, stream)
+        if ids32 is None:
+            ids32 = ids.reshape(-1).to(torch.int32).contiguous()
+        return self._run_decode_gemv(xq, xs, rows_act, ids32, R, k if shared else 1, dev, stream, out=out)
 
     def _prefill_gemm(self, q_or_xr, xs, ids, shared, mode, w8=None):
         from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
@@ -327,17 +373,29 @@ class ITQExpertStage:
         R = T * k
         route = (ids if shared else ids.reshape(-1, 1)).to(torch.int32)
         block_m = 64 if R > 4096 else 32
-        if self.nv_experts:                                   # rows of NVFP4 experts (-1): a dummy expert, skipped
+        if self.nv_experts or blackwell.trust_me_bro_level() >= 2:  # NVFP4 or pruned (-1) rows -> dummy expert, skipped
             route = torch.where(route < 0, torch.full_like(route, self.E), route)
             sorted_ids, expert_ids, _ = moe_align_block_size(route, block_m, self.E + 1)
             expert_ids = torch.where(expert_ids == self.E, torch.full_like(expert_ids, -1), expert_ids)
         else:
             sorted_ids, expert_ids, _ = moe_align_block_size(route, block_m, self.E)
-        # On 16 GB GPUs (e.g. RTX 5080), chunk expert decode at E_chunk=32 (162 MiB vs 648 MiB) so
-        # ITQ prefill never OOMs alongside 5 GiB BF16 KV cache + DSpark drafter.
-        if (w8 is None and self.E > 32 and self.E * self.m * self.n > (200 << 20)
-                and torch.cuda.get_device_properties(dev).total_memory < 24 * (1024 ** 3)):
-            e_chunk = int(os.getenv("KAILLM_ITQ_PREFILL_E_CHUNK", "32"))
+        # On < 24 GiB GPUs (e.g. RTX 5080 / RTX 3080) or small-L2 GPUs (GB10 24 MiB L2, sm_86 5 MiB L2),
+        # chunk expert decode so ITQ prefill stays L2-friendly (4 experts = 28 MiB max) and never OOMs.
+        env_echunk = os.getenv("KAILLM_ITQ_PREFILL_E_CHUNK")
+        total_mem = blackwell.total_memory_bytes(dev) or torch.cuda.get_device_properties(dev).total_memory
+        low_vram = total_mem < 24 * (1024 ** 3)
+        tight_vram = total_mem <= 12 * (1024 ** 3)
+        small_l2 = (not blackwell.is_gb10(dev)) and (0 < blackwell.l2_cache_bytes(dev) <= 32 * (1024 ** 2))
+        if w8 is None and self.E > 4 and (env_echunk is not None or (self.E * self.m * self.n > (200 << 20) and (low_vram or small_l2))):
+            if env_echunk is not None:
+                e_chunk = int(env_echunk)
+            elif blackwell.is_ampere(dev) and total_mem > int(7.5 * (1024 ** 3)):
+                # RTX 3080 (10 GB, 5 MiB L2): 1 expert (5.06 MiB int8) already overflows L2; 85 MiB shared
+                # workspace gives ec=16 (gate_up) / ec=32 (down), speeding up prefill 2.3x over ec=4!
+                budget = (170 << 20) if total_mem >= 20 * (1024 ** 3) else (85 << 20)
+                e_chunk = max(4, min(32, budget // max(self.m * self.n, 1)))
+            else:
+                e_chunk = 4 if (small_l2 or tight_vram) else 32
             out = torch.empty((R, self.m), device=dev, dtype=torch.float32)
             for e0 in range(0, self.E, e_chunk):
                 e1 = min(self.E, e0 + e_chunk)
@@ -360,7 +418,7 @@ class ITQExpertStage:
                                    self.m, k if shared else 1, R, block_m=block_m)
 
     def run_raw_prefill(self, x, ids, shared, mode=None):
-        mode = mode or os.getenv("KAILLM_ITQ_PREFILL_MODE", "int8_128")
+        mode = mode or _default_prefill_mode(x.device)
         lib = _lib(x.device)
         dev = x.device
         stream = torch.cuda.current_stream(dev).cuda_stream
@@ -461,7 +519,7 @@ class ITQExpertStage:
         tile_rows = N.sm86_default("KAILLM_ITQ_PREFILL_TILE_ROWS", PREFILL_TILE_ROWS, dev)
         big = tile_rows > 0 and ids.numel() >= tile_rows
         bm = 64 if big else N.moe_block_m()
-        if self.nv_experts:                                   # rows of NVFP4 experts (-1): a dummy expert, skipped
+        if self.nv_experts or blackwell.trust_me_bro_level() >= 2:  # NVFP4 or pruned (-1) rows -> dummy expert, skipped
             route = torch.where(route < 0, torch.full_like(route, self.E), route)
             sorted_ids, expert_ids, n_post = moe_align_block_size(route, bm, self.E + 1)
             expert_ids = torch.where(expert_ids == self.E, torch.full_like(expert_ids, -1), expert_ids)
@@ -490,14 +548,14 @@ class ITQExpertStage:
         """ITQ + native NVFP4 experts (itq-moe version 2): ITQ rows through the ITQ path (NVFP4 rows' ids -1: skipped),
         NVFP4 rows through the stock NVFP4 kernels on slot ids (ITQ rows to a skipped dummy slot), merged on the device;
         NVFP4 rows x wscale, then post_output_scale, then pass_output_scale (float32)."""
-        is_nv = self.nv_is[ids.long()]                                   # [T, k]
+        is_nv = (ids >= 0) & self.nv_is[ids.clamp_min(0).long()]         # [T, k]
         ids_itq = torch.where(is_nv, torch.full_like(ids, -1), ids)
         if ids.numel() <= DECODE_ROWS:
             y_itq = self._run_decode(x, ids_itq, shared, pass_index)
         else:
             y_itq = self._run_prefill(x, ids_itq, shared, pass_index)
         y_nv = self._run_nvfp4(x, ids, shared)
-        flat = ids.reshape(-1).long()
+        flat = ids.reshape(-1).clamp_min(0).long()
         ps = self.pass_scale[pass_index] if self.pass_scale is not None and pass_index is not None else None
         if _itq_glue(x.device):          # one compiled kernel (glue.hybrid_merge: the same ops in the same order)
             from . import glue as G
@@ -513,7 +571,7 @@ class ITQExpertStage:
         """The NVFP4 experts' rows with kaiLLM's stock NVFP4 kernels (the GEMV or the grouped kernel, by call size, as
         ExpertStage.run picks them), other rows skipped.  -> float32 [T k, m]."""
         st = self.nv_stage
-        slots = self.nv_slot[ids.long()]                                 # [T, k] int32, -1 for ITQ experts
+        slots = _lut_neg_safe(self.nv_slot, ids)                         # [T, k] int32, -1 for ITQ/pruned experts
         if getattr(st, "_gguf_moe_cuda", False) and x.is_cuda:
             return st.run(x, slots, shared)
         from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
@@ -540,7 +598,7 @@ def can_fuse_itq_pair(gu, dn, k: int, out_dtype) -> bool:
         and bool(gu.present) and bool(dn.present)
         and (not gu.nv_experts or getattr(gu.nv_stage, "_gguf_moe_cuda", False))
         and (not dn.nv_experts or getattr(dn.nv_stage, "_gguf_moe_cuda", False))
-        and k == 8 and out_dtype == torch.float32
+        and 1 <= k <= 8 and out_dtype == torch.float32
         and gu.m == 2304 and gu.block_out == 256 and gu.pis is None and gu.pass_scale is None
         and (gu.pos is None or (gu.pos.dim() == 2 and gu.pos.shape[1] == 2304 and gu.pos.is_contiguous()))
         and dn.n == 1152 and dn.block_in == 128 and dn.m == 2304 and dn.block_out == 256
@@ -553,7 +611,7 @@ def can_fuse_itq_combine(dn, k: int, out_dtype) -> bool:
     return (
         isinstance(dn, ITQExpertStage) and bool(dn.present)
         and (not dn.nv_experts or getattr(dn.nv_stage, "_gguf_moe_cuda", False))
-        and k == 8 and out_dtype == torch.float32
+        and 1 <= k <= 8 and out_dtype == torch.float32
         and dn.m == 2304 and dn.block_out == 256 and dn.pass_scale is None
         and (dn.pos is None or (dn.pos.dim() == 2 and dn.pos.shape[1] == 2304 and dn.pos.is_contiguous()))
     )
@@ -563,10 +621,13 @@ def _default_prefill_chunk_t(dev: torch.device, T: int) -> int:
     env = os.getenv("KAILLM_ITQ_PREFILL_CHUNK_T")
     if env is not None:
         return int(env)
-    # On < 24 GiB GPUs, _prefill_gemm chunks over experts (162 MiB vs 648 MiB) so skip T-chunking
-    # (which calls _decode_all_i8) unless T > 2048.
-    if torch.cuda.get_device_properties(dev).total_memory < 24 * (1024 ** 3):
-        return 2048
+    # On <= 12 GiB GPUs (e.g. RTX 3080), slice T into 1024-token expert-chunked chunks so peak MoE
+    # workspace + activations stay < 165 MiB (never decoding all 128 experts at once).
+    total_mem = blackwell.total_memory_bytes(dev) or torch.cuda.get_device_properties(dev).total_memory
+    if total_mem <= 12 * (1024 ** 3):
+        return 1024
+    if blackwell.is_gb10(dev) or total_mem < 24 * (1024 ** 3):
+        return 4096
     return 2048 if T > 4096 else 4096
 
 
@@ -577,6 +638,15 @@ def run_fused_itq_pair(gu: ITQExpertStage, dn: ITQExpertStage, x, ids, weights, 
     lib = _lib(dev)
     T, k = ids.shape
     R = T * k
+    total_mem = blackwell.total_memory_bytes(dev) or torch.cuda.get_device_properties(dev).total_memory
+    if R > DECODE_ROWS and total_mem <= 12 * (1024 ** 3):
+        sub_t = _default_prefill_chunk_t(dev, T)
+        if T > sub_t:
+            out = torch.empty((T, dn.m), dtype=torch.float32, device=dev)
+            for t0 in range(0, T, sub_t):
+                t1 = min(t0 + sub_t, T)
+                out[t0:t1] = run_fused_itq_pair(gu, dn, x[t0:t1], ids[t0:t1], weights[t0:t1], beta, lb)
+            return out
     ids32 = ids.reshape(-1).to(torch.int32).contiguous()
     w32 = weights if (weights.dtype == torch.float32 and weights.is_contiguous()) else weights.float().contiguous()
     pos_gu_ptr = None if gu.pos is None else gu.pos.data_ptr()
@@ -584,21 +654,40 @@ def run_fused_itq_pair(gu: ITQExpertStage, dn: ITQExpertStage, x, ids, weights, 
     gu_hyb = bool(gu.nv_experts)
     dn_hyb = bool(dn.nv_experts)
     any_hyb = gu_hyb or dn_hyb
+    use_hyb_ep = any_hyb or k != 8 or blackwell.trust_me_bro_level() >= 2
+    use_hyb_comb = dn_hyb or k != 8 or blackwell.trust_me_bro_level() >= 2
     flib = None
-    if any_hyb:
+    if use_hyb_ep or use_hyb_comb:
         from . import itq_moe_fast
         flib = itq_moe_fast.library(dev)
     gu_nv_ptr = gu.nv_is_u8.data_ptr() if gu_hyb else None
     dn_nv_ptr = dn.nv_is_u8.data_ptr() if dn_hyb else None
 
     if R <= DECODE_ROWS:
-        y_gu = gu.run_raw_decode(x, ids, True)
-        if gu_hyb:
-            gu.nv_stage.run(x, gu.nv_slot[ids], True, out=y_gu)
+        hyb_stream = ONE_LAUNCH and (gu_hyb or dn_hyb) and _use_hybrid_stream(dev)
+        if gu_hyb and hyb_stream:
+            from .iq_cuda import run_nvfp4_moe_lut
+            y_gu = torch.empty(R, gu.m, dtype=torch.float32, device=dev)
+            xin_nv = x if (x.dtype == torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
+            main_s = torch.cuda.current_stream(dev)
+            side_s = _get_hybrid_stream(dev)
+            side_s.wait_stream(main_s)
+            with torch.cuda.stream(side_s):
+                xin_nv.record_stream(side_s)
+                ids32.record_stream(side_s)
+                y_gu.record_stream(side_s)
+                run_nvfp4_moe_lut(xin_nv, gu.nv_stage.data, ids32, gu.nv_slot, gu.nv_stage.rows, gu.nv_stage.cols, True, k, y_gu)
+            gu.run_raw_decode(x, ids, True, out=y_gu, ids32=ids32)
+            main_s.wait_stream(side_s)
+        else:
+            y_gu = gu.run_raw_decode(x, ids, True, ids32=ids32)
+            if gu_hyb:
+                from .iq_cuda import run_nvfp4_moe_lut
+                run_nvfp4_moe_lut(x, gu.nv_stage.data, ids32, gu.nv_slot, gu.nv_stage.rows, gu.nv_stage.cols, True, k, y_gu)
         xq_dn = torch.empty(R * dn.n // 4, dtype=torch.int32, device=dev)
         xs_dn = torch.empty(R * dn.n // 32, dtype=torch.float32, device=dev)
         x_dn_nv = torch.empty((R, dn.n), dtype=torch.bfloat16, device=dev) if dn_hyb else None
-        if any_hyb:
+        if use_hyb_ep:
             _check(flib.itq_moe_hybrid_post_situ_prep(
                 y_gu.data_ptr(), gu.sv.data_ptr(), pos_gu_ptr, gu.wscale.data_ptr(), gu_nv_ptr,
                 ids32.data_ptr(), dn.su.data_ptr(), dn_nv_ptr,
@@ -611,19 +700,36 @@ def run_fused_itq_pair(gu: ITQExpertStage, dn: ITQExpertStage, x, ids, weights, 
                 xq_dn.data_ptr(), xs_dn.data_ptr(), float(beta), float(lb), R, 0, stream,
             ), "post_situ_prep_dec")
         del y_gu
-        y_dn = dn._run_decode_gemv(xq_dn, xs_dn, R, ids32, R, 1, dev, stream)
-        del xq_dn, xs_dn
-        if dn_hyb:
-            dn.nv_stage.run(x_dn_nv, dn.nv_slot[ids], False, out=y_dn)
-            del x_dn_nv
+        if dn_hyb and hyb_stream:
+            from .iq_cuda import run_nvfp4_moe_lut
+            y_dn = torch.empty(R, dn.m, dtype=torch.float32, device=dev)
+            main_s = torch.cuda.current_stream(dev)
+            side_s = _get_hybrid_stream(dev)
+            side_s.wait_stream(main_s)
+            with torch.cuda.stream(side_s):
+                x_dn_nv.record_stream(side_s)
+                ids32.record_stream(side_s)
+                y_dn.record_stream(side_s)
+                run_nvfp4_moe_lut(x_dn_nv, dn.nv_stage.data, ids32, dn.nv_slot, dn.nv_stage.rows, dn.nv_stage.cols, False, k, y_dn)
+            dn._run_decode_gemv(xq_dn, xs_dn, R, ids32, R, 1, dev, stream, out=y_dn)
+            main_s.wait_stream(side_s)
+            del xq_dn, xs_dn, x_dn_nv
+        else:
+            y_dn = dn._run_decode_gemv(xq_dn, xs_dn, R, ids32, R, 1, dev, stream)
+            del xq_dn, xs_dn
+            if dn_hyb:
+                from .iq_cuda import run_nvfp4_moe_lut
+                run_nvfp4_moe_lut(x_dn_nv, dn.nv_stage.data, ids32, dn.nv_slot, dn.nv_stage.rows, dn.nv_stage.cols, False, k, y_dn)
+                del x_dn_nv
     else:
-        mode = os.getenv("KAILLM_ITQ_PREFILL_MODE", "int8_128")
+        mode = _default_prefill_mode(dev)
         chunk_t = _default_prefill_chunk_t(dev, T)
-        ids_gu_itq = gu.itq_id_lut[ids] if gu_hyb else ids
-        ids_dn_itq = dn.itq_id_lut[ids] if dn_hyb else ids
-        gu_nv_slots = gu.nv_slot[ids] if gu_hyb else None
-        dn_nv_slots = dn.nv_slot[ids] if dn_hyb else None
-        if mode == "int8_128" and T > chunk_t and gu.block_in in (128, 256) and gu.n % 128 == 0:
+        ids_gu_itq = _lut_neg_safe(gu.itq_id_lut, ids) if gu_hyb else ids
+        ids_dn_itq = _lut_neg_safe(dn.itq_id_lut, ids) if dn_hyb else ids
+        gu_nv_slots = _lut_neg_safe(gu.nv_slot, ids) if gu_hyb else None
+        dn_nv_slots = _lut_neg_safe(dn.nv_slot, ids) if dn_hyb else None
+        allow_full_decode = total_mem >= 24 * (1024 ** 3)
+        if allow_full_decode and mode == "int8_128" and T > chunk_t and gu.block_in in (128, 256) and gu.n % 128 == 0:
             # Decode w8_gu once for all T tokens; sub-chunk FP32 GEMM outputs to cap peak VRAM.
             xin, pis_ptr = gu._prepared_input(x, ids, True)
             bf16 = 1 if xin.dtype == torch.bfloat16 else 0
@@ -644,7 +750,7 @@ def run_fused_itq_pair(gu: ITQExpertStage, dn: ITQExpertStage, x, ids, weights, 
                 y_sub = gu._prefill_gemm(xq_gu[t0:t1], xs_gu[t0:t1], ids_gu_itq[t0:t1], True, "int8_128", w8=w8_gu)
                 if gu_hyb:
                     gu.nv_stage.run(x[t0:t1], gu_nv_slots[t0:t1], True, out=y_sub)
-                if any_hyb:
+                if use_hyb_ep:
                     _check(flib.itq_moe_hybrid_post_situ_prep(
                         y_sub.data_ptr(), gu.sv.data_ptr(), pos_gu_ptr, gu.wscale.data_ptr(), gu_nv_ptr,
                         ids32[r0:r1].data_ptr(), dn.su.data_ptr(), dn_nv_ptr,
@@ -668,10 +774,10 @@ def run_fused_itq_pair(gu: ITQExpertStage, dn: ITQExpertStage, x, ids, weights, 
                 y_sub = dn._prefill_gemm(xq_dn[r0:r1], xs_dn[r0:r1], ids_dn_itq[t0:t1], False, "int8_128", w8=w8_dn)
                 if dn_hyb:
                     dn.nv_stage.run(x_dn_nv[r0:r1], dn_nv_slots[t0:t1], False, out=y_sub)
-                if dn_hyb:
+                if use_hyb_comb:
                     _check(flib.itq_moe_hybrid_post_combine(
                         y_sub.data_ptr(), dn.sv.data_ptr(), pos_dn_ptr, dn.wscale.data_ptr(), dn_nv_ptr,
-                        ids32[r0:r1].data_ptr(), w32[t0:t1].data_ptr(), out[t0:t1].data_ptr(), t1 - t0, stream,
+                        ids32[r0:r1].data_ptr(), w32[t0:t1].data_ptr(), out[t0:t1].data_ptr(), t1 - t0, k, stream,
                     ), "hybrid_post_combine_chunk")
                 else:
                     _check(lib.itq_moe_post_combine(
@@ -690,7 +796,7 @@ def run_fused_itq_pair(gu: ITQExpertStage, dn: ITQExpertStage, x, ids, weights, 
         if mode == "int8_128":
             xq_dn = torch.empty((R, dn.n), dtype=torch.int8, device=dev)
             xs_dn = torch.empty((R, dn.n // 128), dtype=torch.float32, device=dev)
-            if any_hyb:
+            if use_hyb_ep:
                 _check(flib.itq_moe_hybrid_post_situ_prep(
                     y_gu.data_ptr(), gu.sv.data_ptr(), pos_gu_ptr, gu.wscale.data_ptr(), gu_nv_ptr,
                     ids32.data_ptr(), dn.su.data_ptr(), dn_nv_ptr,
@@ -707,7 +813,7 @@ def run_fused_itq_pair(gu: ITQExpertStage, dn: ITQExpertStage, x, ids, weights, 
             del xq_dn, xs_dn
         else:
             xr_dn = torch.empty((R, dn.n), dtype=torch.bfloat16, device=dev)
-            if any_hyb:
+            if use_hyb_ep:
                 _check(flib.itq_moe_hybrid_post_situ_prep(
                     y_gu.data_ptr(), gu.sv.data_ptr(), pos_gu_ptr, gu.wscale.data_ptr(), gu_nv_ptr,
                     ids32.data_ptr(), dn.su.data_ptr(), dn_nv_ptr,
@@ -727,10 +833,10 @@ def run_fused_itq_pair(gu: ITQExpertStage, dn: ITQExpertStage, x, ids, weights, 
             del x_dn_nv
 
     out = torch.empty((T, dn.m), dtype=torch.float32, device=dev)
-    if dn_hyb:
+    if use_hyb_comb:
         _check(flib.itq_moe_hybrid_post_combine(
             y_dn.data_ptr(), dn.sv.data_ptr(), pos_dn_ptr, dn.wscale.data_ptr(), dn_nv_ptr,
-            ids32.data_ptr(), w32.data_ptr(), out.data_ptr(), T, stream,
+            ids32.data_ptr(), w32.data_ptr(), out.data_ptr(), T, k, stream,
         ), "hybrid_post_combine")
     else:
         _check(lib.itq_moe_post_combine(
@@ -751,16 +857,18 @@ def run_fused_itq_down_combine(dn: ITQExpertStage, h, ids, weights):
     w32 = weights if (weights.dtype == torch.float32 and weights.is_contiguous()) else weights.float().contiguous()
     pos_dn_ptr = None if dn.pos is None else dn.pos.data_ptr()
     dn_hyb = bool(dn.nv_experts)
+    use_hyb_comb = dn_hyb or k != 8 or blackwell.trust_me_bro_level() >= 2
     flib = None
-    if dn_hyb:
+    if use_hyb_comb:
         from . import itq_moe_fast
         flib = itq_moe_fast.library(dev)
     dn_nv_ptr = dn.nv_is_u8.data_ptr() if dn_hyb else None
     chunk_t = _default_prefill_chunk_t(dev, T)
-    mode = os.getenv("KAILLM_ITQ_PREFILL_MODE", "int8_128")
-    ids_dn_itq = dn.itq_id_lut[ids] if dn_hyb else ids
-    dn_nv_slots = dn.nv_slot[ids] if dn_hyb else None
-    if R > DECODE_ROWS and T > chunk_t and mode == "int8_128" and dn.block_in in (128, 256) and dn.n % 128 == 0:
+    mode = _default_prefill_mode(dev)
+    ids_dn_itq = _lut_neg_safe(dn.itq_id_lut, ids) if dn_hyb else ids
+    dn_nv_slots = _lut_neg_safe(dn.nv_slot, ids) if dn_hyb else None
+    total_mem = blackwell.total_memory_bytes(dev) or torch.cuda.get_device_properties(dev).total_memory
+    if total_mem >= 24 * (1024 ** 3) and R > DECODE_ROWS and T > chunk_t and mode == "int8_128" and dn.block_in in (128, 256) and dn.n % 128 == 0:
         w8_dn = dn._decode_all_i8(dev, stream)
         out = torch.empty((T, dn.m), dtype=torch.float32, device=dev)
         for t0 in range(0, T, chunk_t):
@@ -779,9 +887,10 @@ def run_fused_itq_down_combine(dn: ITQExpertStage, h, ids, weights):
             y_sub = dn._prefill_gemm(xq, xs, ids_dn_itq[t0:t1], False, "int8_128", w8=w8_dn)
             if dn_hyb:
                 dn.nv_stage.run(h[r0:r1], dn_nv_slots[t0:t1], False, out=y_sub)
+            if use_hyb_comb:
                 _check(flib.itq_moe_hybrid_post_combine(
                     y_sub.data_ptr(), dn.sv.data_ptr(), pos_dn_ptr, dn.wscale.data_ptr(), dn_nv_ptr,
-                    ids32[r0:r1].data_ptr(), w32[t0:t1].data_ptr(), out[t0:t1].data_ptr(), t1 - t0, stream,
+                    ids32[r0:r1].data_ptr(), w32[t0:t1].data_ptr(), out[t0:t1].data_ptr(), t1 - t0, k, stream,
                 ), "hybrid_post_combine_chunk")
             else:
                 _check(lib.itq_moe_post_combine(
@@ -795,10 +904,10 @@ def run_fused_itq_down_combine(dn: ITQExpertStage, h, ids, weights):
     if dn_hyb:
         dn.nv_stage.run(h, dn_nv_slots, False, out=y_dn)
     out = torch.empty((T, dn.m), dtype=torch.float32, device=dev)
-    if dn_hyb:
+    if use_hyb_comb:
         _check(flib.itq_moe_hybrid_post_combine(
             y_dn.data_ptr(), dn.sv.data_ptr(), pos_dn_ptr, dn.wscale.data_ptr(), dn_nv_ptr,
-            ids32.data_ptr(), w32.data_ptr(), out.data_ptr(), T, stream,
+            ids32.data_ptr(), w32.data_ptr(), out.data_ptr(), T, k, stream,
         ), "hybrid_post_combine")
     else:
         _check(lib.itq_moe_post_combine(
