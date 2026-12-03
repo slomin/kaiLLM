@@ -20,12 +20,14 @@ Red marks a kaiLLM rate when llama.cpp was more than 10% faster on the matched w
 
 #### Exact decoding with CPU-RAM expert offloading (December 3)
 
-Strictly **exact decoding only** (no `--trust-me-bro`) with an **exact BF16 KV cache** on a 6 GB RTX 3050 (5.69 GiB usable VRAM, PCIe x4 ~2.83 GB/s, 30 GiB DDR4 host RAM). On stock `main` (`1b8e1f3`), **0 of 5** checkpoints booted (all OOM, including `--cpu-fit 8k`). Automatic Looped-First CPU-RAM expert offloading (`inkling/expert_offload.py`), untied pinned-host `embed_tokens` (`KAILLM_HOST_EMBEDDING=1`), the persistent AVX2+FMA+F16C CUDA-Graph HostNode engine with 30 ms adaptive spin-then-sleep (`inkling_offload_cuda.cu`), and fused double-buffered async PCIe DMA prefill unlock all six checkpoints—including 16 GB `UD-Q4_K_M`—and up to 57,344-token BF16 context with zero OOMs and zero KV queuing.
+Strictly **exact decoding only** (no `--trust-me-bro`) with an **exact BF16 KV cache** on a 6 GB RTX 3050 (5.69–5.71 GiB usable VRAM). On stock `main` (`1b8e1f3`), **0 of 5** checkpoints booted (all OOM, including `--cpu-fit 8k`). Automatic Looped-First CPU-RAM expert offloading (`inkling/expert_offload.py`), untied pinned-host `embed_tokens` (`KAILLM_HOST_EMBEDDING=1`), the persistent AVX2+FMA+F16C CUDA-Graph HostNode engine with 30 ms adaptive spin-then-sleep (`inkling_offload_cuda.cu`), and fused double-buffered async PCIe DMA prefill unlock all seven checkpoints—from 4.7 GB `Q1_0_XS` up to 15.8 GB `UD-Q4_K_M`—and up to 57,344-token BF16 context with zero OOMs and zero KV queuing.
 
 **Track 1 exact — 8,192-token prompts (Prose / Coding, aggregate tok/s, exact BF16 KV)**
 
 | Checkpoint (Disk Size) | Settings | Prefill (P / C) | 8k B1 Sampled (P / C) | 8k B1 Greedy (P / C) | 8k B4¹ (P / C) | 32k / 57k B1 (P / C) | VRAM Visits / Peak |
 |---|---|---:|---:|---:|---:|---:|---|
+| [kaiPTQ `Q1_0_XS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (4.7 GB)² | `mbt=1024`, max-dec | 486.5 / 484.0 | **25.52 / 26.66** | **25.36 / 26.50** | **23.24 / 23.77** | 32k: **13.71 / 14.02**<br>57k: **11.68 / 12.38** | 84.8% (40.7/48) · 5,567 MiB |
+| kaiPTQ `Q1_0_XS` (4.7 GB)² | `mbt=2048`, max-pf | **503.9 / 502.4** | 23.33 / 23.97 | 23.56 / 24.00 | — | — | 79.6% (38.2/48) · 5,671 MiB |
 | [kaiPTQ `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (6.1 GB) | `mbt=1024`, max-dec | 408.3 / 406.9 | **17.63 / 19.56** | **17.63 / 19.59** | **15.11 / 16.06** | 32k: **9.54 / 9.98**<br>57k: **8.19 / 9.25** | 75.0% (36/48) · 5,727 MiB |
 | kaiPTQ `Q2_K_XXS` (6.1 GB) | `mbt=2048`, max-pf | **463.9 / 457.6** | 15.26 / 16.88 | 15.24 / 16.90 | — | — | 67.8% (32.5/48) · 5,793 MiB |
 | [Dondon `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (6.1 GB) | `mbt=1024`, max-dec | 283.7 / 275.6 | **14.17 / 13.10** | **14.20 / 13.30** | **8.59 / 8.31** | 32k: **5.84 / 6.41** | 75.5% (36.2/48) · 5,443 MiB |
@@ -35,16 +37,19 @@ Strictly **exact decoding only** (no `--trust-me-bro`) with an **exact BF16 KV c
 | [Unsloth `UD-Q2_K_XL`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (8.6 GB) | `mbt=2048` | **291.5 / 286.4** | 7.20 / 7.19 | 7.19 / 7.73 | — | — | 50.4% (24.2/48) · 5,735 MiB |
 | [Unsloth `UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (15.8 GB) | `mbt=2048` | **198.1 / 197.3** | 6.43 / 6.24 | **7.75 / 7.74** | **8.97 / 10.25** | 32k: **6.67 / 4.36** | 25.8% (12.4/48) · 5,701 MiB |
 
-¹ Zero-queuing B=4 + 32k runs allocate `50,890` exact BF16 KV tokens (`Running: 4, Waiting: 0`, peak KV `85.9%–87.3%`). The 57k run allocates `63,182` exact BF16 KV tokens (`max_kv = 78.4%`, peak `5,655 MiB`). Strategy ablation on 15.8 GB `UD-Q4_K_M` (8k B1 decode): zero-copy PCIe `0.96` → DMA+LRU `1.78` → CPU sequential `4.69` → CPU Looped-First `5.92` → final adaptive-spin v3 `7.75 tok/s` (**8.07×** over zero-copy).
+¹ Zero-queuing B=4 + 32k runs allocate `50,890` exact BF16 KV tokens (`Running: 4, Waiting: 0`, peak KV `85.9%–87.3%`). The 57k runs allocate `63,182` exact BF16 KV tokens (`max_kv = 78.4%`, peak `5,555–5,655 MiB`). Strategy ablation on 15.8 GB `UD-Q4_K_M` (8k B1 decode): zero-copy PCIe `0.96` → DMA+LRU `1.78` → CPU sequential `4.69` → CPU Looped-First `5.92` → final adaptive-spin v3 `7.75 tok/s` (**8.07×** over zero-copy).
+
+² `kaiPTQ Q1_0_XS` (with `kaillm.inkling.comp` v1 dense MoE compensators) was measured on an RTX 3050 6 GB (`5.71 GiB` usable VRAM) host with Ryzen 7 3700X (8C/16T), 64 GB DDR4, and PCIe Gen4 x8, whereas the `Q2_K_XXS`–`UD-Q4_K_M` rows were measured on an RTX 3050 6 GB (`5.69 GiB` usable) host with Xeon E3-1240 v6 (4C/8T), 30 GB DDR4, and PCIe Gen3 x4 (~2.83 GB/s). To separate model size from host speed, `kaiPTQ Q2_K_XXS` was also timed on the same Ryzen 7 3700X host (`mbt=1024`: `477.4 / 476.5` prefill, `19.19s·19.22g / 21.10s·21.13g` B1, 16k PPL `7.34538 / 2.06354`; `mbt=2048`: `490.2 / 491.5` warm prefill, `16.95s·16.97g / 18.53s·17.91g` B1): shrinking experts `-27.2%` (`-53.7%` host-offloaded bytes) gives a pure **`+33.0% / +26.4%`** (`mbt=1024`) and **`+37.6% / +29.4%`** (`mbt=2048`) same-host decode speedup. (`mbt=2048` prefill shows warm steady-state rates after first-request Triton JIT compile.)
 
 **Track 3 lossless `--dspark --spec-tokens 5` (8,192-token prompts, exact BF16 KV)**
 
 | Checkpoint | Prefill (P / C) | Prose B1 s / g (`ml`) | Code B1 s / g (`ml`) | Peak VRAM |
 |---|---:|---:|---:|---:|
+| kaiPTQ `Q1_0_XS` + `--dspark K=5`² | 461.5 / 457.0 | 9.69 (`1.63`) / 12.08 (`2.05`) | **28.22** (`4.57`) / **27.39** (`4.54`) | 5,565 MiB |
 | kaiPTQ `Q2_K_XXS` + `--dspark K=5` | 304.6 / 306.4 | 5.59 (`1.59`) / 6.34 (`1.80`) | 13.44 (`3.53`) / **19.12** (`5.08`) | 5,745 MiB |
 | Dondon `Q2_K_XXS` + `--dspark K=5` | 252.8 / 246.3 | 3.01 (`1.68`) / 3.52 (`1.90`) | 8.40 (`4.57`) / 9.06 (`4.92`) | 5,475 MiB |
 
-**Exactness & quality (16,376 pos/domain `8×2k` exact PPL):** `kaiPTQ Q2_K_XXS` `7.34534 / 2.06498` (`+0.065% / +0.088%` vs RTX 3080 stock), `Dondon Q2_K_XXS` `7.82166 / 2.10052` (`-0.035% / -0.057%`), and 15.8 GB `UD-Q4_K_M` `6.99177 / 1.98955` (`+0.025% / +0.073%` vs RTX 5090 stock). Both `kaiPTQ Q2_K_XXS` and `UD-Q4_K_M` passed `0/8` loops (`uniq4_ratio = 0.944–1.000`, `max16_rep <= 2`) and `2/2` greedy Python AST.
+**Exactness & quality (16,376 pos/domain `8×2k` exact PPL):** `kaiPTQ Q1_0_XS` `7.96130 / 2.14132` (with `kaillm.inkling.comp` v1 compensators active; disabling via `KAILLM_INKLING_COMP_DISABLE=1` degrades PPL to `8.02333 / 2.16275` (`+0.78% / +1.00%`) while saving only `32 MiB` VRAM and `~2.4–3.1%` decode time), `kaiPTQ Q2_K_XXS` `7.34534 / 2.06498` (`+0.065% / +0.088%` vs RTX 3080 stock; same-host Ryzen check `7.34538 / 2.06354`), `Dondon Q2_K_XXS` `7.82166 / 2.10052` (`-0.035% / -0.057%`), and 15.8 GB `UD-Q4_K_M` `6.99177 / 1.98955` (`+0.025% / +0.073%` vs RTX 5090 stock). `kaiPTQ Q1_0_XS`, `kaiPTQ Q2_K_XXS`, and `UD-Q4_K_M` all passed `0/8` loops (`uniq4_ratio = 0.786–1.000`, `max16_rep <= 2`) and `2/2` greedy Python AST.
 
 <a id="gpu-3060-1"></a>
 

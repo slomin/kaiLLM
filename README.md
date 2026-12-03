@@ -1,11 +1,12 @@
 ![kaiLLM banner](docs/images/kaillm-banner.png)
 
+*Engine by [vLLM](https://github.com/vllm-project/vllm) · GGUF fuel by [llama.cpp](https://github.com/ggml-org/llama.cpp) · Duct tape & CUDA kernels by kaiLLM.*
+
 # kaiLLM
 
 kaiLLM is an experimental inference engine for GGUF and kaiPTQ models on
 NVIDIA GPUs. It uses vLLM for batching, parts of llama.cpp and ggml for GGUF
-inference, and exposes an OpenAI-compatible API. [vLLM](https://github.com/vllm-project/vllm) ·
-[llama.cpp](https://github.com/ggml-org/llama.cpp)
+inference, and exposes an OpenAI-compatible API.
 
 [Support GPU testing](https://buymeacoffee.com/kaitchup) ·
 [The Kaitchup newsletter](https://kaitchup.substack.com/subscribe)
@@ -29,11 +30,17 @@ inference, and exposes an OpenAI-compatible API. [vLLM](https://github.com/vllm-
   [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) ·
   [RTX 3080](speed.md#gpu-3080-1-model-inkling) ·
   [RTX 3050](speed.md#gpu-3050-1-model-inkling)
-- **December 3, 2026 · Available on `main`.** Support for the new 5 GB Inkling 2 Mini
+- **December 3, 2026 · Available on `main`.** Support for the new 4.7 GB Inkling 2 Mini
   [Chimachima](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) `Q1_0_XS`.
   kaiLLM now loads the dense low-rank MoE compensators stored in this file
   (`kaillm.inkling.comp` v1) and applies them with two small CUDA kernels per layer
-  visit. Files without compensators give the same outputs as before.
+  visit (cutting 16k exact PPL by `-0.77%` prose / `-0.99%` code for `32 MiB` VRAM
+  and `~2.5%` decode time). On a 6 GB RTX 3050 with exact BF16 KV and CPU-RAM expert
+  offloading, `Q1_0_XS` keeps `84.8%` of layer visits in VRAM and reaches
+  `25.5 / 26.7 tok/s` exact B=1 (`+33% / +26%` vs `Q2_K_XXS` on the same host),
+  `503.9 / 502.4 tok/s` prefill, `11.7 / 12.4 tok/s` at 57k context, and
+  `28.2 tok/s` coding with lossless `--dspark K=5`. Files without compensators give
+  the same outputs as before. [RTX 3050 results](speed.md#gpu-3050-1-model-inkling)
 - **December 2, 2026 · Available on `main`.** Faster Inkling 2 Mini serving on
   Blackwell with CUDA MoE kernels for 21 formats, fused ITQ and NVFP4 experts,
   and faster dense projections, routing, and attention at higher batch sizes.
