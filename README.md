@@ -12,40 +12,21 @@ inference, and exposes an OpenAI-compatible API. [vLLM](https://github.com/vllm-
 
 ## Updates
 
-- **December 2, 2026 · Available on `main`.** Universal 21-format CUDA MoE
-  kernels, super-fused hybrid ITQ+NVFP4 MoE (`Chimachima Q2_K_XXS`), fused
-  dense projections (including exact BF16 fusion for `UD-Q8_K_XL`), high-batch
-  Inkling controller/router/attention kernels (`B = 1..32`), and opt-in
-  `--trust-me-bro` mode (exact BF16 KV cache with Quest sparse global
-  attention, FP8 prefill MoE, and W4A8/W5A8 dense projections). On an RTX 5090
-  (8,192-token prose prompts, BF16 KV, exact mode), `Dondon Q2_K_XS` reaches
-  9,945 prefill and 203.6 / 766.3 decode tok/s at batch 1 / 32 (up from 1,094
-  and 57.0); `Chimachima Q2_K_XXS` reaches 13,162 prefill and 181.8 / 791.7 /
-  917.1 decode tok/s at batch 1 / 16 / 32 (992.7 with `--trust-me-bro`). On an
-  RTX 5080 16 GB, `Chimachima Q2_K_XXS` reaches 5,756 prefill and 139.6 / 455.2
-  decode tok/s at batch 1 / 12 (501.4 with `--trust-me-bro`) with 680 MiB less
-  peak VRAM. [Release notes](docs/release-notes.md#december-2-2026) ·
+- **December 2, 2026 · Available on `main`.** Faster Inkling 2 Mini serving on
+  Blackwell with CUDA MoE kernels for 21 formats, fused ITQ and NVFP4 experts,
+  and faster dense projections, routing, and attention at higher batch sizes.
+  Added [`--trust-me-bro`](#opt-in-approximate-optimizations---trust-me-bro) for
+  approximate inference with BF16 KV. [Release notes](docs/release-notes.md#december-2-2026)
+- **December 1, 2026 · Available on `main`.** New Inkling 2 Mini expert and
+  attention kernels for RTX 5090 and RTX PRO 6000.
+  `KAILLM_INKLING_BLACKWELL_FAST=0` disables the Blackwell fast paths.
   [RTX 5090 results](speed.md#gpu-5090-1-model-inkling) ·
-  [RTX 5080 results](speed.md#gpu-5080-1-model-inkling)
-- **December 1, 2026 · Available on `main`.** Faster Inkling 2 Mini kernels for
-  GPUs with compute capability 12.0 (RTX 5090, RTX PRO 6000): CUDA kernels for
-  IQ1_S, IQ2_S, IQ3_XXS, and IQ4_NL experts, faster ITQ expert kernels, and fused
-  attention and glue kernels. Other GPUs keep the previous code paths, and
-  `KAILLM_INKLING_BLACKWELL_FAST=0` turns the new ones off. On an RTX 5090 with
-  Chimachima `Q2_K_XS` (greedy, 8,192 input and 65,536 output tokens per sequence,
-  `--max-num-batched-tokens 4096`), prefill reached 12,143.5–12,493.8 tok/s.
-  Decode reached 176.6–177.0 tok/s at batch 1 and 461.7–463.4 tok/s at batch 8.
-- **December 1, 2026 · Available on `main`.** Faster Inkling 2 Mini on
-  RTX 30-series GPUs: int8 tensor-core prefill for the IQ, Q2_0, Q1_0 and NVFP4
-  experts, faster MoE decode kernels, an FP8 KV cache below sm_89, and less
-  start-up memory. On an RTX 3060 12 GB, Dondon `Q2_K_XXS` (6.5 GB) prefills
-  512 / 2,048 tokens at 738 / 995 tok/s (llama.cpp b12870: 649 / 674) and
-  decodes at 58.3 / 146 / 166 tok/s at batch 1 / 8 / 16 (b12870: 52.1 / 102 /
-  105). `Q2_K_S` (8 GB) prefills at 641 / 729 tok/s (b12870: 686 / 692),
-  decodes at 55.1 / 106 / 127 tok/s at batch 1 / 4 / 8 (b12870: 47.0 / 82.2 /
-  91.0), and fits a 76,000-token prompt. `bash install.sh` builds the CUDA
-  extension that these kernels need. The new paths are on for sm_86 only for
-  now. [Inkling on RTX 30-series GPUs](docs/inkling-rtx3060.md)
+  [RTX PRO 6000 results](speed.md#gpu-pro-6000-1-model-inkling)
+- **December 1, 2026 · Available on `main`.** Faster Inkling 2 Mini on RTX 30-series
+  GPUs with compute capability 8.6. The update adds INT8 prefill kernels, faster
+  expert decode, an FP8 KV option, and lower start-up memory. `bash install.sh`
+  builds the GGUF CUDA extension. [Inkling on RTX 30-series GPUs](docs/inkling-rtx3060.md) ·
+  [RTX 3060 results](speed.md#gpu-3060-1-model-inkling)
 - **November 30, 2026 · Available on `main`.** Support for the new Inkling 2 Mini
   files: [Chimachima](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ)
   and [Dondon](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) `Q2_K_XXS`
@@ -69,23 +50,35 @@ inference, and exposes an OpenAI-compatible API. [vLLM](https://github.com/vllm-
 - **0.1.0rc3.** Added Qwen3.5 and Qwen3.8 GGUF serving with native MTP on
   Blackwell. [Release notes](docs/release-notes.md#kaillm-010rc3)
 
+## Speed
+
+Check the [GPU benchmark tables](speed.md) for measured performance and
+configuration limits on your GPU. The [checkpoint index](speed.md#checkpoint-files)
+links to the exact files used.
+
+These batch-one decode highlights each use 65,536 output tokens.
+
+| GPU | Checkpoint | Input and mode | Decode (tok/s) |
+|---|---|---|---:|
+| [RTX 5090](speed.md#gpu-5090-1-inkling-dec2) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose tokens, exact, temperature 1.0 | 177.2 |
+| [RTX 5080](speed.md#gpu-5080-1-inkling-dec2) | Inkling 2 Mini kaiPTQ `Q2_K_XXS` | 4,096 prose tokens, exact, temperature 1.0 | 119.6 |
+| [RTX 5080](speed.md#gpu-5080-1-model-lfm) | LFM3 1.7B `QAD-Q4_0` | 8,192 code tokens, plain, greedy | 366.0 |
+| [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) | Inkling 2 Mini kaiPTQ `Q3_K_S` | 8,192 prose tokens, DSpark-3, model-recommended sampling | 45.1 |
+
 ## Models
 
 I focused mainly on GPU coverage. Speed optimizations are ongoing. If you
 have a favorite AI agent, it can help make kaiLLM faster.
 
-Each GPU link opens the model's measurements and configuration limits in
-the speed report. Each listed GPU has at least one completed kaiLLM run for
-that family. Rates apply to the benchmarked checkpoint, batch, and build.
-[Full speed report](speed.md) · [Checkpoint files](speed.md#checkpoint-files)
+The GPU links open the corresponding results in the speed report.
 
 | Model | Checkpoints timed in kaiLLM | GPUs with kaiLLM measurements |
 |---|---|---|
-| **LFM3 1.7B** | [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/tree/cd0c74c575b5c416f3011b5b4c298077f26ca8c2) (QAD-Q4_0) · [kaitchup/LFM3-1.7B-suisui-GGUF](https://huggingface.co/kaitchup/LFM3-1.7B-suisui-GGUF/tree/6fcfa6348c8399bd436b7ccd8a0c5e6c9dfe765b) (Q4_0_XS) · [kaitchup/LFM3-1.7B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/LFM3-1.7B-chimachima-kaiPTQ/tree/f9963f2a326732d3aa3202c316ebe9e7784999ab) (ITQ 750 MB) | [RTX 3090](speed.md#gpu-3090-1-model-lfm) · [RTX 5070 Ti](speed.md#gpu-5070-ti-1-model-lfm) · [RTX 5080](speed.md#gpu-5080-1-model-lfm) · [RTX 5090](speed.md#gpu-5090-1-model-lfm) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-lfm) |
-| **DaisyRose 27B** | [kaitchup/DaisyRose-27B-dondon-GGUF](https://huggingface.co/kaitchup/DaisyRose-27B-dondon-GGUF/tree/3592e073925dbdbc65a340fca851fc01b8d2c409) (IQ2_M) · [kaitchup/DaisyRose-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/DaisyRose-27B-chimachima-kaiPTQ/tree/6c1a63358c57f5baf2730574ba418195eb7edfa8) (Q2_K_XS) | [RTX 3090](speed.md#gpu-3090-1-model-daisy) · [RTX 5090](speed.md#gpu-5090-1-model-daisy) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-daisy) |
-| **Qwen3.8 27B** | [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/4af51b3542f775b0a8e4b310bfb3f17e01c306c9) (UD-Q2_K_XL) · [kaitchup/Qwen3.8-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen3.8-27B-chimachima-kaiPTQ/tree/aa5396581a0d09201312c0262dcfa2d0e1871eba) (Q2_K_XXS) | [RTX 3090](speed.md#gpu-3090-1-model-qwen) · [RTX 5080](speed.md#gpu-5080-1-model-qwen) · [RTX 5090](speed.md#gpu-5090-1-model-qwen) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen) |
-| **Inkling 2 Mini** | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-IQ1_M, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL) · [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/tree/0bdc580634ceac4c4d921f452777bf44228de9af) (IQ4_NL) · [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XXS, Q2_K_XS, Q3_K_S, Q3_K_M) · [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XXS, Q2_K_XS, Q3_K_S, Q3_K_M) | [RTX 3060](speed.md#gpu-3060-1-model-inkling) · [RTX 3090](speed.md#gpu-3090-1-model-inkling) · [RTX 5070 Ti](speed.md#gpu-5070-ti-1-model-inkling) · [RTX 5080](speed.md#gpu-5080-1-model-inkling) · [RTX 5090](speed.md#gpu-5090-1-model-inkling) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-inkling) · [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) |
-| **Hy4 Flash** | [Xylolabs/Hy4-flash-GGUF](https://huggingface.co/Xylolabs/Hy4-flash-GGUF/tree/cc17e8a68a84db84a367f56fd42fbd40b54b28e2) (IQ2_M-E4) | [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-hy4) |
+| **LFM3 1.7B** | [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) (QAD-Q4_0) · [kaitchup/LFM3-1.7B-suisui-GGUF](https://huggingface.co/kaitchup/LFM3-1.7B-suisui-GGUF) (Q4_0_XS) · [kaitchup/LFM3-1.7B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/LFM3-1.7B-chimachima-kaiPTQ) (ITQ 750 MB) | [RTX 3090](speed.md#gpu-3090-1-model-lfm) · [RTX 5070 Ti](speed.md#gpu-5070-ti-1-model-lfm) · [RTX 5080](speed.md#gpu-5080-1-model-lfm) · [RTX 5090](speed.md#gpu-5090-1-model-lfm) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-lfm) |
+| **DaisyRose 27B** | [kaitchup/DaisyRose-27B-dondon-GGUF](https://huggingface.co/kaitchup/DaisyRose-27B-dondon-GGUF) (IQ2_M) · [kaitchup/DaisyRose-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/DaisyRose-27B-chimachima-kaiPTQ) (Q2_K_XS) | [RTX 3090](speed.md#gpu-3090-1-model-daisy) · [RTX 5090](speed.md#gpu-5090-1-model-daisy) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-daisy) |
+| **Qwen3.8 27B** | [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (UD-Q2_K_XL) · [kaitchup/Qwen3.8-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen3.8-27B-chimachima-kaiPTQ) (Q2_K_XXS) | [RTX 3090](speed.md#gpu-3090-1-model-qwen) · [RTX 5080](speed.md#gpu-5080-1-model-qwen) · [RTX 5090](speed.md#gpu-5090-1-model-qwen) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen) |
+| **Inkling 2 Mini** | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (UD-IQ1_M, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL) · [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) (IQ4_NL) · [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) (Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) · [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) | [RTX 3060](speed.md#gpu-3060-1-model-inkling) · [RTX 3090](speed.md#gpu-3090-1-model-inkling) · [RTX 5070 Ti](speed.md#gpu-5070-ti-1-model-inkling) · [RTX 5080](speed.md#gpu-5080-1-model-inkling) · [RTX 5090](speed.md#gpu-5090-1-model-inkling) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-inkling) · [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) |
+| **Hy4 Flash** | [Xylolabs/Hy4-flash-GGUF](https://huggingface.co/Xylolabs/Hy4-flash-GGUF) (IQ2_M-E4) | [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-hy4) |
 
 Earlier measurements cover LFM3 on RTX 3060 and A40 and Qwen3.8 Chimachima
 on RTX 3060. [Earlier short-context benchmarks](speed.md#earlier-short-context-benchmarks)
@@ -93,85 +86,6 @@ on RTX 3060. [Earlier short-context benchmarks](speed.md#earlier-short-context-b
 kaiLLM supports standard GGUF types such as K-quants and IQ formats, plus
 kaiPTQ checkpoints that mix GGUF, YAQA, QTIP, or ITQ tensors in a `.gguf` file.
 kaiPTQ checkpoints require a compatible runtime.
-
-## Speed
-
-kaiLLM prefill / decode in tokens/s for batch-one code with 8,192 input and
-65,536 output tokens.
-
-| GPU | LFM3 1.7B QAD-Q4_0 | Inkling 2 Mini Chimachima Q3_K_S |
-|---|---:|---:|
-| [DGX Spark](speed.md#gpu-dgx-spark-1) | — | 697.6 / 49.4 |
-| [RTX 5080](speed.md#gpu-5080-1) | 35,509.3 / 366.0 | 1,144.6 / 86.5 |
-
-LFM3 uses greedy plain decoding. Inkling uses DSpark-5 with model-recommended
-sampling. LFM3 has no DGX Spark measurement.
-
-### Inkling Dondon
-
-kaiLLM throughput in tokens/s for code runs with model-recommended sampling.
-
-| GPU | Dondon GGUF | Batch | Mode | Prefill | Decode |
-|---|---|---:|---|---:|---:|
-| [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-inkling) | Q3_K_M | 1 | Plain | 2,055.0 | 82.1 |
-| RTX PRO 6000 | Q3_K_M | 1 | DSpark-5 | 533.8 | 47.3 |
-| RTX PRO 6000 | Q3_K_M | 8 | Plain | 994.3 | 105.8 |
-| [RTX 5090](speed.md#gpu-5090-1-model-inkling) | Q3_K_S | 1 | Plain | 2,231.4 | 85.0 |
-| RTX 5090 | Q3_K_S | 1 | DSpark-3 | 497.0 | 51.7 |
-| RTX 5090 | Q3_K_M | 1 | Plain | 1,993.6 | 98.0 |
-| [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) | Q2_K_XS | 1 | Plain | 641.3 | 36.1 |
-| DGX Spark | Q2_K_XS | 1 | DSpark-5 | 153.7 | 21.9 |
-
-The plain and DSpark-5 runs used separate DGX Spark systems and kaiLLM builds.
-On prose, DSpark-5 reached 7.0 decode tok/s.
-With the December 2 kernels on **RTX 5090** (8,192-token prose prompts,
-BF16 KV, exact mode), `Dondon Q2_K_XXS` reaches **11,146 prefill** and
-**218.2 / 674.5 / 807.7 decode tok/s** at batch 1 / 16 / 32 (**15,578 / 220.5 /
-861.0** with `--trust-me-bro`), and `Dondon Q2_K_XS` reaches **9,945 prefill**
-and **203.6 / 766.3 decode tok/s** at batch 1 / 32 (**14,566 / 216.0 / 825.6**
-with `--trust-me-bro`). On **RTX 5080 16 GB**, `Dondon Q2_K_XXS` reaches
-**4,480 prefill** and **158.5 / 375.8 decode tok/s** at batch 1 / 12 (**6,703 /
-167.4 / 400.7** with `--trust-me-bro`).
-[RTX 5090](speed.md#gpu-5090-1-model-inkling) ·
-[RTX 5080](speed.md#gpu-5080-1-model-inkling)
-
-With the Blackwell kernels on an RTX PRO 6000 (8,192-token prompts, 256 greedy
-output tokens), `Q2_K_S` reached 1,204.8 prefill and 58.3 / 222.2 decode tok/s
-at batch 1 / 8. On an RTX 3060 12 GB, `Q2_K_XXS` prefills 2,048 tokens at
-995.0 tok/s and decodes at 58.3 / 145.8 tok/s at batch 1 / 8 (chat prompts,
-512 output tokens). [Results](speed.md#gpu-3060-1-model-inkling)
-
-### Inkling Chimachima
-
-- **RTX 5090 · batch 1–32 · plain (December 2, prose, BF16 KV).** `Chimachima
-  Q2_K_XXS` reaches **13,162 prefill** and **181.8 / 432.0 / 791.7 / 917.1
-  decode tok/s** at batch 1 / 4 / 16 / 32 in exact mode (**14,536 prefill**,
-  **191.6 / 860.4 / 992.7 decode** with `--trust-me-bro`). `Chimachima Q2_K_XS`
-  reaches **13,441 prefill** and **196.2 / 624.8 / 890.3 decode tok/s** at
-  batch 1 / 8 / 32 (**14,919 prefill**, **203.6 / 663.7 / 960.4 decode** with
-  `--trust-me-bro`), and **177.2 / 370.5 tok/s** over full 65,536-token outputs
-  at batch 1 / 4 (**202.9 / 473.3** with `--trust-me-bro`; **214.3 / 410.8**
-  with `--trust-me-bro --dspark --spec-tokens 3`).
-  [Results](speed.md#gpu-5090-1-model-inkling)
-- **RTX 5080 · batch 1–12 · plain (December 2, prose, BF16 KV).** `Chimachima
-  Q2_K_XXS` reaches **5,756 prefill** and **139.6 / 305.9 / 455.2 decode tok/s**
-  at batch 1 / 4 / 12 in exact mode (**6,263 prefill**, **154.5 / 501.4** with
-  `--trust-me-bro`); `Chimachima Q2_K_XS` reaches **5,802 prefill** and
-  **147.9 / 432.3 decode tok/s** at batch 1 / 10 (**6,418 / 160.4 / 471.4**
-  with `--trust-me-bro`). [Results](speed.md#gpu-5080-1-model-inkling)
-- **RTX 5090 · batch 1–8 · plain (December 1, greedy code).** Chimachima `Q2_K_XS` (`--max-num-batched-tokens 4096`) reached **12,326.2–12,493.8 prefill tok/s**,
-  and **176.6 decode tok/s** at batch 1 up to **463.4** at batch 8.
-  [Results](speed.md#gpu-5090-1-model-inkling)
-- **RTX PRO 6000 · batch 1 and 8 · plain.** Chimachima `Q2_K_XS` (8,192-token
-  prompts, 256 greedy output tokens) reached **12,955.0 prefill tok/s** and
-  **172.8 / 595.8 decode tok/s** at batch 1 / 8.
-  [Results](speed.md#gpu-pro-6000-1-model-inkling)
-- **RTX 5090 · batch 1 · DSpark-5.** Chimachima Q3_K_M reached **2,565.6
-  prefill and 105.8 decode tok/s** (code, model-recommended sampling).
-  [Results](speed.md#gpu-5090-1-model-inkling)
-- **RTX PRO 6000 · batch 8 · plain.** Chimachima Q3_K_M reached **4,130.3
-  prefill and 209.4 decode tok/s** (code, model-recommended sampling).
-  [Results](speed.md#gpu-pro-6000-1-model-inkling)
 
 ## Install
 

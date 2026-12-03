@@ -1,6 +1,6 @@
 # kaiLLM prefill and decode speed
 
-**8,192 input tokens and 65,536 output tokens per request.** Prefill and decode are aggregate tokens/s across the batch.
+Prefill and decode are aggregate tokens/s across the batch. Historical comparison tables use 8,192 input and 65,536 output tokens per request unless their section states a different workload.
 
 [Prose source (Moby-Dick)](https://raw.githubusercontent.com/GITenberg/Moby-Dick--Or-The-Whale_2701/bdf1948e6cd00963730971e5624e764a35f238c3/2701-0.txt) · [Code source (CPython)](https://raw.githubusercontent.com/python/cpython/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Lib/ast.py) · [Benchmark code](benchmarks/long_context/) · [Checkpoints](#checkpoint-files) · [Timing data](benchmarks/long_context/results.jsonl) · [Availability](#availability)
 
@@ -14,7 +14,7 @@ Red marks a kaiLLM rate when llama.cpp was more than 10% faster on the matched w
 
 ## 1 × RTX 3060
 
-These runs use shorter requests than the other sections: 512- and 2,048-token prompts from held-out text for prefill, and 512 output tokens per stream for decode (chat prompts, thinking on, temperature 1.0). kaiLLM main installed with `bash install.sh`, which builds the GGUF CUDA extension on this GPU; llama.cpp b12870 with its f16 KV cache.
+The RTX 3060 runs use 512- and 2,048-token prompts from held-out text for prefill, and 512 output tokens per stream for decode (chat prompts, thinking on, temperature 1.0). kaiLLM main installed with `bash install.sh`, which builds the GGUF CUDA extension on this GPU; llama.cpp b12870 with its f16 KV cache.
 
 <a id="gpu-3060-1-model-inkling"></a>
 
@@ -136,16 +136,6 @@ The 76,000-token cell and the Chimachima rows were measured on the same code bef
 | 1 | dspark5 ([Inkling PR e4b1cb5](https://github.com/ggml-org/llama.cpp/commit/e4b1cb5318f1ac55d148be228c6347c6a94cc4c6)) | code | — | 640.8 | — | 86.2 | llama.cpp default (ub 128) | Archived greedy |
 | 1 | dspark5 (deterministic kaiLLM · Inkling PR) | code | 161.3 | — | 35.0 | — | Eager | Archived greedy |
 
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| kaiLLM | 1 | code | plain | dspark5 | 51.6 | 35.0 | -32.1% | Archived greedy |
-| kaiLLM | 1 | prose | plain | dspark5 | 51.5 | 25.5 | -50.5% | Archived greedy |
-
-</details>
-
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS)
 
 | Batch | Mode | Domain | kaiLLM prefill | llama.cpp prefill | kaiLLM decode | llama.cpp decode | GPU execution | Sampling |
@@ -160,30 +150,6 @@ The 76,000-token cell and the Chimachima rows were measured on the same code bef
 | 2 | plain | code | 1280.5 | Unsupported GGUF | 44.5 | Unsupported GGUF | Full graphs · `86ac55c5` | Model-recommended |
 | 2 | plain | code | 1280.3 | Unsupported GGUF | 28.3 | Unsupported GGUF | Full graphs · `c6f22a6f` | Model-recommended |
 | 4 | plain | code | 942.6 | Unsupported GGUF | 51.1 | Unsupported GGUF | Full graphs · 512-token prefill chunks | Model-recommended |
-
-<details>
-<summary><strong>Batch-one performance versus closest-size GGUF</strong></summary>
-
-| Mode | Domain | Closest-size llama.cpp checkpoint | Prefill vs reference | Decode vs reference | Sampling |
-|---|---|---|---:|---:|---|
-| dspark5 | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 101.4% | 87.4% | Model-recommended |
-| dspark5 | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 103.0% | 110.9% | Model-recommended |
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | 132.5% | 85.6% | Archived greedy |
-| plain | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | 131.8% | 85.2% | Archived greedy |
-
-</details>
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| kaiLLM | 1 | code | plain | dspark3 | 43.4 | 55.3 | +27.4% | Model-recommended |
-| kaiLLM | 1 | code | plain | dspark5 | 43.4 | 51.8 | +19.2% | Model-recommended |
-| kaiLLM | 1 | code | dspark5 | dspark3 | 51.8 | 55.3 | +6.9% | Model-recommended |
-| kaiLLM | 1 | prose | dspark5 | dspark3 | 21.6 | 20.9 | -3.4% | Model-recommended |
-
-</details>
 
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_S)
 
@@ -200,46 +166,12 @@ The 76,000-token cell and the Chimachima rows were measured on the same code bef
 | 2 | plain | code | 1750.5 | Unsupported GGUF | 29.2 | Unsupported GGUF | Full graphs · `c6f22a6f` | Model-recommended |
 | 4 | plain | code | 1195.9 | Unsupported GGUF | 53.4 | Unsupported GGUF | Full graphs · 512-token prefill chunks | Model-recommended |
 
-<details>
-<summary><strong>Batch-one performance versus closest-size GGUF</strong></summary>
-
-| Mode | Domain | Closest-size llama.cpp checkpoint | Prefill vs reference | Decode vs reference | Sampling |
-|---|---|---|---:|---:|---|
-| dspark5 | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 128.1% | 78.5% | Model-recommended |
-| dspark5 | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 130.3% | 92.0% | Model-recommended |
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 192.9% | 95.6% | Archived greedy |
-| plain | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 189.3% | 95.4% | Archived greedy |
-
-</details>
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| kaiLLM | 1 | code | plain | dspark3 | 46.6 | 52.1 | +11.7% | Model-recommended |
-| kaiLLM | 1 | code | plain | dspark5 | 46.6 | 46.5 | -0.3% | Model-recommended |
-| kaiLLM | 1 | code | dspark5 | dspark3 | 46.5 | 52.1 | +12.0% | Model-recommended |
-| kaiLLM | 1 | prose | dspark5 | dspark3 | 17.9 | 26.2 | +46.1% | Model-recommended |
-
-</details>
-
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_M)
 
 | Batch | Mode | Domain | kaiLLM prefill | llama.cpp prefill | kaiLLM decode | llama.cpp decode | GPU execution | Sampling |
 |---:|---|---|---:|---:|---:|---:|---|---|
 | 1 | plain | prose | 1345.8 | Unsupported GGUF | 44.2 | Unsupported GGUF | Full graphs | Model-recommended |
 | 1 | plain | code | 1342.2 | Unsupported GGUF | 44.2 | Unsupported GGUF | Full graphs | Model-recommended |
-
-<details>
-<summary><strong>Batch-one performance versus closest-size GGUF</strong></summary>
-
-| Mode | Domain | Closest-size llama.cpp checkpoint | Prefill vs reference | Decode vs reference | Sampling |
-|---|---|---|---:|---:|---|
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 157.2% | 96.6% | Model-recommended |
-| plain | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 156.8% | 96.4% | Model-recommended |
-
-</details>
 
 #### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS)
 
@@ -257,17 +189,6 @@ The 76,000-token cell and the Chimachima rows were measured on the same code bef
 | 2 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | prose | 975.2 | 777.8 | $\color{red}{23.6}$ | 60.1 | kaiLLM Full graphs · llama.cpp default (ub 512) | Archived greedy |
 | 2 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | 978.1 | 778.4 | $\color{red}{23.5}$ | 60.1 | kaiLLM Full graphs · llama.cpp default (ub 512) | Archived greedy |
 
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 51.8 | 94.1 | +81.8% | Archived greedy |
-| llama.cpp | 1 | code | plain | dspark5 | 38.2 | 41.2 | +7.8% | Model-recommended |
-| llama.cpp | 1 | prose | plain | dspark5 | 51.9 | 67.1 | +29.1% | Archived greedy |
-
-</details>
-
 #### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S)
 
 | Batch | Mode | Domain | kaiLLM prefill | llama.cpp prefill | kaiLLM decode | llama.cpp decode | GPU execution | Sampling |
@@ -278,16 +199,6 @@ The 76,000-token cell and the Chimachima rows were measured on the same code bef
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | prose | — | 907.0 | — | 19.5 | llama.cpp default (ub 512) | Model-recommended |
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 846.3 | — | 63.0† | llama.cpp default (ub 512) | Archived greedy |
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 908.0 | — | 59.2 | llama.cpp default (ub 512) | Model-recommended |
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 48.9 | 63.0 | +28.9% | Archived greedy |
-| llama.cpp | 1 | prose | plain | dspark5 | 48.8 | 44.5 | -9.0% | Archived greedy |
-
-</details>
 
 #### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M)
 
@@ -304,16 +215,6 @@ The 76,000-token cell and the Chimachima rows were measured on the same code bef
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 834.7 | — | 33.0† | llama.cpp default (ub 512) | Model-recommended |
 | 2 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 778.7 | — | 61.3 | llama.cpp default (ub 512) | Model-recommended |
 | 2 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | $\color{red}{633.3}$ | 908.9 | $\color{red}{18.9}$ | 63.9 | kaiLLM Full graphs · llama.cpp default (ub 512) | Model-recommended |
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 45.8 | 33.0 | -28.0% | Model-recommended |
-| llama.cpp | 1 | prose | plain | dspark5 | 45.8 | 12.0 | -73.7% | Model-recommended |
-
-</details>
 
 <a id="gpu-3090-4"></a>
 
@@ -408,16 +309,6 @@ No full-length benchmark results.
 
 </details>
 
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 65.5 | 123.9 | +89.2% | Archived greedy |
-| llama.cpp | 1 | prose | plain | dspark5 | 65.5 | 81.8 | +24.8% | Archived greedy |
-
-</details>
-
 #### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS)
 
 | Batch | Mode | Domain | kaiLLM prefill | llama.cpp prefill | kaiLLM decode | llama.cpp decode | GPU execution | Sampling |
@@ -428,16 +319,6 @@ No full-length benchmark results.
 | 1 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | $\color{red}{316.4}$ | 1209.5 | 61.8 | 59.2 | kaiLLM Full graphs · `e1448455` · llama.cpp default (ub 256) | Model-recommended |
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | prose | — | 1178.3 | — | 29.1† | llama.cpp default (ub 256) | Model-recommended |
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 1176.1 | — | 64.8† | llama.cpp default (ub 256) | Model-recommended |
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 59.2 | 64.8 | +9.6% | Model-recommended |
-| llama.cpp | 1 | prose | plain | dspark5 | 59.2 | 29.1 | -50.8% | Model-recommended |
-
-</details>
 
 <a id="gpu-5080-1"></a>
 
@@ -616,47 +497,83 @@ No full-length benchmark results.
 
 #### Blackwell kernels on main (December 2)
 
-8,192-token prose prompts (prefill and 256-token decode) and 57,344-token deep-context prose prompts (256-token decode); BF16 KV cache; `--max-model-len 73728`; temperature 1.0. Rates are aggregate tokens/s.
+Prose at temperature 1.0 with BF16 KV and `--max-model-len 73728`. Decode rates are aggregate across the batch. The [December 2 runtime](https://github.com/the-kaitchup/kaiLLM/commit/00b83b715e6f2ea80cb079d86ad27b5410e77e4d) provides both the exact default and the approximate `--trust-me-bro` mode. The flag retains BF16 KV.
 
-Exact default mode:
+**8,192-token prompts**
 
-| Checkpoint | Prefill | Decode B1 | Decode B4 | Decode B8 | Peak batch | 57k B1 | Peak VRAM (MiB) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS) | 5,756 | 139.6 | 305.9 | 398.9 | B12: 455.2 | 110.6 | 15,600 |
-| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS) | 5,802 | 147.9 | 313.8 | 407.6 | B10: 432.3 | 115.5 | 15,838 |
-| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_S) | 5,636 | 139.8 | 288.7 | — | B4: 288.7 | 110.3 | 15,630 |
-| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XXS) | 4,480 | 158.5 | 291.3 | 351.0 | B12: 375.8 | 122.4 | 15,502 |
-| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | 4,465 | 148.3 | 282.9 | 344.2 | B8: 344.2 | 116.2 | 14,804 |
-| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-IQ1_M) | 4,467 | 148.4 | 282.5 | 344.9 | B8: 344.9 | 116.2 | 14,800 |
-| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q2_K_XL) | 4,448 | 150.2 | 279.1 | 336.1 | B8: 336.1 | 117.4 | 15,664 |
+Prefill rates use 8,192 input tokens. Short decode uses 256 output tokens per stream. The highest reported batch includes its decode rate when that batch has no dedicated column.
 
-Opt-in `--trust-me-bro` mode (exact BF16 KV cache):
+| Checkpoint | Mode | Prefill | Decode B1 | Decode B2 | Decode B4 | Decode B8 | Highest reported batch | Peak VRAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS) | Exact default | 5,756 | 139.6 | 206.1 | 305.9 | 398.9 | B12: 455.2 | 15,600 / 13,400¹ |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro` | 6,263 | 154.5 | 228.3 | 335.6 | 434.5 | B12: 501.4 | 15,548 / 13,152¹ |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS) | Exact default | 5,802 | 147.9 | — | 313.8 | 407.6 | B10: 432.3 | 15,838 / 14,502¹ |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro` | 6,418 | 160.4 | — | 340.7 | 441.2 | B10: 471.4 | 15,842 / 14,450¹ |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_S) | Exact default | 5,636 | 139.8 | — | 288.7 | — | B4 | 15,630 |
+| kaiPTQ `Q3_K_S` | `--trust-me-bro` | 6,156 | 153.1 | — | 311.0 | — | B4 | 15,498 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XXS) | Exact default | 4,480 | 158.5 | — | 291.3 | 351.0 | B12: 375.8 | 15,502 |
+| Dondon `Q2_K_XXS` | `--trust-me-bro` | 6,703 | 167.4 | — | 309.6 | 372.6 | B12: 400.7 | 15,584 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | Exact default | 4,465 | 148.3 | — | 282.9 | 344.2 | B8 | 14,804 |
+| Dondon `Q2_K_XS` | `--trust-me-bro` | 6,699 | 164.9 | — | 307.6 | 370.2 | B8 | 14,702 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-IQ1_M) | Exact default | 4,467 | 148.4 | — | 282.5 | 344.9 | B8 | 14,800 |
+| Unsloth `UD-IQ1_M` | `--trust-me-bro` | 6,775 | 164.8 | — | 308.0 | 372.6 | B8 | 14,570 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q2_K_XL) | Exact default | 4,448 | 150.2 | — | 279.1 | 336.1 | B8 | 15,664 |
+| Unsloth `UD-Q2_K_XL` | `--trust-me-bro` | 6,759 | 163.0 | — | 299.4 | 358.1 | B8 | 15,680 |
+| kaiPTQ `Q2_K_XXS` | `--dspark --spec-tokens 3` | 5,673 | 110.2 | 161.6 | 215.6 | — | — | 14,480¹ |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro --dspark --spec-tokens 3` | 6,189 | 114.6 | 181.0 | 239.8 | — | — | 13,948¹ |
+| Dondon `Q2_K_XXS` | `--dspark --spec-tokens 3` | 4,452 | 104.9 | 142.7 | 178.0 | — | — | 14,436¹ |
+| Dondon `Q2_K_XXS` | `--trust-me-bro --dspark --spec-tokens 3` | 6,504 | 118.1 | 147.1 | 175.9 | — | — | 14,016¹ |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=1.8`) | 6,180 | 129.1 | 201.3 | 280.2 | — | — | 13,948¹ |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 4` + lossy (`beta=5.0`) | 7,227 | 200.9 | 260.5 | — | — | — | 15,190¹ |
+| Unsloth `UD-Q2_K_XL` | `--trust-me-bro --dspark` + lossy (`beta=5.0`) | 6,439 | 208.3 | 257.2 | — | — | — | 15,212¹ |
 
-| Checkpoint | Prefill | Decode B1 | Decode B4 | Decode B8 | Peak batch | 57k B1 | Peak VRAM (MiB) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Chimachima Q2_K_XXS | 6,263 | 154.5 | 335.6 | 434.5 | B12: 501.4 | 152.9 | 15,548 |
-| Chimachima Q2_K_XS | 6,418 | 160.4 | 340.7 | 441.2 | B10: 471.4 | 158.7 | 15,842 |
-| Chimachima Q3_K_S | 6,156 | 153.1 | 311.0 | — | B4: 311.0 | 152.3 | 15,498 |
-| Dondon Q2_K_XXS | 6,703 | 167.4 | 309.6 | 372.6 | B12: 400.7 | 166.6 | 15,584 |
-| Dondon Q2_K_XS | 6,699 | 164.9 | 307.6 | 370.2 | B8: 370.2 | 164.4 | 14,702 |
-| Unsloth UD-IQ1_M | 6,775 | 164.8 | 308.0 | 372.6 | B8: 372.6 | 164.3 | 14,570 |
-| Unsloth UD-Q2_K_XL | 6,759 | 163.0 | 299.4 | 358.1 | B8: 358.1 | 162.3 | 15,680 |
+¹ Peak VRAM from the DSpark and full-output sweep. Unmarked values are from the exact-default and `--trust-me-bro` batch sweep. Each sweep reports one peak per configuration across its workloads.
 
-DSpark (`--spec-tokens 3`) and full 65,536-token prose outputs (4,096-token prompt, `ignore_eos`, temperature 1.0, BF16 KV):
+**57,344-token prompts, 256 output tokens per stream**
 
-| Checkpoint | Mode | Prefill | 8k B1 / B2 / B4 | 57k B1 | Full 65,536-tok B1 | Peak VRAM (MiB) |
-|---|---|---:|---:|---:|---:|---:|
-| Chimachima Q2_K_XXS | plain (exact) | 5,756 | 139.6 / 206.1 / 305.9 | 110.6 | 119.6 | 13,400 |
-| Chimachima Q2_K_XXS | `--trust-me-bro` | 6,263 | 154.5 / 228.3 / 335.6 | 152.9 | 157.2 | 13,152 |
-| Chimachima Q2_K_XXS | `--dspark --spec-tokens 3` | 5,673 | 110.2 / 161.6 / 215.6 | 107.1 | 116.4 | 14,480 |
-| Chimachima Q2_K_XXS | `--trust-me-bro --dspark --spec-tokens 3` | 6,189 | 114.6 / 181.0 / 239.8 | 119.3 | 143.3 | 13,948 |
-| Chimachima Q2_K_XS | plain (exact) / `--trust-me-bro` | 5,802 / 6,418 | — | 115.5 / 158.7 | 125.6 / 171.7 | 14,502 / 14,450 |
-| Chimachima Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 3` | — | — | — | 169.5 | 15,152 |
-| Dondon Q2_K_XXS | `--dspark --spec-tokens 3` | 4,452 | 104.9 / 142.7 / 178.0 | 105.0 | — | 14,436 |
-| Dondon Q2_K_XXS | `--trust-me-bro --dspark --spec-tokens 3` | 6,504 | 118.1 / 147.1 / 175.9 | 105.1 | — | 14,016 |
-| Chimachima Q2_K_XXS | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=1.8`) | 6,180 | 129.1 / 201.3 / 280.2 | 119.9 | — | 13,948 |
-| Chimachima Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 4` + lossy (`beta=5.0`) | 7,227 | 200.9 / 260.5 / — | 188.4 | — | 15,190 |
-| Unsloth UD-Q2_K_XL | `--trust-me-bro --dspark` + lossy (`beta=5.0`) | 6,439 | 208.3 / 257.2 / — | 177.9 | — | 15,212 |
+| Checkpoint | Mode | Decode B1 |
+| --- | --- | ---: |
+| kaiPTQ `Q2_K_XXS` | Exact default | 110.6 |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro` | 152.9 |
+| kaiPTQ `Q2_K_XS` | Exact default | 115.5 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro` | 158.7 |
+| kaiPTQ `Q3_K_S` | Exact default | 110.3 |
+| kaiPTQ `Q3_K_S` | `--trust-me-bro` | 152.3 |
+| Dondon `Q2_K_XXS` | Exact default | 122.4 |
+| Dondon `Q2_K_XXS` | `--trust-me-bro` | 166.6 |
+| Dondon `Q2_K_XS` | Exact default | 116.2 |
+| Dondon `Q2_K_XS` | `--trust-me-bro` | 164.4 |
+| Unsloth `UD-IQ1_M` | Exact default | 116.2 |
+| Unsloth `UD-IQ1_M` | `--trust-me-bro` | 164.3 |
+| Unsloth `UD-Q2_K_XL` | Exact default | 117.4 |
+| Unsloth `UD-Q2_K_XL` | `--trust-me-bro` | 162.3 |
+| kaiPTQ `Q2_K_XXS` | `--dspark --spec-tokens 3` | 107.1 |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro --dspark --spec-tokens 3` | 119.3 |
+| Dondon `Q2_K_XXS` | `--dspark --spec-tokens 3` | 105.0 |
+| Dondon `Q2_K_XXS` | `--trust-me-bro --dspark --spec-tokens 3` | 105.1 |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=1.8`) | 119.9 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 4` + lossy (`beta=5.0`) | 188.4 |
+| Unsloth `UD-Q2_K_XL` | `--trust-me-bro --dspark` + lossy (`beta=5.0`) | 177.9 |
+
+**4,096-token prompts, 65,536 output tokens per stream**
+
+These runs used `ignore_eos`.
+
+| Checkpoint | Mode | Decode B1 |
+| --- | --- | ---: |
+| kaiPTQ `Q2_K_XXS` | Exact default | 119.6 |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro` | 157.2 |
+| kaiPTQ `Q2_K_XS` | Exact default | 125.6 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro` | 171.7 |
+| kaiPTQ `Q2_K_XXS` | `--dspark --spec-tokens 3` | 116.4 |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro --dspark --spec-tokens 3` | 143.3 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 3` | 169.5 |
+
+The DSpark and full-output sweep reported a peak of 15,152 MiB for the last configuration.
+
+Lossy DSpark rows enable `KAILLM_T2_LOSSY_SPEC=1`, which changes the target distribution.
+
+**Earlier checkpoint and engine comparisons**
 
 #### [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q2_K_XL)
 
@@ -682,16 +599,6 @@ DSpark (`--spec-tokens 3`) and full 65,536-token prose outputs (4,096-token prom
 
 </details>
 
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 70.8 | 144.4 | +103.8% | Archived greedy |
-| llama.cpp | 1 | prose | plain | dspark5 | 70.9 | 94.4 | +33.1% | Archived greedy |
-
-</details>
-
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS)
 
 | Batch | Mode | Domain | kaiLLM prefill | llama.cpp prefill | kaiLLM decode | llama.cpp decode | GPU execution | Sampling |
@@ -700,26 +607,6 @@ DSpark (`--spec-tokens 3`) and full 65,536-token prose outputs (4,096-token prom
 | 1 | dspark5 (deterministic kaiLLM 46d0dc4) | prose | 1376.5 | Unsupported GGUF | 28.9 | Unsupported GGUF | Full graphs · 512-token prefill chunks | Model-recommended |
 | 1 | dspark5 (deterministic kaiLLM 46d0dc4) | code | 1363.3 | Unsupported GGUF | 74.8 | Unsupported GGUF | Full graphs · 512-token prefill chunks | Model-recommended |
 | 2 | plain | code | 1384.0 | Unsupported GGUF | 38.4 | Unsupported GGUF | Full graphs · 512-token prefill chunks | Model-recommended |
-
-<details>
-<summary><strong>Batch-one performance versus closest-size GGUF</strong></summary>
-
-| Mode | Domain | Closest-size llama.cpp checkpoint | Prefill vs reference | Decode vs reference | Sampling |
-|---|---|---|---:|---:|---|
-| dspark5 | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | 99.3% | 82.3% | Model-recommended |
-| dspark5 | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | 100.1% | 67.2% | Model-recommended |
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | 129.2% | 98.6% | Model-recommended |
-
-</details>
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| kaiLLM | 1 | code | plain | dspark5 | 61.2 | 74.8 | +22.2% | Model-recommended |
-
-</details>
 
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_S)
 
@@ -732,40 +619,11 @@ DSpark (`--spec-tokens 3`) and full 65,536-token prose outputs (4,096-token prom
 | 1 | dspark5 (deterministic kaiLLM 3116655) | code | 591.7 | Unsupported GGUF | 63.3 | Unsupported GGUF | Full graphs · `31166554` · 64-token prefill chunks | Model-recommended |
 | 2 | plain | code | 617.7 | Unsupported GGUF | 38.8 | Unsupported GGUF | Full graphs · 64-token prefill chunks | Model-recommended |
 
-<details>
-<summary><strong>Batch-one performance versus closest-size GGUF</strong></summary>
-
-| Mode | Domain | Closest-size llama.cpp checkpoint | Prefill vs reference | Decode vs reference | Sampling |
-|---|---|---|---:|---:|---|
-| dspark5 | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 106.6% | 111.5% | Model-recommended |
-| dspark5 | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 107.9% | 58.2% | Model-recommended |
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 154.4% | 107.0% | Model-recommended |
-
-</details>
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| kaiLLM | 1 | code | plain | dspark5 | 64.8 | 86.5 | +33.5% | Model-recommended |
-
-</details>
-
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_M)
 
 | Batch | Mode | Domain | kaiLLM prefill | llama.cpp prefill | kaiLLM decode | llama.cpp decode | GPU execution | Sampling |
 |---:|---|---|---:|---:|---:|---:|---|---|
 | 1 | plain | code | 570.6 | Unsupported GGUF | 62.8 | Unsupported GGUF | Full graphs · 64-token prefill chunks | Model-recommended |
-
-<details>
-<summary><strong>Batch-one performance versus closest-size GGUF</strong></summary>
-
-| Mode | Domain | Closest-size llama.cpp checkpoint | Prefill vs reference | Decode vs reference | Sampling |
-|---|---|---|---:|---:|---|
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 51.5% | 107.1% | Model-recommended |
-
-</details>
 
 #### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS)
 
@@ -774,15 +632,6 @@ DSpark (`--spec-tokens 3`) and full 65,536-token prose outputs (4,096-token prom
 | 1 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | 1681.1 | 1410.9 | 67.4 | 62.1 | kaiLLM Full graphs · llama.cpp default (ub 256) | Model-recommended |
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | prose | — | 1374.5 | — | 43.0 | llama.cpp default (ub 256) | Model-recommended |
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 1372.8 | — | 90.9† | llama.cpp default (ub 256) | Model-recommended |
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 62.1 | 90.9 | +46.4% | Model-recommended |
-
-</details>
 
 #### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S)
 
@@ -793,15 +642,6 @@ DSpark (`--spec-tokens 3`) and full 65,536-token prose outputs (4,096-token prom
 | 1 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | 1307.3 | 1405.3 | 70.3 | 60.6 | kaiLLM Full graphs · `eee78c36` · llama.cpp default (ub 256) | Model-recommended |
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | prose | — | 1081.4 | — | 53.7 | llama.cpp default (ub 128) | Model-recommended |
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 1074.0 | — | 77.6† | llama.cpp default (ub 128) | Model-recommended |
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 60.6 | 77.6 | +28.0% | Model-recommended |
-
-</details>
 
 #### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M)
 
@@ -946,64 +786,123 @@ DSpark (`--spec-tokens 3`) and full 65,536-token prose outputs (4,096-token prom
 
 #### Blackwell kernels on main (December 2)
 
-8,192-token prose prompts (prefill and 256-token decode) and 57,344-token deep-context prose prompts (256-token decode); BF16 KV cache; `--max-model-len 73728`; temperature 1.0. Rates are aggregate tokens/s.
+Prose at temperature 1.0 with BF16 KV and `--max-model-len 73728`. Decode rates are aggregate across the batch. The [December 2 runtime](https://github.com/the-kaitchup/kaiLLM/commit/00b83b715e6f2ea80cb079d86ad27b5410e77e4d) provides both the exact default and the approximate `--trust-me-bro` mode. The flag retains BF16 KV.
 
-Exact default mode:
+**8,192-token prompts**
 
-| Checkpoint | Prefill | Decode B1 | Decode B4 | Decode B8 | Decode B16 | Decode B32 | 57k B1 | 57k B2 / B4 | Peak VRAM (MiB) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS) | 13,162 | 181.8 | 432.0 | 594.1 | 791.7 | 917.1 | 156.9 | B4: 299.6 | 30,724 |
-| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS) | 13,441 | 196.2 | 455.4 | 624.8 | 778.4 | 890.3 | 167.1 | B4: 306.9 | 29,914 |
-| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_S) | 13,029 | 187.5 | 424.6 | 582.2 | 722.7 | — | 161.0 | B4: 294.6 | 27,516 |
-| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_M) | 12,312 | 186.4 | 408.4 | 553.6 | 682.0 | — | 160.2 | B2: 217.2 | 27,348 |
-| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XXS) | 11,146 | 218.2 | 454.0 | 568.6 | 674.5 | 807.7 | 183.0 | B4: 311.7 | 30,958 |
-| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | 9,945 | 203.6 | 435.3 | 553.6 | 654.4 | 766.3 | 172.5 | B4: 300.3 | 29,642 |
-| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 9,842 | 201.8 | 408.5 | 512.4 | 583.2 | — | 171.0 | B2: 225.4 | 26,660 |
-| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-IQ1_M) | 11,100 | 203.0 | 428.1 | 552.7 | 586.0 | 765.6 | 172.5 | B4: 299.0 | 32,016 |
-| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q2_K_XL) | 9,911 | 206.2 | 429.2 | 542.3 | 632.8 | 751.5 | 174.3 | B4: 297.5 | 30,080 |
-| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q3_K_XL) | 9,846 | 198.1 | 390.7 | 488.1 | 580.3 | — | 168.7 | B2: 218.9 | 28,364 |
-| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-IQ4_XS) | 9,846 | 196.4 | 385.0 | 480.0 | 584.6 | — | 167.3 | B2: 217.5 | 28,304 |
-| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q4_K_M) | 9,831 | 193.7 | 381.6 | 476.6 | 581.6 | — | 166.0 | B2: 215.6 | 29,034 |
-| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q4_K_XL) | 9,835 | 193.4 | 381.6 | 476.8 | 586.6 | — | 165.3 | B2: 215.8 | 30,010 |
-| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q8_K_XL) | 9,737 | 159.4 | 336.0 | 425.9 | — | — | 139.7 | — | 29,968 |
+Prefill rates use 8,192 input tokens. Short decode uses 256 output tokens per stream.
 
-Opt-in `--trust-me-bro` mode (exact BF16 KV cache):
+| Checkpoint | Mode | Prefill | Decode B1 | Decode B2 | Decode B4 | Decode B8 | Decode B16 | Decode B32 | Peak VRAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS) | Exact default | 13,162 | 181.8 | — | 432.0 | 594.1 | 791.7 | 917.1 | 30,724 |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro` | 14,536 | 191.6 | — | 454.8 | 636.4 | 860.4 | 992.7 | 31,126 |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS) | Exact default | 13,441 | 196.2 | — | 455.4 | 624.8 | 778.4 | 890.3 | 29,914 / 26,618¹ |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro` | 14,919 | 203.6 | — | 475.4 | 663.7 | 839.1 | 960.4 | 30,630 / 27,026¹ |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_S) | Exact default | 13,029 | 187.5 | — | 424.6 | 582.2 | 722.7 | — | 27,516 |
+| kaiPTQ `Q3_K_S` | `--trust-me-bro` | 14,375 | 196.4 | — | 445.6 | 618.9 | 774.7 | — | 28,148 |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_M) | Exact default | 12,312 | 186.4 | — | 408.4 | 553.6 | 682.0 | — | 27,348 |
+| kaiPTQ `Q3_K_M` | `--trust-me-bro` | 13,787 | 192.9 | — | 426.2 | 585.2 | 727.8 | — | 27,592 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XXS) | Exact default | 11,146 | 218.2 | — | 454.0 | 568.6 | 674.5 | 807.7 | 30,958 |
+| Dondon `Q2_K_XXS` | `--trust-me-bro` | 15,578 | 220.5 | — | 464.7 | 596.4 | 712.3 | 861.0 | 31,656 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | Exact default | 9,945 | 203.6 | — | 435.3 | 553.6 | 654.4 | 766.3 | 29,642 |
+| Dondon `Q2_K_XS` | `--trust-me-bro` | 14,566 | 216.0 | — | 458.2 | 588.6 | 697.4 | 825.6 | 30,254 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | Exact default | 9,842 | 201.8 | — | 408.5 | 512.4 | 583.2 | — | 26,660 |
+| Dondon `Q3_K_M` | `--trust-me-bro` | 14,326 | 208.7 | — | 423.8 | 539.3 | 615.3 | — | 26,950 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-IQ1_M) | Exact default | 11,100 | 203.0 | — | 428.1 | 552.7 | 586.0 | 765.6 | 32,016 |
+| Unsloth `UD-IQ1_M` | `--trust-me-bro` | 14,588 | 216.1 | — | 458.3 | 589.1 | 700.6 | 826.3 | 30,134 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q2_K_XL) | Exact default | 9,911 | 206.2 | — | 429.2 | 542.3 | 632.8 | 751.5 | 30,080 |
+| Unsloth `UD-Q2_K_XL` | `--trust-me-bro` | 14,487 | 214.0 | — | 446.4 | 572.2 | 670.1 | 804.0 | 30,758 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q3_K_XL) | Exact default | 9,846 | 198.1 | — | 390.7 | 488.1 | 580.3 | — | 28,364 |
+| Unsloth `UD-Q3_K_XL` | `--trust-me-bro` | 14,285 | 204.6 | — | 405.6 | 511.9 | 615.7 | — | 28,672 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-IQ4_XS) | Exact default | 9,846 | 196.4 | — | 385.0 | 480.0 | 584.6 | — | 28,304 |
+| Unsloth `UD-IQ4_XS` | `--trust-me-bro` | 14,274 | 204.0 | — | 400.5 | 504.0 | 621.0 | — | 28,508 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q4_K_M) | Exact default | 9,831 | 193.7 | — | 381.6 | 476.6 | 581.6 | — | 29,034 |
+| Unsloth `UD-Q4_K_M` | `--trust-me-bro` | 14,244 | 202.8 | — | 397.3 | 499.3 | 618.5 | — | 29,220 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q4_K_XL) | Exact default | 9,835 | 193.4 | — | 381.6 | 476.8 | 586.6 | — | 30,010 |
+| Unsloth `UD-Q4_K_XL` | `--trust-me-bro` | 14,221 | 202.3 | — | 397.3 | 501.1 | 621.2 | — | 30,196 |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q8_K_XL) | Exact default | 9,737 | 159.4 | — | 336.0 | 425.9 | — | — | 29,968 |
+| Unsloth `UD-Q8_K_XL` | `--trust-me-bro` | 14,116 | 197.4 | — | 389.2 | 479.7 | — | — | 29,798 |
+| kaiPTQ `Q2_K_XS` | `--dspark --spec-tokens 3` | 13,137 | 140.0 | 240.9 | 341.5 | 417.4 | — | — | 26,964¹ |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 3` | 14,596 | 153.8 | 251.2 | 345.9 | 435.8 | — | — | 30,378¹ |
+| kaiPTQ `Q2_K_XXS` | `--dspark --spec-tokens 3` | 13,017 | 159.2 | 231.1 | 336.4 | 426.2 | — | — | 25,602¹ |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro --dspark --spec-tokens 3` | 14,287 | 131.3 | 215.7 | 342.2 | 433.2 | — | — | 25,066¹ |
+| Dondon `Q2_K_XXS` | `--dspark --spec-tokens 3` | 9,914 | 154.9 | 215.4 | 281.0 | 378.6 | — | — | 25,058¹ |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=1.8`) | 14,246 | 151.1 | 255.3 | 387.8 | 504.2 | — | — | 25,206¹ |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=1.8`) | 14,545 | 169.3 | 267.1 | 373.5 | 466.9 | — | — | 26,632¹ |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=5.0`) | 18,585 | 212.4 | — | 549.2 | — | — | — | 25,902¹ |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 4` + lossy (`beta=5.0`) | 18,596 | 232.1 | — | 596.2 | — | — | — | 26,150¹ |
+| Dondon `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=5.0`) | 18,591 | 252.5 | — | 533.8 | — | — | — | 25,870¹ |
 
-| Checkpoint | Prefill | Decode B1 | Decode B4 | Decode B8 | Decode B16 | Decode B32 | 57k B1 | 57k B2 / B4 | Peak VRAM (MiB) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Chimachima Q2_K_XXS | 14,536 | 191.6 | 454.8 | 636.4 | 860.4 | 992.7 | 193.7 | B4: 439.8 | 31,126 |
-| Chimachima Q2_K_XS | 14,919 | 203.6 | 475.4 | 663.7 | 839.1 | 960.4 | 206.7 | B4: 454.6 | 30,630 |
-| Chimachima Q3_K_S | 14,375 | 196.4 | 445.6 | 618.9 | 774.7 | — | 198.3 | B4: 427.6 | 28,148 |
-| Chimachima Q3_K_M | 13,787 | 192.9 | 426.2 | 585.2 | 727.8 | — | 195.3 | B2: 283.0 | 27,592 |
-| Dondon Q2_K_XXS | 15,578 | 220.5 | 464.7 | 596.4 | 712.3 | 861.0 | 223.7 | B4: 453.4 | 31,656 |
-| Dondon Q2_K_XS | 14,566 | 216.0 | 458.2 | 588.6 | 697.4 | 825.6 | 219.0 | B4: 441.3 | 30,254 |
-| Dondon Q3_K_M | 14,326 | 208.7 | 423.8 | 539.3 | 615.3 | — | 211.8 | B2: 298.2 | 26,950 |
-| Unsloth UD-IQ1_M | 14,588 | 216.1 | 458.3 | 589.1 | 700.6 | 826.3 | 219.2 | B4: 440.9 | 30,134 |
-| Unsloth UD-Q2_K_XL | 14,487 | 214.0 | 446.4 | 572.2 | 670.1 | 804.0 | 214.6 | B4: 430.8 | 30,758 |
-| Unsloth UD-Q3_K_XL | 14,285 | 204.6 | 405.6 | 511.9 | 615.7 | — | 207.2 | B2: 288.6 | 28,672 |
-| Unsloth UD-IQ4_XS | 14,274 | 204.0 | 400.5 | 504.0 | 621.0 | — | 207.6 | B2: 286.5 | 28,508 |
-| Unsloth UD-Q4_K_M | 14,244 | 202.8 | 397.3 | 499.3 | 618.5 | — | 206.5 | B2: 284.2 | 29,220 |
-| Unsloth UD-Q4_K_XL | 14,221 | 202.3 | 397.3 | 501.1 | 621.2 | — | 205.8 | B2: 284.1 | 30,196 |
-| Unsloth UD-Q8_K_XL | 14,116 | 197.4 | 389.2 | 479.7 | — | — | 199.8 | — | 29,798 |
+¹ Peak VRAM from the DSpark and full-output sweep. Unmarked values are from the exact-default and `--trust-me-bro` batch sweep. Each sweep reports one peak per configuration across its workloads.
 
-DSpark (`--spec-tokens 3`) and full 65,536-token prose outputs (4,096-token prompt, `ignore_eos`, temperature 1.0, BF16 KV):
+**57,344-token prompts, 256 output tokens per stream**
 
-| Checkpoint | Mode | Prefill | 8k B1 / B2 / B4 / B8 | 57k B1 / B4 | Full 65,536-tok B1 / B4 | Peak VRAM (MiB) |
-|---|---|---:|---:|---:|---:|---:|
-| Chimachima Q2_K_XS | plain (exact) | 13,441 | 196.2 / — / 455.4 / 624.8 | 167.1 / 306.9 | 177.2 / 370.5 | 26,618 |
-| Chimachima Q2_K_XS | `--trust-me-bro` | 14,919 | 203.6 / — / 475.4 / 663.7 | 206.7 / 454.6 | 202.9 / 473.3 | 27,026 |
-| Chimachima Q2_K_XS | `--dspark --spec-tokens 3` | 13,137 | 140.0 / 240.9 / 341.5 / 417.4 | 150.7 / 268.6 | — | 26,964 |
-| Chimachima Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 3` | 14,596 | 153.8 / 251.2 / 345.9 / 435.8 | 142.9 / 268.0 | 214.3 / 410.8 | 30,378 |
-| Chimachima Q2_K_XXS | `--dspark --spec-tokens 3` | 13,017 | 159.2 / 231.1 / 336.4 / 426.2 | 145.0 / 270.1 | — | 25,602 |
-| Chimachima Q2_K_XXS | `--trust-me-bro --dspark --spec-tokens 3` | 14,287 | 131.3 / 215.7 / 342.2 / 433.2 | 144.4 / 275.9 | — | 25,066 |
-| Dondon Q2_K_XXS | `--dspark --spec-tokens 3` | 9,914 | 154.9 / 215.4 / 281.0 / 378.6 | 133.8 / 244.9 | — | 25,058 |
-| Chimachima Q2_K_XXS | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=1.8`) | 14,246 | 151.1 / 255.3 / 387.8 / 504.2 | 166.3 / 283.8 | — | 25,206 |
-| Chimachima Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=1.8`) | 14,545 | 169.3 / 267.1 / 373.5 / 466.9 | 164.8 / 311.1 | 318.2† / 594.0† | 26,632 |
-| Chimachima Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=5.0`) | 18,585 | 212.4 / — / 549.2 / — | 236.3 / 450.5 | — | 25,902 |
-| Chimachima Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 4` + lossy (`beta=5.0`) | 18,596 | 232.1 / — / 596.2 / — | 221.5 / 423.4 | — | 26,150 |
-| Dondon Q2_K_XS | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=5.0`) | 18,591 | 252.5 / — / 533.8 / — | 238.5 / 424.2 | — | 25,870 |
+| Checkpoint | Mode | Decode B1 | Decode B2 | Decode B4 |
+| --- | --- | ---: | ---: | ---: |
+| kaiPTQ `Q2_K_XXS` | Exact default | 156.9 | — | 299.6 |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro` | 193.7 | — | 439.8 |
+| kaiPTQ `Q2_K_XS` | Exact default | 167.1 | — | 306.9 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro` | 206.7 | — | 454.6 |
+| kaiPTQ `Q3_K_S` | Exact default | 161.0 | — | 294.6 |
+| kaiPTQ `Q3_K_S` | `--trust-me-bro` | 198.3 | — | 427.6 |
+| kaiPTQ `Q3_K_M` | Exact default | 160.2 | 217.2 | — |
+| kaiPTQ `Q3_K_M` | `--trust-me-bro` | 195.3 | 283.0 | — |
+| Dondon `Q2_K_XXS` | Exact default | 183.0 | — | 311.7 |
+| Dondon `Q2_K_XXS` | `--trust-me-bro` | 223.7 | — | 453.4 |
+| Dondon `Q2_K_XS` | Exact default | 172.5 | — | 300.3 |
+| Dondon `Q2_K_XS` | `--trust-me-bro` | 219.0 | — | 441.3 |
+| Dondon `Q3_K_M` | Exact default | 171.0 | 225.4 | — |
+| Dondon `Q3_K_M` | `--trust-me-bro` | 211.8 | 298.2 | — |
+| Unsloth `UD-IQ1_M` | Exact default | 172.5 | — | 299.0 |
+| Unsloth `UD-IQ1_M` | `--trust-me-bro` | 219.2 | — | 440.9 |
+| Unsloth `UD-Q2_K_XL` | Exact default | 174.3 | — | 297.5 |
+| Unsloth `UD-Q2_K_XL` | `--trust-me-bro` | 214.6 | — | 430.8 |
+| Unsloth `UD-Q3_K_XL` | Exact default | 168.7 | 218.9 | — |
+| Unsloth `UD-Q3_K_XL` | `--trust-me-bro` | 207.2 | 288.6 | — |
+| Unsloth `UD-IQ4_XS` | Exact default | 167.3 | 217.5 | — |
+| Unsloth `UD-IQ4_XS` | `--trust-me-bro` | 207.6 | 286.5 | — |
+| Unsloth `UD-Q4_K_M` | Exact default | 166.0 | 215.6 | — |
+| Unsloth `UD-Q4_K_M` | `--trust-me-bro` | 206.5 | 284.2 | — |
+| Unsloth `UD-Q4_K_XL` | Exact default | 165.3 | 215.8 | — |
+| Unsloth `UD-Q4_K_XL` | `--trust-me-bro` | 205.8 | 284.1 | — |
+| Unsloth `UD-Q8_K_XL` | Exact default | 139.7 | — | — |
+| Unsloth `UD-Q8_K_XL` | `--trust-me-bro` | 199.8 | — | — |
+| kaiPTQ `Q2_K_XS` | `--dspark --spec-tokens 3` | 150.7 | — | 268.6 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 3` | 142.9 | — | 268.0 |
+| kaiPTQ `Q2_K_XXS` | `--dspark --spec-tokens 3` | 145.0 | — | 270.1 |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro --dspark --spec-tokens 3` | 144.4 | — | 275.9 |
+| Dondon `Q2_K_XXS` | `--dspark --spec-tokens 3` | 133.8 | — | 244.9 |
+| kaiPTQ `Q2_K_XXS` | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=1.8`) | 166.3 | — | 283.8 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=1.8`) | 164.8 | — | 311.1 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=5.0`) | 236.3 | — | 450.5 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 4` + lossy (`beta=5.0`) | 221.5 | — | 423.4 |
+| Dondon `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=5.0`) | 238.5 | — | 424.2 |
 
-Lossy speculative rows (`KAILLM_T2_LOSSY_SPEC=1`) do not match the target model's exact distribution; `†` marks 65,536-token unconditional prose runs where pure ratio boosting (`beta > 1.0`) showed elevated late-stage repetition.
+**4,096-token prompts, 65,536 output tokens per stream**
+
+These runs used `ignore_eos`.
+
+| Checkpoint | Mode | Decode B1 | Decode B4 |
+| --- | --- | ---: | ---: |
+| kaiPTQ `Q2_K_XS` | Exact default | 177.2 | 370.5 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro` | 202.9 | 473.3 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 3` | 214.3 | 410.8 |
+| kaiPTQ `Q2_K_XS` | `--trust-me-bro --dspark --spec-tokens 3` + lossy (`beta=1.8`) | 318.2‡ | 594.0‡ |
+
+Lossy DSpark rows enable `KAILLM_T2_LOSSY_SPEC=1`, which changes the target distribution. ‡ marks elevated late-stage repetition in the full unconditional prose runs with `beta > 1.0`.
+
+#### December 1 Blackwell validation on RTX 5090
+
+[kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS), archived greedy plain decode, 8,192 input and 65,536 output tokens per stream, BF16 KV and 4,096-token prefill chunks. These measurements informed the [December 1 kernels](https://github.com/the-kaitchup/kaiLLM/commit/e17637c). llama.cpp does not support this checkpoint.
+
+| Batch | Domain | kaiLLM prefill | kaiLLM decode |
+| --- | --- | ---: | ---: |
+| 1 | code | 12326.2 | 176.6 |
+| 2 | code | 12446.8 | 251.6 |
+| 4 | code | 12493.8 | 356.8 |
+| 8 | code | 12474.4 | 463.4 |
+
+**Earlier checkpoint and engine comparisons**
 
 #### [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q2_K_XL)
 
@@ -1059,50 +958,17 @@ Lossy speculative rows (`KAILLM_T2_LOSSY_SPEC=1`) do not match the target model'
 
 At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for 1 of 4 requests (Archived greedy). At batch 4, kaiLLM `724c29d5` reproduced the full code output of `6758422b` for 2 of 4 requests (Archived greedy). With matching request order, a fresh greedy control agreed on all 16,384 token decisions and top-eight scores.
 
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 81.3 | 154.1 | +89.7% | Archived greedy |
-| llama.cpp | 1 | code | plain | dspark5 | 80.4 | 151.6 | +88.4% | Archived greedy |
-| llama.cpp | 1 | prose | plain | dspark5 | 81.2 | 129.5 | +59.5% | Archived greedy |
-| llama.cpp | 1 | prose | plain | dspark5 | 80.5 | 129.3 | +60.6% | Archived greedy |
-| llama.cpp | 2 | code | plain | dspark5 | 123.2 | 189.8 | +54.0% | Archived greedy |
-| llama.cpp | 2 | prose | plain | dspark5 | 123.9 | 140.7 | +13.5% | Archived greedy |
-
-</details>
-
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS)
 
 | Batch | Mode | Domain | kaiLLM prefill | llama.cpp prefill | kaiLLM decode | llama.cpp decode | GPU execution | Sampling |
 |---:|---|---|---:|---:|---:|---:|---|---|
 | 1 | plain | prose | 3084.5 | Unsupported GGUF | 66.5 | Unsupported GGUF | Default (prefill eager, decode graphs, eager head) · `800ab62d` | Archived greedy |
-| 1 | plain | code | 3067.2 | Unsupported GGUF | 66.5 | Unsupported GGUF | Default (prefill eager, decode graphs, eager head) · `800ab62d` | Archived greedy |
-| 1 | plain (Blackwell kernels, kaiLLM e17637c) | code | 12326.2 | Unsupported GGUF | 176.6 | Unsupported GGUF | 4,096-token prefill chunks | Archived greedy |
 | 1 | dspark5 (deterministic kaiLLM 62cb750) | prose | 2200.1 | Unsupported GGUF | 29.9 | Unsupported GGUF | Full graphs · 512-token prefill chunks | Model-recommended |
 | 1 | dspark5 (deterministic kaiLLM 62cb750) | code | 2169.7 | Unsupported GGUF | 78.7 | Unsupported GGUF | Full graphs · 512-token prefill chunks | Model-recommended |
 | 2 | plain | prose | 3089.9 | Unsupported GGUF | 112.4 | Unsupported GGUF | Default (prefill eager, decode graphs + eager, eager head) · `800ab62d` | Archived greedy |
-| 2 | plain | code | 3103.5 | Unsupported GGUF | 112.7 | Unsupported GGUF | Default (prefill eager, decode graphs + eager, eager head) · `800ab62d` | Archived greedy |
-| 2 | plain (Blackwell kernels, kaiLLM e17637c) | code | 12446.8 | Unsupported GGUF | 251.6 | Unsupported GGUF | 4,096-token prefill chunks | Archived greedy |
 | 4 | plain | prose | 2891.2 | Unsupported GGUF | 177.8 | Unsupported GGUF | Default (prefill eager, decode graphs + eager, eager head) · `800ab62d` | Archived greedy |
 | 4 | plain | prose | 2899.5 | Unsupported GGUF | 176.8 | Unsupported GGUF | Default (prefill eager, decode graphs + eager, eager head) · `800ab62d` | Model-recommended |
-| 4 | plain | code | 2910.9 | Unsupported GGUF | 177.6 | Unsupported GGUF | Default (prefill eager, decode graphs + eager, eager head) · `800ab62d` | Archived greedy |
 | 4 | plain | code | 2916.5 | Unsupported GGUF | 177.4 | Unsupported GGUF | Default (prefill eager, decode graphs + eager, eager head) · `800ab62d` | Model-recommended |
-| 4 | plain (Blackwell kernels, kaiLLM e17637c) | code | 12493.8 | Unsupported GGUF | 356.8 | Unsupported GGUF | 4,096-token prefill chunks | Archived greedy |
-| 8 | plain (Blackwell kernels, kaiLLM e17637c) | code | 12474.4 | Unsupported GGUF | 463.4 | Unsupported GGUF | 4,096-token prefill chunks | Archived greedy |
-
-<details>
-<summary><strong>Batch-one performance versus closest-size GGUF</strong></summary>
-
-| Mode | Domain | Closest-size llama.cpp checkpoint | Prefill vs reference | Decode vs reference | Sampling |
-|---|---|---|---:|---:|---|
-| dspark5 | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 113.5% | 127.7% | Model-recommended |
-| dspark5 | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 114.6% | 73.4% | Model-recommended |
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | 153.8% | 79.1% | Archived greedy |
-| plain | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | 153.3% | 79.1% | Archived greedy |
-
-</details>
 
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_S)
 
@@ -1117,33 +983,6 @@ At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for
 | 1 | dspark5 (deterministic kaiLLM e4b7dab) | code | 2733.9 | Unsupported GGUF | 82.3 | Unsupported GGUF | Full graphs · 512-token prefill chunks | Model-recommended |
 | 2 | plain | code | 4070.3 | Unsupported GGUF | 74.5 | Unsupported GGUF | Full graphs | Model-recommended |
 | 4 | plain | code | 4078.5 | Unsupported GGUF | 76.4 | Unsupported GGUF | Full graphs | Model-recommended |
-
-<details>
-<summary><strong>Batch-one performance versus closest-size GGUF</strong></summary>
-
-| Mode | Domain | Closest-size llama.cpp checkpoint | Prefill vs reference | Decode vs reference | Sampling |
-|---|---|---|---:|---:|---|
-| dspark3 | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 143.1% | 84.9% | Model-recommended |
-| dspark3 | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 145.3% | 55.2% | Model-recommended |
-| dspark5 | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 143.0% | 133.6% | Model-recommended |
-| dspark5 | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 144.2% | 98.9% | Model-recommended |
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 206.8% | 83.1% | Archived greedy |
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 206.6% | 88.2% | Model-recommended |
-| plain | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 205.0% | 83.3% | Archived greedy |
-
-</details>
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| kaiLLM | 1 | code | plain | dspark3 | 70.6 | 86.1 | +22.0% | Model-recommended |
-| kaiLLM | 1 | code | plain | dspark5 | 70.6 | 82.3 | +16.6% | Model-recommended |
-| kaiLLM | 1 | code | dspark5 | dspark3 | 82.3 | 86.1 | +4.7% | Model-recommended |
-| kaiLLM | 1 | prose | dspark5 | dspark3 | 40.3 | 33.4 | -17.1% | Model-recommended |
-
-</details>
 
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_M)
 
@@ -1161,33 +1000,6 @@ At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for
 | 2 | plain | code | 3680.1 | Unsupported GGUF | 69.6 | Unsupported GGUF | Full graphs | Model-recommended |
 | 4 | plain | code | 3701.0 | Unsupported GGUF | 76.2 | Unsupported GGUF | Full graphs · `c6f22a6f` | Model-recommended |
 | 4 | plain | code | 3695.8 | Unsupported GGUF | 125.3 | Unsupported GGUF | Full graphs · `c87ed8e0` | Model-recommended |
-
-<details>
-<summary><strong>Batch-one performance versus closest-size GGUF</strong></summary>
-
-| Mode | Domain | Closest-size llama.cpp checkpoint | Prefill vs reference | Decode vs reference | Sampling |
-|---|---|---|---:|---:|---|
-| dspark3 | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 134.4% | 76.5% | Model-recommended |
-| dspark3 | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 136.2% | 97.7% | Model-recommended |
-| dspark5 | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 134.2% | 171.6% | Model-recommended |
-| dspark5 | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 135.0% | 76.2% | Model-recommended |
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 185.7% | 83.6% | Archived greedy |
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 186.3% | 88.9% | Model-recommended |
-| plain | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 186.0% | 83.6% | Archived greedy |
-
-</details>
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| kaiLLM | 1 | code | plain | dspark3 | 69.2 | 77.7 | +12.3% | Model-recommended |
-| kaiLLM | 1 | code | plain | dspark5 | 69.2 | 105.8 | +52.9% | Model-recommended |
-| kaiLLM | 1 | code | dspark5 | dspark3 | 105.8 | 77.7 | -26.6% | Model-recommended |
-| kaiLLM | 1 | prose | dspark5 | dspark3 | 31.1 | 59.1 | +90.3% | Model-recommended |
-
-</details>
 
 #### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS)
 
@@ -1210,18 +1022,6 @@ At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for
 | 4 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | prose | — | 1803.4 | — | 53.3† | llama.cpp default (ub 512) | Model-recommended |
 | 4 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 1793.1 | — | 121.0† | llama.cpp default (ub 512) | Model-recommended |
 
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 84.1 | 130.1 | +54.7% | Archived greedy |
-| llama.cpp | 1 | prose | plain | dspark5 | 84.1 | 115.1 | +36.7% | Archived greedy |
-| llama.cpp | 4 | code | plain | dspark5 | 139.3 | 121.0 | -13.1% | Model-recommended |
-| llama.cpp | 4 | prose | plain | dspark5 | 139.6 | 53.3 | -61.8% | Model-recommended |
-
-</details>
-
 #### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S)
 
 | Batch | Mode | Domain | kaiLLM prefill | llama.cpp prefill | kaiLLM decode | llama.cpp decode | GPU execution | Sampling |
@@ -1241,24 +1041,6 @@ At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for
 | 2 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | prose | — | 1836.3 | — | 148.0† | llama.cpp default (ub 512) | Archived greedy |
 | 2 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 1832.2 | — | 185.7† | llama.cpp default (ub 512) | Archived greedy |
 | 4 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | $\color{red}{539.2}$ | 1895.3 | $\color{red}{73.2}$ | 148.2 | kaiLLM Full graphs · llama.cpp default (ub 512) | Model-recommended |
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| kaiLLM | 1 | code | plain | dspark3 | 85.0 | 51.7 | -39.2% | Model-recommended |
-| kaiLLM | 1 | code | plain | dspark5 | 30.8 | 85.4 | +176.9% | Archived greedy |
-| kaiLLM | 1 | prose | plain | dspark3 | 85.0 | 22.6 | -73.4% | Model-recommended |
-| kaiLLM | 1 | prose | plain | dspark5 | 30.8 | 58.7 | +90.5% | Archived greedy |
-| llama.cpp | 1 | code | plain | dspark3 | 80.0 | 101.5 | +26.8% | Model-recommended |
-| llama.cpp | 1 | code | plain | dspark5 | 85.0 | 167.2 | +96.8% | Archived greedy |
-| llama.cpp | 1 | prose | plain | dspark3 | 79.9 | 60.5 | -24.4% | Model-recommended |
-| llama.cpp | 1 | prose | plain | dspark5 | 84.7 | 131.2 | +55.0% | Archived greedy |
-| llama.cpp | 2 | code | plain | dspark5 | 128.7 | 185.7 | +44.3% | Archived greedy |
-| llama.cpp | 2 | prose | plain | dspark5 | 129.1 | 148.0 | +14.7% | Archived greedy |
-
-</details>
 
 #### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M)
 
@@ -1284,20 +1066,6 @@ At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for
 | 2 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | prose | — | 1845.0 | — | 40.4† | llama.cpp default (ub 512) | Model-recommended |
 | 2 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 1844.0 | — | 98.1† | llama.cpp default (ub 512) | Model-recommended |
 | 4 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 1900.9 | — | 137.3 | llama.cpp default (ub 512) | Model-recommended |
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 82.8 | 134.3 | +62.3% | Archived greedy |
-| llama.cpp | 1 | code | plain | dspark5 | 77.9 | 61.6 | -20.9% | Model-recommended |
-| llama.cpp | 1 | prose | plain | dspark5 | 82.7 | 120.6 | +45.8% | Archived greedy |
-| llama.cpp | 1 | prose | plain | dspark5 | 78.0 | 40.7 | -47.8% | Model-recommended |
-| llama.cpp | 2 | code | plain | dspark5 | 115.7 | 98.1 | -15.2% | Model-recommended |
-| llama.cpp | 2 | prose | plain | dspark5 | 116.3 | 40.4 | -65.2% | Model-recommended |
-
-</details>
 
 <a id="gpu-5090-2"></a>
 
@@ -1377,6 +1145,25 @@ At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for
 
 ### Inkling 2 Mini
 
+<a id="blackwell-kernels-on-main-december-1"></a>
+
+#### Blackwell kernels (December 1)
+
+8,192-token prompts from held-out text and 256 greedy output tokens per stream. BF16 KV, `--max-num-seqs 8` and `--max-num-batched-tokens 4096`. The “before” runs used `main` at `0f65068` on the same GPU.
+
+| Checkpoint | Tested build | Prefill | Decode B1 | Decode B8 | Before: prefill / decode B1 / decode B8 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XS) | Merged `main` | 12955.0 | 172.8 | 595.8 | 3130.0 / 96.5 / 383.2 |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_S) | Pre-merge Blackwell branch | 12890.4 | 172.9 | 596.3 | 3126.1 / 96.4 / 382.4 |
+| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS) | Pre-merge Blackwell branch | 7150.0 | 135.2 | 508.8 | 4284.3 / 100.0 / 422.6 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XS) | Pre-merge Blackwell branch | 1087.1 | 56.2 | 206.7 | 631.3 / 36.8 / 134.7 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XXS) | Pre-merge Blackwell branch | 1642.6 | 79.7 | 284.8 | 758.0 / 39.5 / 155.5 |
+| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_S) | Merged `main` | 1204.8 | 58.3 | 222.2 | 611.1 / 36.2 / 133.2 |
+
+The merged build uses eager MoE combine. For Dondon Q2_K_S it decoded at 58.3 tok/s at batch 1, compared with 60.7 tok/s on the Blackwell branch.
+
+**Earlier checkpoint and engine comparisons**
+
 #### [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q2_K_XL)
 
 | Batch | Mode | Domain | kaiLLM prefill | llama.cpp prefill | kaiLLM decode | llama.cpp decode | GPU execution | Sampling |
@@ -1389,16 +1176,6 @@ At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for
 | 2 | plain ([Inkling PR e4b1cb5](https://github.com/ggml-org/llama.cpp/commit/e4b1cb5318f1ac55d148be228c6347c6a94cc4c6)) | code | — | 2176.6 | — | 133.6 | llama.cpp default (ub 512) | Archived greedy |
 | 4 | plain ([Inkling PR e4b1cb5](https://github.com/ggml-org/llama.cpp/commit/e4b1cb5318f1ac55d148be228c6347c6a94cc4c6)) | prose | — | 2171.3 | — | 172.0 | llama.cpp default (ub 512) | Archived greedy |
 | 4 | plain ([Inkling PR e4b1cb5](https://github.com/ggml-org/llama.cpp/commit/e4b1cb5318f1ac55d148be228c6347c6a94cc4c6)) | code | — | 2162.9 | — | 171.7 | llama.cpp default (ub 512) | Archived greedy |
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 85.1 | 184.4 | +116.7% | Archived greedy |
-| llama.cpp | 1 | prose | plain | dspark5 | 85.1 | 124.8 | +46.6% | Archived greedy |
-
-</details>
 
 #### [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/tree/0bdc580634ceac4c4d921f452777bf44228de9af) (IQ4_NL)
 
@@ -1413,16 +1190,6 @@ At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for
 | 4 | plain ([Inkling PR e4b1cb5](https://github.com/ggml-org/llama.cpp/commit/e4b1cb5318f1ac55d148be228c6347c6a94cc4c6)) | prose | 4864.9 | 2197.2 | 212.4 | 165.7 | kaiLLM Default (prefill eager, decode graphs + eager, eager head) · `5ee051c5` · llama.cpp default (ub 512) | Archived greedy |
 | 4 | plain ([Inkling PR e4b1cb5](https://github.com/ggml-org/llama.cpp/commit/e4b1cb5318f1ac55d148be228c6347c6a94cc4c6)) | code | 4767.0 | 2178.7 | 211.1 | 164.0 | kaiLLM Default (prefill eager, decode graphs + eager, eager head) · `5ee051c5` · llama.cpp default (ub 512) | Archived greedy |
 
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 81.5 | 177.0 | +117.2% | Archived greedy |
-| llama.cpp | 1 | prose | plain | dspark5 | 81.5 | 128.8 | +57.9% | Archived greedy |
-
-</details>
-
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_M)
 
 | Batch | Mode | Domain | kaiLLM prefill | llama.cpp prefill | kaiLLM decode | llama.cpp decode | GPU execution | Sampling |
@@ -1432,26 +1199,6 @@ At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for
 | 1 | dspark5 (deterministic kaiLLM 5e81374) | code | 2794.1 | Unsupported GGUF | 93.4 | Unsupported GGUF | Full graphs · 512-token prefill chunks | Model-recommended |
 | 8 | plain | code | 4130.3 | Unsupported GGUF | 209.4 | Unsupported GGUF | Full graphs · `2028e6a3` | Model-recommended |
 | 8 | plain | code | 4128.0 | Unsupported GGUF | 148.9 | Unsupported GGUF | Full graphs · `c6f22a6f` | Model-recommended |
-
-<details>
-<summary><strong>Batch-one performance versus closest-size GGUF</strong></summary>
-
-| Mode | Domain | Closest-size llama.cpp checkpoint | Prefill vs reference | Decode vs reference | Sampling |
-|---|---|---|---:|---:|---|
-| dspark5 | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 127.7% | 98.0% | Model-recommended |
-| dspark5 | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 127.3% | 138.6% | Model-recommended |
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | 183.7% | 87.2% | Model-recommended |
-
-</details>
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| kaiLLM | 1 | code | plain | dspark5 | 69.3 | 93.4 | +34.8% | Model-recommended |
-
-</details>
 
 #### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M)
 
@@ -1467,32 +1214,6 @@ At batch 4, kaiLLM `724c29d5` reproduced the full prose output of `6758422b` for
 | 8 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | $\color{red}{630.2}$ | 2149.9 | $\color{red}{106.7}$ | 189.6 | kaiLLM Full graphs · `ccf04fd4` · llama.cpp default (ub 512) | Model-recommended |
 | 8 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | prose | — | 2066.2 | — | 64.0 | llama.cpp default (ub 512) | Model-recommended |
 | 8 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 2070.1 | — | 149.5† | llama.cpp default (ub 512) | Model-recommended |
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| kaiLLM | 1 | code | plain | dspark5 | 82.1 | 47.3 | -42.4% | Model-recommended |
-| llama.cpp | 1 | code | plain | dspark5 | 79.5 | 95.3 | +19.9% | Model-recommended |
-| llama.cpp | 8 | code | plain | dspark5 | 189.6 | 149.5 | -21.1% | Model-recommended |
-
-</details>
-
-#### Blackwell kernels on main (December 1)
-
-8,192-token prompts from held-out text; decode with 256 greedy output tokens per stream; BF16 KV; `--max-num-seqs 8`, `--max-num-batched-tokens 4096`. Before = main 0f65068 on the same GPU.
-
-| Checkpoint | Prefill | Decode, batch 1 | Decode, batch 8 | Before: prefill / batch 1 / batch 8 |
-|---|---:|---:|---:|---|
-| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XS) | 12955.0 | 172.8 | 595.8 | 3130.0 / 96.5 / 383.2 |
-| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_S) | 12890.4 | 172.9 | 596.3 | 3126.1 / 96.4 / 382.4 |
-| [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS) | 7150.0 | 135.2 | 508.8 | 4284.3 / 100.0 / 422.6 |
-| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XS) | 1087.1 | 56.2 | 206.7 | 631.3 / 36.8 / 134.7 |
-| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XXS) | 1642.6 | 79.7 | 284.8 | 758.0 / 39.5 / 155.5 |
-| [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_S) | 1204.8 | 58.3 | 222.2 | 611.1 / 36.2 / 133.2 |
-
-Chimachima Q2_K_XS and Dondon Q2_K_S ran main's code. The other rows ran the Blackwell branch before the merge, the same paths on this GPU except main's eager MoE combine, which makes Dondon decode up to 4% slower at batch 1 (Q2_K_S: 58.3 vs 60.7).
 
 <a id="gpu-pro-6000-1-model-hy4"></a>
 
@@ -1529,26 +1250,6 @@ Chimachima Q2_K_XS and Dondon Q2_K_S ran main's code. The other rows ran the Bla
 | 1 | dspark5 (deterministic kaiLLM 7871156) | prose | 549.2 | Unsupported GGUF | 30.0 | Unsupported GGUF | Full graphs | Model-recommended |
 | 1 | dspark5 (deterministic kaiLLM 7871156) | code | 556.1 | Unsupported GGUF | 40.6† | Unsupported GGUF | Full graphs | Model-recommended |
 
-<details>
-<summary><strong>Batch-one performance versus closest-size GGUF</strong></summary>
-
-| Mode | Domain | Closest-size llama.cpp checkpoint | Prefill vs reference | Decode vs reference | Sampling |
-|---|---|---|---:|---:|---|
-| dspark5 | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | 113.5% | 332.8% | Model-recommended |
-| dspark5 | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | 112.2% | 274.7% | Model-recommended |
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 115.0% | 102.3% | Model-recommended |
-
-</details>
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| kaiLLM | 1 | code | plain | dspark5 | 32.9 | 40.6 | +23.3% | Model-recommended |
-
-</details>
-
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_S)
 
 | Batch | Mode | Domain | kaiLLM prefill | llama.cpp prefill | kaiLLM decode | llama.cpp decode | GPU execution | Sampling |
@@ -1560,29 +1261,6 @@ Chimachima Q2_K_XS and Dondon Q2_K_S ran main's code. The other rows ran the Bla
 | 1 | dspark5 (deterministic kaiLLM f1e1514) | prose | 698.2 | Unsupported GGUF | 20.3 | Unsupported GGUF | Full graphs · `f1e15143` | Model-recommended |
 | 1 | dspark5 (deterministic kaiLLM e1ef426) | code | 697.6 | Unsupported GGUF | 49.4 | Unsupported GGUF | Full graphs · `e1ef426d` | Model-recommended |
 | 1 | dspark5 (deterministic kaiLLM f1e1514) | code | 699.6 | Unsupported GGUF | 49.3† | Unsupported GGUF | Full graphs · `f1e15143` | Model-recommended |
-
-<details>
-<summary><strong>Batch-one performance versus closest-size GGUF</strong></summary>
-
-| Mode | Domain | Closest-size llama.cpp checkpoint | Prefill vs reference | Decode vs reference | Sampling |
-|---|---|---|---:|---:|---|
-| dspark5 | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 143.5% | 511.3% | Model-recommended |
-| dspark5 | prose | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 143.5% | 202.5% | Model-recommended |
-| plain | code | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | 146.1% | 103.2% | Model-recommended |
-
-</details>
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| kaiLLM | 1 | code | plain | dspark3 | 33.2 | 43.7 | +31.7% | Model-recommended |
-| kaiLLM | 1 | code | plain | dspark5 | 33.2 | 49.4 | +48.8% | Model-recommended |
-| kaiLLM | 1 | code | dspark5 | dspark3 | 49.4 | 43.7 | -11.5% | Model-recommended |
-| kaiLLM | 1 | prose | dspark5 | dspark3 | 20.3 | 45.1 | +122.0% | Model-recommended |
-
-</details>
 
 #### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS)
 
@@ -1599,16 +1277,6 @@ Chimachima Q2_K_XS and Dondon Q2_K_S ran main's code. The other rows ran the Bla
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 487.2 | — | 38.2† | llama.cpp default (ub 512) | Model-recommended |
 | 1 | dspark5 (deterministic kaiLLM be9d799 · Inkling PR · [llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | $\color{red}{153.7}$ | 490.1 | 21.9 | 12.2 | kaiLLM Full graphs · llama.cpp default (ub 512) | Model-recommended |
 
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 34.1 | 38.2 | +12.1% | Model-recommended |
-| llama.cpp | 1 | prose | plain | dspark5 | 33.8 | 14.5 | -57.2% | Model-recommended |
-
-</details>
-
 #### [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S)
 
 | Batch | Mode | Domain | kaiLLM prefill | llama.cpp prefill | kaiLLM decode | llama.cpp decode | GPU execution | Sampling |
@@ -1616,15 +1284,6 @@ Chimachima Q2_K_XS and Dondon Q2_K_S ran main's code. The other rows ran the Bla
 | 1 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | $\color{red}{141.3}$ | 489.7 | $\color{red}{17.5}$ | 32.1 | kaiLLM Full graphs · llama.cpp default (ub 512) | Model-recommended |
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | prose | — | 485.5 | — | 10.0 | llama.cpp default (ub 512) | Model-recommended |
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 486.0 | — | 9.7† | llama.cpp default (ub 512) | Model-recommended |
-
-<details>
-<summary><strong>DSpark decode comparisons</strong></summary>
-
-| Engine | Batch | Domain | Baseline | Mode | Baseline decode | Measured decode | Change | Sampling |
-|---|---:|---|---|---|---:|---:|---:|---|
-| llama.cpp | 1 | code | plain | dspark5 | 32.1 | 9.7 | -70.0% | Model-recommended |
-
-</details>
 
 ## Earlier checkpoint and GPU measurements
 
@@ -1660,13 +1319,13 @@ See configuration limits under each checkpoint and GPU.
 | Family | Checkpoint | Format | GGUF files |
 |---|---|---|---|
 | LFM3 1.7B | [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/tree/cd0c74c575b5c416f3011b5b4c298077f26ca8c2) (QAD-Q4_0) | ordinary | `LFM3-1.7B-QAD-Q4_0.gguf` |
-| LFM3 1.7B | [kaitchup/LFM3-1.7B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/LFM3-1.7B-chimachima-kaiPTQ/tree/f9963f2a326732d3aa3202c316ebe9e7784999ab) (ITQ 750 MB) | chimachima | `LFM3-1.7B-chimachima-750MB.gguf` |
+| LFM3 1.7B | [kaitchup/LFM3-1.7B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/LFM3-1.7B-chimachima-kaiPTQ/tree/f9963f2a326732d3aa3202c316ebe9e7784999ab) (ITQ 750 MB) | kaiPTQ | `LFM3-1.7B-chimachima-750MB.gguf` |
 | LFM3 1.7B | [kaitchup/LFM3-1.7B-suisui-GGUF](https://huggingface.co/kaitchup/LFM3-1.7B-suisui-GGUF/tree/6fcfa6348c8399bd436b7ccd8a0c5e6c9dfe765b) (Q4_0_XS) | suisui | `LFM3-1.7B-suisui-Q4_0_XS.gguf` |
 | DaisyRose 27B | [bartowski/RadixArk_DaisyRose-27B-GGUF](https://huggingface.co/bartowski/RadixArk_DaisyRose-27B-GGUF/tree/4514fec3c6573951bce8acc7f850d9eb496301c7) (IQ2_M) | ordinary | `RadixArk_DaisyRose-27B-IQ2_M.gguf` |
-| DaisyRose 27B | [kaitchup/DaisyRose-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/DaisyRose-27B-chimachima-kaiPTQ/tree/6c1a63358c57f5baf2730574ba418195eb7edfa8) (Q2_K_XS) | chimachima | `DaisyRose-27B-chimachima-kaiPTQ-Q2_K_XS.gguf` |
+| DaisyRose 27B | [kaitchup/DaisyRose-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/DaisyRose-27B-chimachima-kaiPTQ/tree/6c1a63358c57f5baf2730574ba418195eb7edfa8) (Q2_K_XS) | kaiPTQ | `DaisyRose-27B-chimachima-kaiPTQ-Q2_K_XS.gguf` |
 | DaisyRose 27B | [kaitchup/DaisyRose-27B-dondon-GGUF](https://huggingface.co/kaitchup/DaisyRose-27B-dondon-GGUF/tree/3592e073925dbdbc65a340fca851fc01b8d2c409) (IQ2_M) | dondon | `DaisyRose-27B-dondon-IQ2_M.gguf` |
 | Qwen3.8 27B | [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/4af51b3542f775b0a8e4b310bfb3f17e01c306c9) (UD-Q2_K_XL) | ordinary | `Qwen3.8-27B-UD-Q2_K_XL.gguf` |
-| Qwen3.8 27B | [kaitchup/Qwen3.8-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen3.8-27B-chimachima-kaiPTQ/tree/aa5396581a0d09201312c0262dcfa2d0e1871eba) (Q2_K_XXS) | chimachima | `Qwen3.8-27B-chimachima-Q2_K_XXS.gguf` |
+| Qwen3.8 27B | [kaitchup/Qwen3.8-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen3.8-27B-chimachima-kaiPTQ/tree/aa5396581a0d09201312c0262dcfa2d0e1871eba) (Q2_K_XXS) | kaiPTQ | `Qwen3.8-27B-chimachima-Q2_K_XXS.gguf` |
 | Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-IQ1_M) | ordinary | `Inkling-2-Mini-UD-IQ1_M.gguf` |
 | Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q2_K_XL) | ordinary | `Inkling-2-Mini-UD-Q2_K_XL.gguf` |
 | Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q3_K_XL) | ordinary | `Inkling-2-Mini-UD-Q3_K_XL.gguf` |
@@ -1675,11 +1334,13 @@ See configuration limits under each checkpoint and GPU.
 | Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q4_K_XL) | ordinary | `Inkling-2-Mini-UD-Q4_K_XL.gguf` |
 | Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q8_K_XL) | ordinary | `Inkling-2-Mini-UD-Q8_K_XL.gguf` |
 | Inkling 2 Mini | [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/tree/0bdc580634ceac4c4d921f452777bf44228de9af) (IQ4_NL) | ordinary | `Inkling-2-Mini-IQ4_NL.gguf` |
-| Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS) | chimachima | `Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_XXS.gguf` |
-| Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS) | chimachima | `Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_XS.gguf` |
-| Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_S) | chimachima | `Inkling-2-Mini-chimachima-kaiPTQ-Q3_K_S.gguf` |
-| Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_M) | chimachima | `Inkling-2-Mini-chimachima-kaiPTQ-Q3_K_M.gguf` |
+| Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS) | kaiPTQ | `Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_XXS.gguf` |
+| Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_S) | kaiPTQ | `Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_S.gguf` |
+| Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS) | kaiPTQ | `Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_XS.gguf` |
+| Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_S) | kaiPTQ | `Inkling-2-Mini-chimachima-kaiPTQ-Q3_K_S.gguf` |
+| Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q3_K_M) | kaiPTQ | `Inkling-2-Mini-chimachima-kaiPTQ-Q3_K_M.gguf` |
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_XXS) | dondon | `Inkling-2-Mini-dondon-Q2_K_XXS.gguf` |
+| Inkling 2 Mini | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (Q2_K_S) | dondon | `Inkling-2-Mini-dondon-Q2_K_S.gguf` |
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q2_K_XS) | dondon | `Inkling-2-Mini-dondon-Q2_K_XS.gguf` |
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_S) | dondon | `Inkling-2-Mini-dondon-Q3_K_S.gguf` |
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | dondon | `Inkling-2-Mini-dondon-Q3_K_M.gguf` |
@@ -1712,7 +1373,6 @@ Without speculative decoding:
 
 UD-IQ1_M was measured with kaiLLM 0.1.0rc5. kaiLLM's kernels for the IQ1_M and IQ2 formats aren't optimized yet: llama.cpp is much faster with this file.
 
-
 With MTP speculative decoding, each engine at its best draft length (2, 3 or 4) for each batch size:
 
 | Checkpoint | Batch 1 | Batch 2 | Batch 8 | Batch 16 |
@@ -1720,8 +1380,9 @@ With MTP speculative decoding, each engine at its best draft length (2, 3 or 4) 
 | UD-Q4_K_XL | 140.3 (n=4) / 122.3 (n=4) (**+14.7%**) | 223.9 (n=3) / 187.4 (n=2) (**+19.5%**) | 544.4 (n=3) / 316.5 (n=2) (**+72.0%**) | 620.6 (n=2) / 396.8 (n=3) (**+56.4%**) |
 | UD-Q2_K_XL | 153.6 (n=4) / 137.3 (n=3) (**+11.9%**) | 254.2 (n=2) / 210.4 (n=2) (**+20.8%**) | 593.8 (n=3) / 347.3 (n=3) (**+71.0%**) | 631.0 (n=2) / 382.3 (n=2) (**+65.1%**) |
 
+<a id="chimachima-kaiptq-kaillm-vs-liquidai-q4_k_m-llamacpp"></a>
 
-### chimachima kaiPTQ (kaiLLM) vs LiquidAI Q4_K_M (llama.cpp)
+### LFM3 1.7B kaiPTQ (kaiLLM) vs LiquidAI Q4_K_M (llama.cpp)
 
 llama.cpp can't run kaiPTQ checkpoints, so the baseline is LiquidAI's Q4_K_M GGUF. These rows were measured with kaiLLM 0.1.0rc4 and the first versions of the 500 MB, 750 MB and 1000 MB checkpoints.
 
@@ -1755,7 +1416,6 @@ llama.cpp can't run kaiPTQ checkpoints, so the baseline is unsloth's UD-IQ1_M GG
 With DSpine (`--dspine`, one sequence), in a chat with thinking enabled (temperature 1.0, top-p 0.95, top-k 20; 16 everyday prompts of up to 1,024 generated tokens), kaiLLM generates the chimachima checkpoint's tokens 1.85× faster on the RTX Pro 6000 (207.8 instead of 112.1 tokens/s) and 1.92× faster on the RTX 3060 (52.3 instead of 27.2 tokens/s).
 
 ### suisui: kaiLLM vs llama.cpp (same GGUF)
-
 
 | GPU | Checkpoint | Batch 1 | Batch 2 | Batch 8 | Batch 16 | Prefill |
 |---|---|---:|---:|---:|---:|---:|
