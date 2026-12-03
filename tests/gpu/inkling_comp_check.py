@@ -420,9 +420,17 @@ def main():
     from inkling_runner import Runner
     from vllm_gguf_plugin.inkling import comp as C
 
+    # compilation mode 0, as kaiLLM's launcher passes it: the sm_120 product environment (VLLM_GGUF_NATIVE_SM120_B1)
+    # refuses any other mode at config creation.  The model has no torch.compile wrapper and this script drives it
+    # through tests/inkling_runner.py, so the mode changes nothing else here.
+    try:
+        from vllm.config import CompilationConfig
+        compilation = CompilationConfig(mode=0)
+    except Exception:  # pragma: no cover
+        compilation = {"mode": 0}
     ea = EngineArgs(model=str(a.gguf), dtype=a.dtype, enforce_eager=True, max_model_len=4096,
                     max_num_batched_tokens=4096, max_num_seqs=max([8] + list(a.speed)), enable_prefix_caching=False,
-                    kv_cache_dtype=a.kv_dtype, gpu_memory_utilization=a.gpu_mem)
+                    kv_cache_dtype=a.kv_dtype, gpu_memory_utilization=a.gpu_mem, compilation_config=compilation)
     vc = ea.create_engine_config()
     init_distributed_environment(world_size=1, rank=0, local_rank=0, backend="gloo",
                                  distributed_init_method=f"tcp://127.0.0.1:{29500 + os.getpid() % 1000}")
