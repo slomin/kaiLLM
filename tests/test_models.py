@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import os
 import tempfile
 from pathlib import Path
 import sys
@@ -41,6 +42,25 @@ class ModelResolutionTests(unittest.TestCase):
         for reference in ("example/models:../model.gguf", "example/models:/model.gguf"):
             with self.assertRaises(ValueError):
                 resolve_model(reference, dry_run=True)
+
+    def test_hugging_face_cache_symlink_keeps_gguf_name(self):
+        # snapshots/<rev>/<name>.gguf -> ../../blobs/<sha256>: the returned path must keep the .gguf name (issue #3)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            blob = root / "blobs" / ("0" * 64)
+            blob.parent.mkdir()
+            blob.write_bytes(b"GGUF fixture")
+            snapshot = root / "snapshots" / "rev"
+            snapshot.mkdir(parents=True)
+            link = snapshot / "model.gguf"
+            link.symlink_to(Path("..") / ".." / "blobs" / blob.name)
+            self.assertEqual(resolve_model(str(link)), str(link))
+            cwd = os.getcwd()
+            try:
+                os.chdir(snapshot)
+                self.assertEqual(resolve_model("model.gguf"), str(link))
+            finally:
+                os.chdir(cwd)
 
 
 if __name__ == "__main__":

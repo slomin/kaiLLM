@@ -608,12 +608,15 @@ class Inkling2LoopForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsEagle3
         self.lm_head = ParallelLMHead(c.vocab_size, c.hidden_size, quant_config=vllm_config.quant_config,
                                       prefix="lm_head")
         self.logits_processor = LogitsProcessor(c.vocab_size, soft_cap=c.final_logit_softcapping or None)
+        from vllm_gguf_plugin.gguf_utils import check_gguf_file
         from vllm_gguf_plugin.qwen35_metadata import resolve_gguf_shards
         self.gguf_paths = []
         mc = vllm_config.model_config
         for ref in (getattr(mc, "model_weights", None), mc.model):     # the plugin keeps the GGUF in model_weights
             try:
-                if ref and str(ref).endswith(".gguf"):
+                # a local GGUF by name or by content: a file without the .gguf suffix (e.g. a Hugging Face
+                # cache blob) still carries the ITQ experts and compensators (issue #3)
+                if ref and (str(ref).endswith(".gguf") or check_gguf_file(str(ref))):
                     self.gguf_paths = [str(p) for p in resolve_gguf_shards(ref)]
                     break
             except Exception:              # not a local GGUF (no ITQ experts to load)

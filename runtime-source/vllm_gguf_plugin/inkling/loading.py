@@ -64,7 +64,15 @@ def load_inkling_weights(model, weights) -> set[str]:
     load_itq_experts(model, device)
     for name, m in mods.items():
         if isinstance(m, InklingExperts):
-            m.finalize(device)
+            try:
+                m.finalize(device)
+            except ValueError as e:
+                if "missing expert tensor" in str(e) and not getattr(model, "gguf_paths", None):
+                    raise ValueError(
+                        f"{name}: {e}. The model reference was not recognized as a local GGUF file, so its "
+                        "itq-moe experts (and compensators) were not read; serve the .gguf path itself "
+                        "or owner/repository:file.gguf") from e
+                raise
     return loaded
 
 

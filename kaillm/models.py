@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Resolve explicit GGUF references through the normal Hugging Face cache."""
 
+import os
 from pathlib import Path, PurePosixPath
 import re
 
@@ -24,7 +25,10 @@ def resolve_model(reference, *, filename=None, revision="main", dry_run=False):
             raise ValueError("--filename applies only to a Hugging Face repository")
         if local.suffix.lower() != ".gguf":
             raise ValueError("The model must be a GGUF file")
-        return str(local.resolve())
+        # Keep the path as given (absolute, symlinks not followed). A Hugging Face cache entry
+        # snapshots/<rev>/<name>.gguf is a symlink to blobs/<sha256>; resolving it loses the
+        # .gguf name that the loaders and shard discovery rely on (issue #3).
+        return os.path.abspath(local)
     if reference.startswith("hf://"):
         parts = reference[5:].split("/", 2)
         if len(parts) != 3 or filename is not None:
