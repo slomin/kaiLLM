@@ -151,7 +151,7 @@ OVERLAP = os.environ.get("KAILLM_INKLING_COMP_OVERLAP", "0") == "1"
 # 1 = the standard kernel's blocks (up to 8 tokens per block, h rows in shared memory)
 EARLY_TILING = int(os.environ.get("KAILLM_INKLING_COMP_EARLY_TILING", "0"))
 SOURCE = Path(__file__).parents[1] / "native/kernels/inkling_comp.cu"
-BUILD_CONTRACT = "sm86-inkling-comp-v1-in-out-fused-early2-bf16-f32"
+BUILD_CONTRACT = "sm86-inkling-comp-v2-in-out-fused-early2-bf16-f32"
 _LIBRARIES: dict = {}
 
 

@@ -29,6 +29,7 @@ _LIBRARIES: dict[str, ctypes.CDLL] = {}
 _LUTS: dict[int, dict[str, torch.Tensor]] = {}
 _SHARED_WORKSPACE: dict[int, torch.Tensor] = {}
 _FP8_PRESCALE: dict[int, float] = {}
+_I8_ROW_INV_SCALES: dict[int, torch.Tensor] = {}
 
 
 def get_shared_moe_workspace(device: torch.device, nbytes: int) -> torch.Tensor:
@@ -173,18 +174,29 @@ def run_iq_moe(
 ) -> torch.Tensor:
     """Dispatch decode (CUDA GEMV) or prefill (L2-chunked TC grouped GEMM)."""
     if packed.ndim == 3:
-        from .iq_cuda import compute_fp8_prescale, run_iq_moe_cuda
-        prescale = _FP8_PRESCALE.get(id(packed))
+        from .iq_cuda import compute_fp8_prescale, compute_i8_row_scales, run_iq_moe_cuda
         from . import blackwell
-        if (
-            prescale is None
-            and ids.numel() >= 2048
-            and blackwell.trust_me_bro_level() >= 1
-            and os.environ.get("KAILLM_T2_FP8_MOE", "1") != "0"
-            and os.environ.get("KAILLM_T2_FP8_WSCALE") is None
-        ):
-            prescale = _FP8_PRESCALE[id(packed)] = compute_fp8_prescale(packed, ggml_type, rows, cols)
-        return run_iq_moe_cuda(x, packed, ids, ggml_type, rows, cols, shared, fp8_prescale=prescale)
+        prescale = None
+        i8_row_inv = None
+        if ids.numel() >= 2048 and blackwell.trust_me_bro_level() >= 1:
+            if blackwell.is_ampere(x.device):
+                if os.environ.get("KAILLM_T2_I8_MOE", "1") != "0":
+                    i8_row_inv = _I8_ROW_INV_SCALES.get(id(packed))
+                    if i8_row_inv is None:
+                        i8_row_inv = _I8_ROW_INV_SCALES[id(packed)] = compute_i8_row_scales(
+                            packed, ggml_type, rows, cols
+                        )
+            elif (
+                os.environ.get("KAILLM_T2_FP8_MOE", "1") != "0"
+                and os.environ.get("KAILLM_T2_FP8_WSCALE") is None
+            ):
+                prescale = _FP8_PRESCALE.get(id(packed))
+                if prescale is None:
+                    prescale = _FP8_PRESCALE[id(packed)] = compute_fp8_prescale(packed, ggml_type, rows, cols)
+        return run_iq_moe_cuda(
+            x, packed, ids, ggml_type, rows, cols, shared,
+            fp8_prescale=prescale, i8_row_inv_scale=i8_row_inv,
+        )
     dev = x.device
     T, k = ids.shape
     R = T * k

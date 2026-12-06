@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -113,6 +115,7 @@ def dense_moe_bf16_kernel(
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
     EVEN_NK: tl.constexpr,
+    NO_TC: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     num_n_blocks = tl.cdiv(N, BLOCK_N)
@@ -141,18 +144,28 @@ def dense_moe_bf16_kernel(
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     if EVEN_NK:
         for _ in range(0, K, BLOCK_K):
-            x_tile = tl.load(x_ptrs, mask=token_mask[:, None], other=0.0)
-            w_tile = tl.load(w_ptrs).to(tl.bfloat16)
-            acc = tl.dot(x_tile, tl.trans(w_tile), acc=acc, out_dtype=tl.float32)
+            if NO_TC:
+                x_tile = tl.load(x_ptrs, mask=token_mask[:, None], other=0.0).to(tl.float32)
+                w_tile = tl.load(w_ptrs).to(tl.float32)
+                acc = tl.dot(x_tile, tl.trans(w_tile), acc=acc, input_precision="ieee")
+            else:
+                x_tile = tl.load(x_ptrs, mask=token_mask[:, None], other=0.0)
+                w_tile = tl.load(w_ptrs).to(x_tile.dtype)
+                acc = tl.dot(x_tile, tl.trans(w_tile), acc=acc, out_dtype=tl.float32)
             x_ptrs += BLOCK_K
             w_ptrs += BLOCK_K
     else:
         n_mask = offs_n < N
         for k0 in range(0, K, BLOCK_K):
             k_mask = (k0 + offs_k) < K
-            x_tile = tl.load(x_ptrs, mask=token_mask[:, None] & k_mask[None, :], other=0.0)
-            w_tile = tl.load(w_ptrs, mask=n_mask[:, None] & k_mask[None, :], other=0).to(tl.bfloat16)
-            acc = tl.dot(x_tile, tl.trans(w_tile), acc=acc, out_dtype=tl.float32)
+            if NO_TC:
+                x_tile = tl.load(x_ptrs, mask=token_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
+                w_tile = tl.load(w_ptrs, mask=n_mask[:, None] & k_mask[None, :], other=0).to(tl.float32)
+                acc = tl.dot(x_tile, tl.trans(w_tile), acc=acc, input_precision="ieee")
+            else:
+                x_tile = tl.load(x_ptrs, mask=token_mask[:, None] & k_mask[None, :], other=0.0)
+                w_tile = tl.load(w_ptrs, mask=n_mask[:, None] & k_mask[None, :], other=0).to(x_tile.dtype)
+                acc = tl.dot(x_tile, tl.trans(w_tile), acc=acc, out_dtype=tl.float32)
             x_ptrs += BLOCK_K
             w_ptrs += BLOCK_K
 
@@ -209,6 +222,99 @@ def moe_dense_i8_blk128(
     return out
 
 
+def moe_dense_cublas_fp16(
+    x_fp16: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_scale: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    rows: int,
+    top_k: int,
+    R: int,
+    block_m: int = 64,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact cuBLAS FP16->FP32 grouped GEMM for ITQ prefill (zero Triton tl.dot -> safe on no-TC GTX 16xx)."""
+    from .moe_triton import cublas_fp16_mm_f32
+    dev = x_fp16.device
+    if out is None:
+        out = torch.empty((R, rows), device=dev, dtype=torch.float32)
+    if R == 0:
+        return out
+    sorted_token_ids, expert_ids, num_m_blocks = _prep_sorted(sorted_token_ids, expert_ids, block_m)
+    eids_list = expert_ids.tolist()
+    # Merge contiguous block runs per active local expert e >= 0
+    runs: list[tuple[int, int, int]] = []
+    i = 0
+    while i < num_m_blocks:
+        e = int(eids_list[i])
+        if e < 0:
+            i += 1
+            continue
+        j = i + 1
+        while j < num_m_blocks and int(eids_list[j]) == e:
+            j += 1
+        runs.append((e, i * block_m, j * block_m))
+        i = j
+    if not runs:
+        return out
+    ws_list = w_scale.float().tolist()
+    max_blk = max(b1 - b0 for _, b0, b1 in runs)
+    y_scratch = torch.empty((max_blk, rows), dtype=torch.float32, device=dev)
+    xc = x_fp16 if (x_fp16.dtype == torch.float16 and x_fp16.is_contiguous()) else x_fp16.to(torch.float16).contiguous()
+    for e, b0, b1 in runs:
+        raw_slots = sorted_token_ids[b0:b1]
+        slots = raw_slots[(raw_slots >= 0) & (raw_slots < R)].long()
+        cnt = int(slots.numel())
+        if cnt == 0:
+            continue
+        x_idx = torch.div(slots, top_k, rounding_mode="floor") if top_k > 1 else slots
+        x_e = xc.index_select(0, x_idx)
+        w_e = w_i8[e].to(torch.float16)
+        y_e = y_scratch[:cnt]
+        cublas_fp16_mm_f32(x_e, w_e, y_e, alpha=float(ws_list[e]))
+        out.index_copy_(0, slots, y_e)
+    return out
+
+
+def moe_dense_fp16_fast(
+    x_fp16: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_scale: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    rows: int,
+    top_k: int,
+    R: int,
+    block_m: int = 64,
+    block_n: int = 128,
+    block_k: int | None = None,
+    num_warps: int = 4,
+    num_stages: int | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """FP16 grouped GEMM for ITQ prefill: cuBLAS HMMA on RTX 20xx TC, Triton NO_TC IEEE on GTX 16xx (2.55 TF)."""
+    from . import blackwell
+    dev = x_fp16.device
+    no_tc = not blackwell.has_tensor_cores(dev)
+    is_turing = blackwell.is_turing(dev)
+    cublas_env = os.environ.get("KAILLM_MOE_CUBLAS")
+    if cublas_env == "1" or (is_turing and not no_tc and cublas_env != "0"):
+        return moe_dense_cublas_fp16(
+            x_fp16, w_i8, w_scale, sorted_token_ids, expert_ids,
+            rows, top_k, R, block_m=block_m, out=out,
+        )
+    if block_k is None:
+        block_k = 16 if no_tc else (32 if is_turing else 64)
+    if num_stages is None:
+        num_stages = 2 if (no_tc or is_turing or (blackwell.is_ampere(dev) and blackwell.sm_count(dev) >= 80)) else 3
+    return moe_dense_bf16_fast(
+        x_fp16, w_i8, w_scale, sorted_token_ids, expert_ids,
+        rows, top_k, R, block_m=block_m, block_n=block_n, block_k=block_k,
+        num_warps=num_warps, num_stages=num_stages, out=out,
+    )
+
+
 def moe_dense_bf16_fast(
     x_bf16: torch.Tensor,
     w_i8: torch.Tensor,
@@ -222,10 +328,25 @@ def moe_dense_bf16_fast(
     block_n: int = 128,
     block_k: int = 64,
     num_warps: int = 4,
-    num_stages: int = 3,
+    num_stages: int | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    from . import blackwell
+    dev = x_bf16.device
+    no_tc = not blackwell.has_tensor_cores(dev)
+    is_turing = blackwell.is_turing(dev)
+    cublas_env = os.environ.get("KAILLM_MOE_CUBLAS")
+    if (no_tc and cublas_env == "1") or (is_turing and not no_tc and cublas_env != "0"):
+        return moe_dense_cublas_fp16(
+            x_bf16, w_i8, w_scale, sorted_token_ids, expert_ids,
+            rows, top_k, R, block_m=block_m, out=out,
+        )
+    if no_tc:
+        block_k = 16
+        num_stages = 2
     K = x_bf16.shape[1]
+    if num_stages is None:
+        num_stages = 2 if (blackwell.is_ampere(x_bf16.device) and blackwell.sm_count(x_bf16.device) >= 80) else 3
     if out is None:
         out = torch.empty((R, rows), device=x_bf16.device, dtype=torch.float32)
     sorted_token_ids, expert_ids, num_m_blocks = _prep_sorted(sorted_token_ids, expert_ids, block_m)
@@ -238,6 +359,7 @@ def moe_dense_bf16_fast(
         x_bf16.stride(0), w_i8.stride(0), w_i8.stride(1), out.stride(0),
         num_m_blocks,
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8, EVEN_NK=even_nk,
+        NO_TC=no_tc,
         num_warps=num_warps, num_stages=num_stages,
     )
     return out

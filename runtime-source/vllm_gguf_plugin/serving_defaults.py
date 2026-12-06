@@ -110,9 +110,9 @@ def inspect(model):
     if architecture == "inkling2" and "inkling2.num_loops" not in metadata:
         raise ValueError(f"{path.name} uses an unsupported Inkling GGUF layout. "
                          "Choose a fixed-loop Inkling 2 Mini GGUF.")
-    if architecture not in ("lfm3", "qwen35", "hy_v4_flash", "inkling2_loop", "inkling2"):
+    if architecture not in ("lfm3", "qwen35", "qwen4exp", "hy_v4_flash", "inkling2_loop", "inkling2"):
         raise ValueError(f"{path.name} declares unsupported GGUF architecture {architecture!r}. "
-                         "Supported targets are LFM3, Qwen3.5/Qwen3.8, Hy4 Flash, and fixed-loop Inkling 2 Mini.")
+                         "Supported targets are LFM3, Qwen3.5/Qwen3.8, Qwen4, Hy4 Flash, and fixed-loop Inkling 2 Mini.")
     for shard in _shards(path)[1:]:
         if shard.is_file():
             names += read_header(shard)[1]
@@ -126,6 +126,17 @@ def inspect(model):
         result["environment"] = dict(QWEN35_ENVIRONMENT)
         if os.getenv("KAILLM_BENCHMARK_GRAPH_DIR"):
             result["environment"].update(KAILLM_QWEN35_FULL_GRAPHS="1", KAILLM_GDN_SINGLE_SLOT="0", KAILLM_GDN_DEFERRED="0")
+    elif architecture == "qwen4exp":
+        layers = int(metadata.get("qwen4exp.nextn_predict_layers", 0) or 0)
+        result["mtp_layers"] = layers if any(".nextn." in name for name in names) else 0
+        result["speculation"] = "mtp" if result["mtp_layers"] else "none"
+        result["itq"] = any(name.startswith("itq.table.") for name in names)
+        result["tokenizer"] = None
+        result["environment"] = dict(QWEN35_ENVIRONMENT)
+        full = os.getenv("KAILLM_QWEN4_FULL_GRAPHS") == "1" or bool(os.getenv("KAILLM_BENCHMARK_GRAPH_DIR"))
+        result["cudagraph_mode"] = "FULL" if full else os.getenv("KAILLM_QWEN4_CUDAGRAPH_MODE", "FULL_DECODE_ONLY")
+        if full:
+            result["environment"]["KAILLM_QWEN4_FULL_GRAPHS"] = "1"
     elif architecture == "hy_v4_flash":
         full = os.getenv("KAILLM_HY4_FULL_GRAPHS") == "1" or bool(os.getenv("KAILLM_BENCHMARK_GRAPH_DIR"))
         result.update(speculation="none", tokenizer=None, eager=not full)

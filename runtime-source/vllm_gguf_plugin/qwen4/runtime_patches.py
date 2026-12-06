@@ -1,0 +1,981 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Runtime hooks for `compatible-vllm`'s `qwen4_exp` model family.
+
+Keeps `vllm-overrides` untouched by applying minimal, idempotent patches at plugin
+registration time:
+1. Intercepts `Qwen4ExpNGramEmbedding.__init__` when `config.qwen4_engram_table` is
+   set, replacing the 40.96 GB BF16 allocation with `Qwen4GGUFHostNGramEmbedding`
+   (0 MiB VRAM host-mmap lookup, UVA-pinned or demand-paged CPU mmap) and loading
+   exact GGUF `ple_*` hash buffers.
+2. Propagates `quant_config` to `embed_tokens` and `lm_head` in `Qwen4ExpModel`,
+   `Qwen4ExpForCausalLM`, `Qwen4ExpMultiTokenPredictor`, and `Qwen4ExpMTP` when
+   `quant_config` is `GGUFConfig` (keeps `IQ4_NL` embed + `Q5_K` lm_head quantized,
+   saving ~1.4 GiB VRAM).
+3. Adds `"indexer.index_qk_proj"` to `Qwen4ExpMTP.packed_modules_mapping["qkv_proj"]`
+   so MTP's fused QSA QKV+indexer linear matches `Qwen4ExpForCausalLM`.
+4. Enables `sm_75` FP16 & TU116 `NO_TC` safety (`HyperConnectionConfig.params_dtype`,
+   FP16 QSA/indexer/cache support, bypassing the false FlashAttention check on sm_75,
+   routing QSA kernels to `qsa_sm75`, and `SparseIndexerTopk` torch fallback if
+   `persistent_topk` is unsupported on `sm_75`).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import sys
+from functools import wraps
+
+import torch
+
+from .engram import Qwen4GGUFHostNGramEmbedding, Qwen4HostEngramTable
+
+try:
+    from vllm.logger import init_logger
+
+    logger = init_logger(__name__)
+except ImportError:
+    logger = logging.getLogger(__name__)
+_INSTALLED = False
+
+
+def _downgrade_cudagraph_mode_for_eager_breaks(vllm_config, reason: str) -> bool:
+    """Switch FULL* cudagraph modes to PIECEWISE (or NONE) when eager breaks are required.
+
+    Demand-paged host-mmap Engram prefetch (`supports_prefetch=True`) and CPU-offloaded
+    MoE experts rely on `@eager_break_during_capture`, which is only active when
+    `CudaGraphManager.use_breakable_cg` is True (i.e. PIECEWISE + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`).
+    Under `FULL` / `FULL_DECODE_ONLY` / `FULL_AND_PIECEWISE`, raw `torch.cuda.graph(...)`
+    capture runs host-sync D2H copies inside capture and fails.
+    """
+    comp = getattr(vllm_config, "compilation_config", None)
+    mode = getattr(comp, "cudagraph_mode", None)
+    if mode is None:
+        return False
+    has_full = (
+        bool(mode.has_full_cudagraphs())
+        if hasattr(mode, "has_full_cudagraphs")
+        else "FULL" in getattr(mode, "name", str(mode)).upper()
+    )
+    if not has_full:
+        return False
+    try:
+        from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+
+        breakable = bool(is_breakable_cudagraph_enabled())
+    except ImportError:
+        breakable = os.environ.get("VLLM_USE_BREAKABLE_CUDAGRAPH", "0") == "1"
+    try:
+        from vllm.config.compilation import CUDAGraphMode
+
+        target = CUDAGraphMode.PIECEWISE if breakable else CUDAGraphMode.NONE
+    except ImportError:
+        target = "PIECEWISE" if breakable else "NONE"
+    prev_name = getattr(mode, "name", str(mode))
+    new_name = getattr(target, "name", str(target))
+    comp.cudagraph_mode = target
+    msg = (
+        f"kaiLLM qwen4: {reason}; switching cudagraph_mode "
+        f"{prev_name} -> {new_name}"
+    )
+    print(msg, file=sys.stderr, flush=True)
+    logger.info("%s", msg)
+    return True
+
+
+def _is_gguf_quant_config(quant_config) -> bool:
+    if quant_config is None:
+        return False
+    get_name = getattr(quant_config, "get_name", None)
+    return callable(get_name) and get_name() == "gguf"
+
+
+def _patch_ngram_embedding() -> None:
+    from vllm.models.qwen4_exp.nvidia import ngram_embedding as mod
+
+    cls = mod.Qwen4ExpNGramEmbedding
+    if getattr(cls, "_kaillm_gguf_patched", False):
+        return
+    orig_init = cls.__init__
+
+    @wraps(orig_init)
+    def __init__(
+        self,
+        config,
+        embedding_dim: int,
+        ple_dense_layer_id: int,
+        max_total_tokens: int,
+        *,
+        data_parallel_rank: int,
+        prefix: str,
+        quant_config=None,
+        params_dtype: torch.dtype | None = None,
+        use_sequence_parallel: bool = False,
+    ) -> None:
+        table = Qwen4HostEngramTable.from_config(config)
+        if table is None:
+            orig_init(
+                self,
+                config,
+                embedding_dim,
+                ple_dense_layer_id,
+                max_total_tokens,
+                data_parallel_rank=data_parallel_rank,
+                prefix=prefix,
+                quant_config=quant_config,
+                params_dtype=params_dtype,
+                use_sequence_parallel=use_sequence_parallel,
+            )
+            return
+
+        torch.nn.Module.__init__(self)
+        self.use_sequence_parallel = use_sequence_parallel
+        self.embedding_dim = int(embedding_dim)
+        self.ngram_size = int(config.ngram_size)
+        self.heads_per_ngram = int(config.heads_per_ngram)
+        self.ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
+        if self.embedding_dim % self.ngram_heads:
+            raise ValueError(
+                f"ple_embed_dim ({self.embedding_dim}) not divisible by ngram_heads ({self.ngram_heads})"
+            )
+        self.head_dim = self.embedding_dim // self.ngram_heads
+        self.eos_token_id = int(config.eos_token_id)
+        self.unigram_vocab_size = int(config.vocab_size)
+        self.split_ngram_parts = int(getattr(config, "split_ngram_parts", 128))
+
+        multipliers = getattr(config, "gguf_ple_layer_multipliers", None)
+        if multipliers is None:
+            multipliers = cls._make_layer_multipliers(
+                ngram_size=self.ngram_size,
+                unigram_vocab_size=self.unigram_vocab_size,
+                seed=int(getattr(config, "seed", 1234)),
+                ple_dense_layer_id=ple_dense_layer_id,
+            )
+        self.register_buffer(
+            "layer_multipliers",
+            torch.tensor(multipliers, dtype=torch.long),
+            persistent=True,
+        )
+
+        sizes = getattr(config, "gguf_ple_head_vocab_sizes", None)
+        offsets = getattr(config, "gguf_ple_head_offsets", None)
+        if sizes is None or offsets is None:
+            sizes, offsets, _ = cls._make_vocab_layout(
+                ngram_vocab_size_base=int(config.ngram_vocab_size_base),
+                ngram_heads=self.ngram_heads,
+                ple_dense_layer_id=ple_dense_layer_id,
+            )
+        self.register_buffer(
+            "ngram_heads_vocab_sizes",
+            torch.tensor(sizes, dtype=torch.long),
+            persistent=True,
+        )
+        self.register_buffer(
+            "ngram_heads_offsets",
+            torch.tensor(offsets, dtype=torch.long),
+            persistent=True,
+        )
+
+        if params_dtype is None:
+            params_dtype = torch.get_default_dtype()
+        self.use_reduce_scatter = False
+        self.ngram_embedding = Qwen4GGUFHostNGramEmbedding(
+            table,
+            num_ngram_heads=self.ngram_heads,
+            max_total_tokens=max_total_tokens,
+            params_dtype=params_dtype,
+        )
+        if self.ngram_embedding.supports_prefetch:
+            self._prefetch_ids = torch.empty(
+                max_total_tokens, self.ngram_heads, dtype=torch.long
+            )
+        logger.info(
+            "Initialized Qwen4 GGUF zero-VRAM host-mmap PLE embedding %s: "
+            "type=%s, rows=%d, dim=%d, uva=%s, prefetch=%s",
+            f"{prefix}.ngram_embedding",
+            table.type,
+            table.rows,
+            table.dim,
+            table.has_uva,
+            self.ngram_embedding.supports_prefetch,
+        )
+
+    cls.__init__ = __init__
+    cls._kaillm_gguf_patched = True
+
+
+def _patch_quant_embed_and_hc_dtype() -> None:
+    from vllm.models.qwen4_exp.nvidia import model as model_mod
+    from vllm.models.qwen4_exp.nvidia import mtp as mtp_mod
+
+    if not getattr(model_mod, "_kaillm_gguf_patched", False):
+        orig_model_init = model_mod.Qwen4ExpModel.__init__
+        orig_causal_init = model_mod.Qwen4ExpForCausalLM.__init__
+        orig_causal_load = model_mod.Qwen4ExpForCausalLM.load_weights
+        orig_layer_init = model_mod.Qwen4ExpDecoderLayer.__init__
+        orig_moe_init = model_mod.Qwen4ExpSparseMoeBlock.__init__
+        orig_hc_cfg = model_mod.HyperConnectionConfig
+
+        @wraps(orig_moe_init)
+        def moe_init(self, vllm_config, prefix="", reduce_results=True):
+            quant_config = vllm_config.quant_config
+            config = vllm_config.model_config.hf_text_config
+            use_itq = False
+            if (
+                _is_gguf_quant_config(quant_config)
+                and getattr(config, "qwen4_has_itq_moe", False)
+                and not prefix.startswith("mtp.")
+            ):
+                itq_layers = getattr(config, "qwen4_itq_moe_layers", None)
+                if itq_layers is None:
+                    use_itq = True
+                else:
+                    m = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", prefix)
+                    use_itq = m is not None and int(m.group(1)) in itq_layers
+            if use_itq:
+                torch.nn.Module.__init__(self)
+                from vllm.model_executor.layers.linear import ReplicatedLinear
+                from vllm.model_executor.models.qwen3_next import GateLinear, Qwen3NextMLP
+                from .moe import Qwen4ITQExperts
+
+                self.tp_size = 1
+                self.ep_size = 1
+                self.n_routed_experts = config.num_experts
+                self.n_logical_experts = config.num_experts
+                self.n_redundant_experts = 0
+                self.n_physical_experts = config.num_experts
+                self.n_local_physical_experts = config.num_experts
+                self.is_sequence_parallel = False
+                self.is_fused_shared_expert_enabled = False
+                self.replicate_shared_expert = True
+                self.enable_eplb = False
+                self.gate = GateLinear(
+                    config.hidden_size, config.num_experts, prefix=f"{prefix}.gate"
+                )
+                self.shared_expert_gate = ReplicatedLinear(
+                    config.hidden_size,
+                    1,
+                    bias=False,
+                    quant_config=None,
+                    prefix=f"{prefix}.shared_expert_gate",
+                )
+                self.shared_expert = Qwen3NextMLP(
+                    hidden_size=config.hidden_size,
+                    intermediate_size=config.shared_expert_intermediate_size,
+                    hidden_act=config.hidden_act,
+                    quant_config=quant_config,
+                    reduce_results=False,
+                    expert_gate=self.shared_expert_gate,
+                    is_sequence_parallel=False,
+                    disable_tp=True,
+                    prefix=f"{prefix}.shared_expert",
+                )
+                self.experts = Qwen4ITQExperts(
+                    num_experts=config.num_experts,
+                    top_k=config.num_experts_per_tok,
+                    hidden_size=config.hidden_size,
+                    intermediate_size=config.moe_intermediate_size,
+                    renormalize=getattr(config, "norm_topk_prob", True),
+                    gate=self.gate,
+                    prefix=f"{prefix}.experts",
+                )
+                self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
+                return
+            return orig_moe_init(self, vllm_config=vllm_config, prefix=prefix, reduce_results=reduce_results)
+
+        @wraps(orig_causal_load)
+        def causal_load_weights(self, weights):
+            loaded = orig_causal_load(self, weights)
+            text_cfg = (
+                self.config.get_text_config()
+                if hasattr(self.config, "get_text_config")
+                else self.config
+            )
+            if _is_gguf_quant_config(getattr(self, "quant_config", None)) and (
+                getattr(text_cfg, "qwen4_has_itq_moe", False)
+                or getattr(text_cfg, "qwen4_has_comp", False)
+            ):
+                from .moe import load_qwen4_itq_and_comp
+
+                first_param = next(self.parameters(), None)
+                device = first_param.device if first_param is not None else torch.device("cpu")
+                n_itq, n_comp = load_qwen4_itq_and_comp(self, device)
+                logger.info(
+                    "Loaded Qwen4 GGUF/kaiPTQ extensions: itq_stages=%d, compensators=%d",
+                    n_itq,
+                    n_comp,
+                )
+            if any(getattr(p, "_kaillm_cpu_offload", False) for p in self.parameters()):
+                _downgrade_cudagraph_mode_for_eager_breaks(
+                    getattr(self, "_kaillm_vllm_config", None),
+                    "CPU-offloaded MoE experts active",
+                )
+            return loaded
+
+        @wraps(orig_layer_init)
+        def layer_init(self, vllm_config, layer_type, prefix=""):
+            dtype = vllm_config.model_config.dtype
+            if dtype != torch.bfloat16:
+                def _hc_cfg(*a, **kw):
+                    kw["params_dtype"] = dtype
+                    return orig_hc_cfg(*a, **kw)
+                prev = model_mod.HyperConnectionConfig
+                model_mod.HyperConnectionConfig = _hc_cfg
+                try:
+                    return orig_layer_init(self, vllm_config, layer_type, prefix=prefix)
+                finally:
+                    model_mod.HyperConnectionConfig = prev
+            return orig_layer_init(self, vllm_config, layer_type, prefix=prefix)
+
+        @wraps(orig_model_init)
+        def model_init(self, *, vllm_config, prefix=""):
+            quant_config = vllm_config.quant_config
+            dtype = vllm_config.model_config.dtype
+            orig_vpe = model_mod.VocabParallelEmbedding
+            prev_hc = model_mod.HyperConnectionConfig
+            if _is_gguf_quant_config(quant_config):
+                def _gguf_vpe(*a, **kw):
+                    kw.setdefault("quant_config", quant_config)
+                    kw.setdefault("prefix", model_mod.maybe_prefix(prefix, "embed_tokens"))
+                    return orig_vpe(*a, **kw)
+                model_mod.VocabParallelEmbedding = _gguf_vpe
+            if dtype != torch.bfloat16:
+                def _hc_cfg(*a, **kw):
+                    kw["params_dtype"] = dtype
+                    return orig_hc_cfg(*a, **kw)
+                model_mod.HyperConnectionConfig = _hc_cfg
+            try:
+                result = orig_model_init(self, vllm_config=vllm_config, prefix=prefix)
+            finally:
+                model_mod.VocabParallelEmbedding = orig_vpe
+                model_mod.HyperConnectionConfig = prev_hc
+            self._kaillm_vllm_config = vllm_config
+            if any(
+                isinstance(m, Qwen4GGUFHostNGramEmbedding) and m.supports_prefetch
+                for m in self.modules()
+            ):
+                _downgrade_cudagraph_mode_for_eager_breaks(
+                    vllm_config,
+                    "demand-paged host-mmap Engram active (UVA unavailable/disabled)",
+                )
+            return result
+
+        @wraps(orig_causal_init)
+        def causal_init(self, *, vllm_config, prefix=""):
+            quant_config = vllm_config.quant_config
+            orig_lm = model_mod.ParallelLMHead
+            if _is_gguf_quant_config(quant_config):
+                def _gguf_lm(*a, **kw):
+                    kw.setdefault("quant_config", quant_config)
+                    return orig_lm(*a, **kw)
+                model_mod.ParallelLMHead = _gguf_lm
+            try:
+                result = orig_causal_init(self, vllm_config=vllm_config, prefix=prefix)
+            finally:
+                model_mod.ParallelLMHead = orig_lm
+            self._kaillm_vllm_config = vllm_config
+            return result
+
+        model_mod.Qwen4ExpSparseMoeBlock.__init__ = moe_init
+        model_mod.Qwen4ExpDecoderLayer.__init__ = layer_init
+        model_mod.Qwen4ExpModel.__init__ = model_init
+        model_mod.Qwen4ExpForCausalLM.__init__ = causal_init
+        model_mod.Qwen4ExpForCausalLM.load_weights = causal_load_weights
+        model_mod._kaillm_gguf_patched = True
+
+    if not getattr(mtp_mod, "_kaillm_gguf_patched", False):
+        # Ensure MTP's fused QSA QKV+indexer linear matches Qwen4ExpForCausalLM.
+        if "indexer.index_qk_proj" not in mtp_mod.Qwen4ExpMTP.packed_modules_mapping.get("qkv_proj", []):
+            mtp_mod.Qwen4ExpMTP.packed_modules_mapping = {
+                **mtp_mod.Qwen4ExpMTP.packed_modules_mapping,
+                "qkv_proj": ["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"],
+            }
+
+        orig_pred_init = mtp_mod.Qwen4ExpMultiTokenPredictor.__init__
+        orig_mtp_init = mtp_mod.Qwen4ExpMTP.__init__
+        orig_mtp_hc = mtp_mod.HyperConnectionConfig
+
+        @wraps(orig_pred_init)
+        def pred_init(self, *, vllm_config, prefix=""):
+            dtype = vllm_config.model_config.dtype
+            quant_config = vllm_config.quant_config
+            prev_hc = mtp_mod.HyperConnectionConfig
+            orig_make_draft = mtp_mod._make_draft_vllm_config
+            # Keep `self.embed_tokens` unquantized (vLLM replaces it with target's
+            # `embed_tokens` right after loading, matching `Qwen3_5MTP`), but ensure
+            # `_make_draft_vllm_config` preserves the configured GGUF/YAQA quant_config
+            # (`yaqa_sources`, `unquantized_modules`, `compact_gguf`) and records
+            # `_qwen4_mtp_layer_offset` for `mtp.layers.<num_layers+idx>` prefix lookup.
+            if _is_gguf_quant_config(quant_config):
+                def _gguf_make_draft(vcfg, mtp_start_layer_idx):
+                    draft_vcfg = orig_make_draft(vcfg, mtp_start_layer_idx)
+                    mtp_mod.configure_quant_config(quant_config, mtp_mod.Qwen4ExpMTP)
+                    quant_config._qwen4_mtp_layer_offset = int(mtp_start_layer_idx)
+                    draft_vcfg.quant_config = quant_config
+                    return draft_vcfg
+                mtp_mod._make_draft_vllm_config = _gguf_make_draft
+            if dtype != torch.bfloat16:
+                def _hc_cfg(*a, **kw):
+                    kw["params_dtype"] = dtype
+                    return orig_mtp_hc(*a, **kw)
+                mtp_mod.HyperConnectionConfig = _hc_cfg
+            try:
+                return orig_pred_init(self, vllm_config=vllm_config, prefix=prefix)
+            finally:
+                mtp_mod._make_draft_vllm_config = orig_make_draft
+                mtp_mod.HyperConnectionConfig = prev_hc
+
+        @wraps(orig_mtp_init)
+        def mtp_init(self, *, vllm_config, prefix=""):
+            quant_config = vllm_config.quant_config
+            orig_lm = mtp_mod.ParallelLMHead
+            if _is_gguf_quant_config(quant_config):
+                def _gguf_lm(*a, **kw):
+                    kw.setdefault("quant_config", quant_config)
+                    return orig_lm(*a, **kw)
+                mtp_mod.ParallelLMHead = _gguf_lm
+            try:
+                return orig_mtp_init(self, vllm_config=vllm_config, prefix=prefix)
+            finally:
+                mtp_mod.ParallelLMHead = orig_lm
+
+        mtp_mod.Qwen4ExpMultiTokenPredictor.__init__ = pred_init
+        mtp_mod.Qwen4ExpMTP.__init__ = mtp_init
+        mtp_mod._kaillm_gguf_patched = True
+
+
+def _bind_qsa_decode_args(
+    q,
+    k_cache,
+    page_table,
+    visible_blocks,
+    token_topk,
+    compress_ratio,
+    decode_query_len,
+    block_indices,
+):
+    return (
+        q,
+        k_cache,
+        page_table,
+        visible_blocks,
+        token_topk,
+        compress_ratio,
+        decode_query_len,
+        block_indices,
+    )
+
+
+def _bind_qsa_prefill_args(
+    q,
+    k_cache,
+    page_table,
+    query_start_loc,
+    visible_blocks,
+    token_topk,
+    compress_ratio,
+    max_query_len,
+    block_indices,
+    max_seq_len,
+):
+    return (
+        q,
+        k_cache,
+        page_table,
+        query_start_loc,
+        visible_blocks,
+        token_topk,
+        compress_ratio,
+        max_query_len,
+        block_indices,
+        max_seq_len,
+    )
+
+
+def _patch_qsa_sm75() -> None:
+    """Allow FP16 & TU116 NO_TC execution in QSA attention, indexer, and caches."""
+    from vllm.models.qwen4_exp.common import qsa_cache as cache_mod
+    from vllm.models.qwen4_exp.nvidia import indexer_qsa as idx_mod
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_mod
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as idx_ops
+
+    if getattr(qsa_mod, "_kaillm_sm75_patched", False):
+        return
+
+    # 1. Backend supported dtypes: allow float16 alongside bfloat16 (exact FP16 KV on sm_75!).
+    if torch.float16 not in qsa_mod.Qwen4ExpQSAFlashAttentionBackend.supported_dtypes:
+        qsa_mod.Qwen4ExpQSAFlashAttentionBackend.supported_dtypes = [
+            *qsa_mod.Qwen4ExpQSAFlashAttentionBackend.supported_dtypes,
+            torch.float16,
+        ]
+    if "float16" not in qsa_mod.Qwen4ExpQSAFlashAttentionBackend.supported_kv_cache_dtypes:
+        qsa_mod.Qwen4ExpQSAFlashAttentionBackend.supported_kv_cache_dtypes = [
+            *qsa_mod.Qwen4ExpQSAFlashAttentionBackend.supported_kv_cache_dtypes,
+            "float16",
+        ]
+    if torch.float16 not in cache_mod.QSAStateBackend.supported_dtypes:
+        cache_mod.QSAStateBackend.supported_dtypes = [
+            *cache_mod.QSAStateBackend.supported_dtypes,
+            torch.float16,
+        ]
+    if "float16" not in cache_mod.QSAStateBackend.supported_kv_cache_dtypes:
+        cache_mod.QSAStateBackend.supported_kv_cache_dtypes = [
+            *cache_mod.QSAStateBackend.supported_kv_cache_dtypes,
+            "float16",
+        ]
+
+    # 2. Qwen4ExpQSAFlashAttentionImpl & Builder: bypass false FlashAttention checks on sm_75 & allow FP16.
+    impl_cls = qsa_mod.Qwen4ExpQSAFlashAttentionImpl
+    orig_impl_init = impl_cls.__init__
+    builder_cls = qsa_mod.Qwen4ExpQSAMetadataBuilder
+    orig_builder_init = builder_cls.__init__
+
+    def _run_with_fa_bypass(fn, *args, **kwargs):
+        from vllm.v1.attention.backends import flash_attn as fa_mod
+
+        orig_fa_check = qsa_mod.is_flash_attn_varlen_func_available
+        orig_fa_ver = getattr(fa_mod, "get_flash_attn_version", None)
+        orig_fa_avail = getattr(fa_mod, "is_flash_attn_varlen_func_available", None)
+        is_sm75 = torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 0)
+        # QSA never calls FlashAttention (it uses Triton QSA kernels); sm_75 lacks FA2.
+        qsa_mod.is_flash_attn_varlen_func_available = lambda: True
+        if is_sm75:
+            if orig_fa_ver is not None:
+                fa_mod.get_flash_attn_version = lambda *a, **kw: 2
+            if orig_fa_avail is not None:
+                fa_mod.is_flash_attn_varlen_func_available = lambda: True
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            qsa_mod.is_flash_attn_varlen_func_available = orig_fa_check
+            if is_sm75:
+                if orig_fa_ver is not None:
+                    fa_mod.get_flash_attn_version = orig_fa_ver
+                if orig_fa_avail is not None:
+                    fa_mod.is_flash_attn_varlen_func_available = orig_fa_avail
+
+    @wraps(orig_builder_init)
+    def builder_init(self, *args, **kwargs):
+        return _run_with_fa_bypass(orig_builder_init, self, *args, **kwargs)
+
+    builder_cls.__init__ = builder_init
+
+    @wraps(orig_impl_init)
+    def impl_init(self, *args, **kwargs):
+        # Temporarily map "float16" -> "auto" past the upstream kv_cache_dtype guard if needed.
+        if len(args) >= 7 and args[6] in ("float16", "half"):
+            args = (*args[:6], "auto", *args[7:])
+        elif kwargs.get("kv_cache_dtype") in ("float16", "half"):
+            kwargs["kv_cache_dtype"] = "auto"
+        return _run_with_fa_bypass(orig_impl_init, self, *args, **kwargs)
+
+    impl_cls.__init__ = impl_init
+
+    orig_forward_qsa = impl_cls.forward_qsa
+
+    @wraps(orig_forward_qsa)
+    def forward_qsa(
+        self,
+        layer,
+        query,
+        key,
+        value,
+        kv_cache,
+        attn_metadata,
+        output,
+        token_to_req,
+        use_prefill_config,
+        output_gate,
+        output_scale=None,
+        output_block_scale=None,
+    ):
+        use_sm75 = query.dtype == torch.float16 or (
+            query.is_cuda and torch.cuda.get_device_capability(query.device) < (8, 0)
+        )
+        if not use_sm75:
+            return orig_forward_qsa(
+                self,
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                token_to_req,
+                use_prefill_config,
+                output_gate,
+                output_scale=output_scale,
+                output_block_scale=output_block_scale,
+            )
+        from .qsa_sm75 import qsa_sparse_paged_attention_sm75
+
+        num_tokens = attn_metadata.num_actual_tokens
+        output.zero_()
+        if num_tokens == 0:
+            return output
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        qsa_sparse_paged_attention_sm75(
+            query[:num_tokens],
+            key_cache,
+            value_cache,
+            layer.topk_indices_buffer[:num_tokens],
+            attn_metadata.block_table,
+            token_to_req[:num_tokens],
+            use_prefill_config,
+            output[:num_tokens],
+            output_gate=output_gate[:num_tokens],
+        )
+        return output
+
+    impl_cls.forward_qsa = forward_qsa
+
+    # 3. Qwen4ExpQSAAttention & QSAIndexer: allow FP16 model_config.dtype & disable BF16-only fused prepare.
+    orig_qsa_init = qsa_mod.Qwen4ExpQSAAttention.__init__
+    orig_idx_init = idx_mod.QSAIndexer.__init__
+
+    @wraps(orig_idx_init)
+    def idx_init(self, *, vllm_config, config, layer_id, rotary_emb, quant_config=None, prefix=""):
+        orig_dtype = vllm_config.model_config.dtype
+        if orig_dtype == torch.float16:
+            vllm_config.model_config.dtype = torch.bfloat16
+            try:
+                orig_idx_init(
+                    self,
+                    vllm_config=vllm_config,
+                    config=config,
+                    layer_id=layer_id,
+                    rotary_emb=rotary_emb,
+                    quant_config=quant_config,
+                    prefix=prefix,
+                )
+            finally:
+                vllm_config.model_config.dtype = orig_dtype
+            self.use_fused_pre_indexer = False
+            self.indexer_dtype = torch.float16
+            # Ensure QSA key caches use FP16 (not BF16) on sm_75.
+            for cache_name in ("raw_key_cache", "compressed_key_cache"):
+                cache = getattr(self, cache_name, None)
+                if cache is not None and hasattr(cache, "dtype"):
+                    cache.dtype = torch.float16
+            return
+        orig_idx_init(
+            self,
+            vllm_config=vllm_config,
+            config=config,
+            layer_id=layer_id,
+            rotary_emb=rotary_emb,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+
+    @wraps(orig_qsa_init)
+    def qsa_init(self, *, vllm_config, config, layer_id, quant_config=None, reduce_results=True, prefix=""):
+        # When fuse_indexer_projection=True (lora_config is None), Qwen4ExpQSAAttention
+        # builds throw-away 3-shard QKVParallelLinear & QSAIndexer.index_qk_proj before
+        # immediately replacing both with the 4-shard Qwen4ExpQSAQKVIndexerLinear.
+        # Skip eager YAQA/compact materialization on those throw-away modules so only the
+        # final 4-shard Qwen4ExpQSAQKVIndexerLinear consumes the packed qkv_proj shards.
+        skip_temp = vllm_config.lora_config is None and _is_gguf_quant_config(quant_config)
+        orig_qkv_cls = qsa_mod.QKVParallelLinear
+        orig_idx_cls = qsa_mod.QSAIndexer
+
+        def _make_temp_wrapper(cls):
+            def _wrapped(*a, **kw):
+                quant_config._qwen4_skip_yaqa_temp = True
+                try:
+                    return cls(*a, **kw)
+                finally:
+                    quant_config._qwen4_skip_yaqa_temp = False
+            return _wrapped
+
+        orig_dtype = vllm_config.model_config.dtype
+        if skip_temp:
+            qsa_mod.QKVParallelLinear = _make_temp_wrapper(orig_qkv_cls)
+            qsa_mod.QSAIndexer = _make_temp_wrapper(orig_idx_cls)
+        try:
+            if orig_dtype == torch.float16:
+                vllm_config.model_config.dtype = torch.bfloat16
+                try:
+                    orig_qsa_init(
+                        self,
+                        vllm_config=vllm_config,
+                        config=config,
+                        layer_id=layer_id,
+                        quant_config=quant_config,
+                        reduce_results=reduce_results,
+                        prefix=prefix,
+                    )
+                finally:
+                    vllm_config.model_config.dtype = orig_dtype
+                self.kv_cache_torch_dtype = torch.float16
+                self.use_fused_qsa_prepare = False
+                # orig_qsa_init called QSAIndexer while model_config.dtype was temporarily
+                # bfloat16, so enforce FP16 on the indexer and both QSA side caches here too!
+                idx = getattr(self, "indexer", None)
+                if idx is not None:
+                    idx.use_fused_pre_indexer = False
+                    idx.indexer_dtype = torch.float16
+                    for cache_name in ("raw_key_cache", "compressed_key_cache"):
+                        cache = getattr(idx, cache_name, None)
+                        if cache is not None and hasattr(cache, "dtype"):
+                            cache.dtype = torch.float16
+                return
+            orig_qsa_init(
+                self,
+                vllm_config=vllm_config,
+                config=config,
+                layer_id=layer_id,
+                quant_config=quant_config,
+                reduce_results=reduce_results,
+                prefix=prefix,
+            )
+        finally:
+            if skip_temp:
+                qsa_mod.QKVParallelLinear = orig_qkv_cls
+                qsa_mod.QSAIndexer = orig_idx_cls
+
+    idx_mod.QSAIndexer.__init__ = idx_init
+    qsa_mod.Qwen4ExpQSAAttention.__init__ = qsa_init
+
+    # 3b. QSAIndexer.forward: on sm < 80 / FP16 unfused path, provide pure-PyTorch FP32
+    # `gemma_rmsnorm` fallback so `from flashinfer.norm import gemma_rmsnorm` never fails on Turing.
+    orig_idx_forward = idx_mod.QSAIndexer.forward
+
+    def _gemma_rmsnorm_torch(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        xf = x.float()
+        rrms = torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
+        return (xf * rrms * (1.0 + weight.float())).to(x.dtype)
+
+    @wraps(orig_idx_forward)
+    def idx_forward_safe(self, *args, **kwargs):
+        proj = args[0] if args else kwargs.get("projected_qk")
+        need_fallback = (
+            proj is not None
+            and (
+                proj.dtype == torch.float16
+                or (proj.is_cuda and torch.cuda.get_device_capability(proj.device) < (8, 0))
+            )
+        )
+        if not need_fallback:
+            return orig_idx_forward(self, *args, **kwargs)
+        import sys
+        import types
+
+        orig_fi = sys.modules.get("flashinfer")
+        orig_fi_norm = sys.modules.get("flashinfer.norm")
+        orig_fn = getattr(orig_fi_norm, "gemma_rmsnorm", None) if orig_fi_norm is not None else None
+        if orig_fi_norm is not None:
+            orig_fi_norm.gemma_rmsnorm = _gemma_rmsnorm_torch
+        else:
+            stub_norm = types.ModuleType("flashinfer.norm")
+            stub_norm.gemma_rmsnorm = _gemma_rmsnorm_torch
+            if orig_fi is None:
+                stub_fi = types.ModuleType("flashinfer")
+                stub_fi.norm = stub_norm
+                sys.modules["flashinfer"] = stub_fi
+            sys.modules["flashinfer.norm"] = stub_norm
+        try:
+            return orig_idx_forward(self, *args, **kwargs)
+        finally:
+            if orig_fi_norm is not None:
+                if orig_fn is not None:
+                    orig_fi_norm.gemma_rmsnorm = orig_fn
+            else:
+                sys.modules.pop("flashinfer.norm", None)
+                if orig_fi is None:
+                    sys.modules.pop("flashinfer", None)
+
+    idx_mod.QSAIndexer.forward = idx_forward_safe
+
+    # 4. Route QSA indexer scoring & warmup to sm75-safe path on sm < 80 / FP16.
+    orig_select_decode = idx_ops.qsa_select_paged_decode
+    orig_select_prefill = idx_ops.qsa_select_paged_prefill
+    orig_warmup_qsa = qsa_ops.warmup_qsa_sparse_paged_attention
+    orig_warmup_idx = idx_ops.warmup_qsa_mqa_paged_decode
+
+    @wraps(orig_warmup_qsa)
+    def warmup_qsa_safe(*args, **kwargs):
+        if torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 0):
+            return
+        return orig_warmup_qsa(*args, **kwargs)
+
+    @wraps(orig_warmup_idx)
+    def warmup_idx_safe(*args, **kwargs):
+        if torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 0):
+            return
+        return orig_warmup_idx(*args, **kwargs)
+
+    @wraps(orig_select_decode)
+    def select_decode_safe(*args, **kwargs):
+        q = args[0] if args else kwargs["q"]
+        if q.dtype != torch.float16 and (not q.is_cuda or torch.cuda.get_device_capability(q.device) >= (8, 0)):
+            return orig_select_decode(*args, **kwargs)
+        (
+            q,
+            k_cache,
+            page_table,
+            visible_blocks,
+            token_topk,
+            compress_ratio,
+            decode_query_len,
+            block_indices,
+        ) = _bind_qsa_decode_args(*args, **kwargs)
+        from .qsa_sm75 import qsa_mqa_logits_sm75
+
+        num_rows = q.shape[0]
+        if num_rows == 0:
+            return
+        block_topk = token_topk // compress_ratio
+        columns = page_table.shape[1] * k_cache.shape[1]
+        max_cols = max(columns, 1)
+        logits = torch.full((num_rows, max_cols), float("-inf"), dtype=torch.float32, device=q.device)
+        num_requests = num_rows // decode_query_len
+        token_to_req = (
+            torch.arange(num_requests, dtype=torch.int32, device=q.device)
+            .repeat_interleave(decode_query_len)
+        )
+        qsa_mqa_logits_sm75(q, k_cache, page_table, token_to_req, visible_blocks, logits)
+        k_eff = min(block_topk, max_cols)
+        block_ids = torch.topk(logits, k_eff, dim=-1).indices.to(torch.int32)
+        in_range = torch.arange(k_eff, device=q.device).unsqueeze(0) < visible_blocks[:num_rows].unsqueeze(1)
+        block_ids = torch.where(in_range, block_ids, -1)
+        block_indices[:, :k_eff].copy_(block_ids)
+        if k_eff < block_topk:
+            block_indices[:, k_eff:].fill_(-1)
+
+    @wraps(orig_select_prefill)
+    def select_prefill_safe(*args, **kwargs):
+        q = args[0] if args else kwargs["q"]
+        if q.dtype != torch.float16 and (not q.is_cuda or torch.cuda.get_device_capability(q.device) >= (8, 0)):
+            return orig_select_prefill(*args, **kwargs)
+        (
+            q,
+            k_cache,
+            page_table,
+            query_start_loc,
+            visible_blocks,
+            token_topk,
+            compress_ratio,
+            max_query_len,
+            block_indices,
+            max_seq_len,
+        ) = _bind_qsa_prefill_args(*args, **kwargs)
+        del max_query_len
+        from .qsa_sm75 import qsa_mqa_logits_sm75
+
+        num_rows = q.shape[0]
+        if num_rows == 0:
+            return
+        block_topk = token_topk // compress_ratio
+        columns = page_table.shape[1] * k_cache.shape[1]
+        seq_blocks = (int(max_seq_len) + compress_ratio - 1) // compress_ratio
+        max_cols = min(max(seq_blocks, 1), max(columns, 1))
+        logits = torch.full((num_rows, max_cols), float("-inf"), dtype=torch.float32, device=q.device)
+        rel_starts = query_start_loc - query_start_loc[0]
+        row_idx = torch.arange(num_rows, device=q.device, dtype=rel_starts.dtype)
+        token_to_req = torch.searchsorted(rel_starts[1:], row_idx, right=True).clamp_(
+            0, max(page_table.shape[0] - 1, 0)
+        ).to(torch.int32)
+        qsa_mqa_logits_sm75(q, k_cache, page_table, token_to_req, visible_blocks[:num_rows], logits)
+        k_eff = min(block_topk, max_cols)
+        block_ids = torch.topk(logits, k_eff, dim=-1).indices.to(torch.int32)
+        in_range = torch.arange(k_eff, device=q.device).unsqueeze(0) < visible_blocks[:num_rows].unsqueeze(1)
+        block_ids = torch.where(in_range, block_ids, -1)
+        block_indices[:, :k_eff].copy_(block_ids)
+        if k_eff < block_topk:
+            block_indices[:, k_eff:].fill_(-1)
+
+    qsa_ops.warmup_qsa_sparse_paged_attention = warmup_qsa_safe
+    idx_ops.warmup_qsa_mqa_paged_decode = warmup_idx_safe
+    idx_ops.qsa_select_paged_decode = select_decode_safe
+    idx_ops.qsa_select_paged_prefill = select_prefill_safe
+    qsa_mod._kaillm_sm75_patched = True
+
+
+def _patch_gdn_sm75() -> None:
+    """Route GDN chunk prefill on sm < 80 to pure-PyTorch FP32 cuBLAS (zero Triton tl.dot/mma.sync)."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() >= (8, 0):
+        return
+    try:
+        from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
+    except ImportError:
+        return
+    if not getattr(gdn, "_kaillm_sm75_gdn_patched", False):
+        orig_chunk = getattr(gdn, "fla_chunk_gated_delta_rule", None)
+        if orig_chunk is not None:
+            @wraps(orig_chunk)
+            def chunk_sm75(*args, **kwargs):
+                q = args[0] if args else kwargs.get("q")
+                if q is not None and q.is_cuda and torch.cuda.get_device_capability(q.device) < (8, 0):
+                    from .qsa_sm75 import chunk_gated_delta_rule_sm75
+
+                    return chunk_gated_delta_rule_sm75(*args, **kwargs)
+                return orig_chunk(*args, **kwargs)
+
+            gdn.fla_chunk_gated_delta_rule = chunk_sm75
+            try:
+                from vllm.third_party.flash_linear_attention.ops import chunk as fla_chunk_mod
+
+                if getattr(fla_chunk_mod, "chunk_gated_delta_rule", None) is orig_chunk:
+                    fla_chunk_mod.chunk_gated_delta_rule = chunk_sm75
+            except ImportError:
+                pass
+            # Also intercept ChunkGatedDeltaRule.forward_native / forward_cuda if present.
+            chunk_op_cls = getattr(gdn, "ChunkGatedDeltaRule", None)
+            if chunk_op_cls is not None:
+                for meth_name in ("forward_native", "forward_cuda"):
+                    orig_m = getattr(chunk_op_cls, meth_name, None)
+                    if callable(orig_m):
+                        def _make_sm75_meth(fn):
+                            @wraps(fn)
+                            def _wrapped(self_op, *a, **kw):
+                                q = a[0] if a else kw.get("q")
+                                if q is not None and q.is_cuda and torch.cuda.get_device_capability(q.device) < (8, 0):
+                                    from .qsa_sm75 import chunk_gated_delta_rule_sm75
+
+                                    return chunk_gated_delta_rule_sm75(*a, **kw)
+                                return fn(self_op, *a, **kw)
+                            return _wrapped
+                        setattr(chunk_op_cls, meth_name, _make_sm75_meth(orig_m))
+        gdn._kaillm_sm75_gdn_patched = True
+
+    # Skip FLA Triton GDN warmup on sm < 80 so TU116 NO_TC never launches tl.dot kernels at boot.
+    try:
+        from vllm.model_executor.warmup import qwen_triton_warmup as qtw
+
+        if not getattr(qtw, "_kaillm_sm75_patched", False):
+            for attr in dir(qtw):
+                if attr.startswith("warmup_") and callable(getattr(qtw, attr)):
+                    orig_w = getattr(qtw, attr)
+
+                    def _make_noop(fn):
+                        @wraps(fn)
+                        def _wrapped(*a, **kw):
+                            if torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 0):
+                                return
+                            return fn(*a, **kw)
+                        return _wrapped
+
+                    setattr(qtw, attr, _make_noop(orig_w))
+            qtw._kaillm_sm75_patched = True
+    except ImportError:
+        pass
+
+
+def install() -> None:
+    """Install all Qwen4-Exp GGUF runtime hooks (idempotent)."""
+    global _INSTALLED
+    if _INSTALLED:
+        return
+    try:
+        _patch_ngram_embedding()
+        _patch_quant_embed_and_hc_dtype()
+        _patch_qsa_sm75()
+        _patch_gdn_sm75()
+    except ImportError:
+        # Older vLLM builds without vllm.models.qwen4_exp (e.g. CPU unit-test env).
+        return
+    _INSTALLED = True

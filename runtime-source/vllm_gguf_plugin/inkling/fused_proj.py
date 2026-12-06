@@ -25,6 +25,10 @@ class FusedBF16Linear(nn.Module):
         self.register_buffer("weight", weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (x.is_cuda and self.weight.dtype == torch.float16
+                and (x.numel() // max(x.shape[-1], 1)) >= 16
+                and not blackwell.has_tensor_cores(x.device)):
+            return torch.nn.functional.linear(x.float(), self.weight.float()).to(torch.float16)
         xin = x if x.dtype == self.weight.dtype else x.to(self.weight.dtype)
         return torch.nn.functional.linear(xin, self.weight)
 
@@ -40,25 +44,25 @@ class _T2HummingLinearMethod:
 
 
 def _extract_bf16_weight(mod) -> tuple[torch.Tensor | None, str]:
-    """Return (bf16_weight, kind) where kind in ('weight', 'qweight') if mod is a single-shard CUDA BF16 linear."""
+    """Return (weight, kind) where kind in ('weight', 'qweight') if mod is a single-shard CUDA BF16/FP16 linear."""
     if hasattr(mod, "weight") and isinstance(mod.weight, torch.Tensor):
         w = mod.weight
-        if w.ndim == 2 and w.is_cuda and w.dtype == torch.bfloat16:
+        if w.ndim == 2 and w.is_cuda and w.dtype in (torch.bfloat16, torch.float16):
             return w, "weight"
     qm = getattr(mod, "quant_method", None)
     if (qm is not None and hasattr(qm, "_materialize_gguf_parameters")
             and hasattr(mod, "qweight") and hasattr(mod, "qweight_type")):
         qm._materialize_gguf_parameters(mod)
         qw = mod.qweight
-        if (qw.ndim == 2 and qw.is_cuda and qw.dtype == torch.bfloat16
+        if (qw.ndim == 2 and qw.is_cuda and qw.dtype in (torch.bfloat16, torch.float16)
                 and len(getattr(qw, "shard_id", ())) <= 1
-                and int(mod.qweight_type.weight_type) == 30):
+                and int(mod.qweight_type.weight_type) in (1, 30)):
             return qw, "qweight"
     return None, ""
 
 
 def fuse_inkling_projections(model, device: torch.device) -> int:
-    """Fuse compatible same-input Humming and BF16 attention projections across all Inkling layers."""
+    """Fuse compatible same-input Humming and BF16/FP16 attention projections across all Inkling layers."""
     if (
         os.environ.get("KAILLM_INKLING_FUSED_PROJ", "1") == "0"
         or device.type != "cuda"
@@ -73,12 +77,18 @@ def fuse_inkling_projections(model, device: torch.device) -> int:
         repack_gguf_for_humming,
     )
 
-    if not humming_available() or torch.cuda.get_device_capability(device) < (8, 0):
+    use_humming = (
+        humming_available()
+        and torch.cuda.get_device_capability(device) >= (7, 5)
+        and blackwell.has_tensor_cores(device)
+        and (not blackwell.is_turing(device) or os.environ.get("KAILLM_TURING_HUMMING", "0") == "1")
+    )
+    if not use_humming and torch.cuda.get_device_capability(device) < (7, 5):
         return 0
 
     tmb_level = blackwell.trust_me_bro_level()
-    t2_quant_bf16 = tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_DENSE", "1") != "0"
-    t2_quant_lmhead = tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_LMHEAD", "1") != "0"
+    t2_quant_bf16 = use_humming and tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_DENSE", "1") != "0"
+    t2_quant_lmhead = use_humming and tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_LMHEAD", "1") != "0"
     t2_lmhead_bits = int(os.environ.get("KAILLM_T2_BF16_LMHEAD_BITS", "4" if tmb_level >= 2 else "5"))
 
     total_fused = 0
@@ -116,6 +126,8 @@ def fuse_inkling_projections(model, device: torch.device) -> int:
                 if w_bf16 is not None:
                     bf16_items.append((nm, mod, w_bf16, kind))
                     continue
+                if not use_humming:
+                    continue
                 qm = getattr(mod, "quant_method", None)
                 if qm is None or not hasattr(qm, "_materialize_gguf_parameters"):
                     continue
@@ -140,9 +152,14 @@ def fuse_inkling_projections(model, device: torch.device) -> int:
             for key, items in buckets.items():
                 if len(items) < 2:
                     continue
-                fused_lin = prepare_fused_gguf_humming(
-                    [p for _, _, p, _, _ in items], items[0][3], dtype, device, a_quant=items[0][4]
-                )
+                try:
+                    fused_lin = prepare_fused_gguf_humming(
+                        [p for _, _, p, _, _ in items], items[0][3], dtype, device, a_quant=items[0][4]
+                    )
+                except ValueError:
+                    if dtype == torch.float16:
+                        continue
+                    raise
                 mod_idx = len(fused_mods)
                 fused_mods.append(fused_lin)
                 slices = []
@@ -162,7 +179,7 @@ def fuse_inkling_projections(model, device: torch.device) -> int:
                 total_fused += len(items)
 
             if len(bf16_items) >= 2:
-                w_cat = torch.cat([w.detach() for _, _, w, _ in bf16_items], dim=0).contiguous()
+                w_cat = torch.cat([w.detach().to(dtype) for _, _, w, _ in bf16_items], dim=0).contiguous()
                 slices = []
                 off = 0
                 for nm, mod, w, kind in bf16_items:

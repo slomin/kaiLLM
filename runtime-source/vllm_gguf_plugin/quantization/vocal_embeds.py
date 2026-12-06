@@ -34,7 +34,8 @@ def _apply_gguf_embedding(
     dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     if qweight_type in UNQUANTIZED_TYPES:
-        return torch.embedding(qweight, x)
+        out = torch.embedding(qweight, x)
+        return out if (dtype is None or out.dtype == dtype) else out.to(dtype)
     from ..inkling.ggml_types import NEW_TYPES
     if qweight_type in DEQUANT_TYPES or qweight_type in NEW_TYPES:
         block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
@@ -157,9 +158,11 @@ class GGUFEmbeddingMethod(GGUFLinearMethod):
         return super().apply(layer, x, bias)
 
     def _prepare_humming_weights(self, layer: torch.nn.Module) -> None:
+        from ..inkling.ggml_types import NEW_TYPES as _NEW_TYPES
+
         extra_format = (
             layer.qweight_type.weight_type == WeightType.Q8_1
-            or layer.qweight_type.weight_type not in DEQUANT_TYPES | UNQUANTIZED_TYPES
+            or layer.qweight_type.weight_type not in (DEQUANT_TYPES | UNQUANTIZED_TYPES | _NEW_TYPES)
         )
         if extra_format and not isinstance(layer, ParallelLMHead):
             from .packed_embedding import prepare_packed_embedding

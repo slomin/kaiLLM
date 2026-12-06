@@ -24,6 +24,10 @@ from .qwen35_metadata import (
     configure_qwen35_gguf_norm,
     prepare_qwen35_metadata,
 )
+from .qwen4_metadata import (
+    configure_qwen4_gguf_norm,
+    prepare_qwen4_metadata,
+)
 from .weights_adapter.diffusion.integration import _patch_diffusers_loader
 
 OOTGGUFConfig = GGUFConfig
@@ -69,7 +73,11 @@ def _patch_engine_args() -> None:
                 from .native.policy import configure_engine_args
 
                 configure_engine_args(self, gguf_model)
-                metadata_path = prepare_qwen35_metadata(gguf_model)
+                metadata_path = prepare_qwen4_metadata(gguf_model)
+                metadata_family = "Qwen4"
+                if metadata_path is None:
+                    metadata_path = prepare_qwen35_metadata(gguf_model)
+                    metadata_family = "Qwen3.5"
                 if metadata_path is None:
                     from .lfm3_metadata import prepare_lfm3_metadata
 
@@ -90,8 +98,8 @@ def _patch_engine_args() -> None:
             if metadata_path is not None:
                 from .qwen35_defaults import configure_local_qwen35_defaults
 
-                if metadata_family == "Qwen3.5":
-                    configure_local_qwen35_defaults(self)
+                if metadata_family in ("Qwen3.5", "Qwen4"):
+                    configure_local_qwen35_defaults(self, model_family=metadata_family)
                 elif metadata_family == "LFM3":
                     configure_local_qwen35_defaults(self, model_family="LFM3")
                 if self.hf_config_path is None:
@@ -148,6 +156,7 @@ def _patch_engine_args() -> None:
             # Explicit HF config paths and config_format="hf" also load GGUF
             # weights through our adapter. Stamp before engine/AOT cache hashes.
             configure_qwen35_gguf_norm(model_config.hf_config)
+            configure_qwen4_gguf_norm(model_config.hf_config)
             model_config.hf_config.get_text_config().gguf_yaqa_gemm = os.getenv(
                 "VLLM_GGUF_YAQA_GEMM", "tf32x3"
             )
@@ -460,3 +469,7 @@ def register() -> None:
     from .tq_spec import install as install_tq_spec
 
     install_tq_spec()
+
+    from .qwen4.runtime_patches import install as install_qwen4
+
+    install_qwen4()

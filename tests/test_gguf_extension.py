@@ -34,7 +34,8 @@ class ExtensionStep(unittest.TestCase):
         self.toolkit = self.root / "cu13"
 
     def test_only_the_rtx_30_series_target_builds_it(self):
-        self.assertEqual(ext.decide("8.6", self.toolkit, self.payload), ("build", None, False))
+        for capability in ("7.5", "8.6"):
+            self.assertEqual(ext.decide(capability, self.toolkit, self.payload), ("build", None, False))
         for capability in ("12.0", "12.1"):      # their catalog targets set VLLM_GGUF_USE_CUDA=0
             action, message, warning = ext.decide(capability, self.toolkit, self.payload)
             self.assertEqual((action, warning), ("skip", False))
@@ -49,7 +50,7 @@ class ExtensionStep(unittest.TestCase):
             self.assertIn(ext.FALLBACK, message)
 
     def test_unknown_gpus_skip(self):
-        self.assertEqual(ext.decide("7.5", self.toolkit, self.payload)[0], "skip")
+        self.assertEqual(ext.decide("7.0", self.toolkit, self.payload)[0], "skip")
 
     def test_gpu_query_failure_means_no_gpu(self):
         with patch.object(ext.subprocess, "run", side_effect=FileNotFoundError("nvidia-smi")):

@@ -495,6 +495,9 @@ def prepare_gguf_humming(
         raise ValueError("GGUF Humming acceleration requires an NVIDIA CUDA device")
     if torch.cuda.get_device_capability(data.device) < (7, 5):
         raise ValueError("GGUF Humming acceleration requires NVIDIA SM75 or newer")
+    from ..inkling import blackwell
+    if not blackwell.has_tensor_cores(data.device):
+        raise ValueError("GGUF Humming acceleration requires NVIDIA Tensor Cores")
     if dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("GGUF Humming requires FP16 or BF16 activations")
     if dtype == torch.bfloat16 and torch.cuda.get_device_capability(data.device) < (8, 0):

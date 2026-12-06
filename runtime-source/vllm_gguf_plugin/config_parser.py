@@ -18,6 +18,10 @@ from .qwen35_metadata import (
     configure_qwen35_gguf_norm,
     prepare_qwen35_metadata,
 )
+from .qwen4_metadata import (
+    configure_qwen4_gguf_norm,
+    prepare_qwen4_metadata,
+)
 
 
 class GGUFConfigParser(ConfigParserBase):
@@ -53,6 +57,10 @@ class GGUFConfigParser(ConfigParserBase):
             model_type = "HYV4FlashForCausalLM"
         elif config.model_type == "inkling2_loop":
             model_type = "Inkling2LoopForCausalLM"
+        elif config.model_type in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
+            model_type = "Qwen4ExpForCausalLM"
+        elif config.model_type == "qwen4_exp_mtp":
+            model_type = "Qwen4ExpMTP"
         elif config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
             raise RuntimeError(f"Can't get gguf config for {config.model_type}.")
         else:
@@ -63,7 +71,7 @@ class GGUFConfigParser(ConfigParserBase):
         if is_gguf(original_model):
             config = maybe_patch_hf_config_from_gguf(str(original_model), config)
 
-        if configure_qwen35_gguf_norm(config):
+        if configure_qwen35_gguf_norm(config) or configure_qwen4_gguf_norm(config):
             text_dict = (
                 config_dict.setdefault("text_config", {})
                 if (config.get_text_config() is not config)
@@ -81,6 +89,8 @@ class GGUFConfigParser(ConfigParserBase):
     @staticmethod
     def _resolve_config_source(model: str | Path) -> str | Path:
         if check_gguf_file(model):
+            if metadata_path := prepare_qwen4_metadata(model):
+                return metadata_path
             if metadata_path := prepare_qwen35_metadata(model):
                 return metadata_path
             from .lfm3_metadata import prepare_lfm3_metadata

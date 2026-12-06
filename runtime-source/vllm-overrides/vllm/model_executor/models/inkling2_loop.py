@@ -144,16 +144,16 @@ class InklingLayer(nn.Module):
                                     getattr(self, f"ctrl_{CTRL[j]}_gain"), getattr(self, f"ctrl_{CTRL[j]}_forget"))
                           for j in range(3)]
         dt, f32 = self.act_dtype, torch.float32
-        if (x.is_cuda and T >= 1 and D == 2304 and dt == torch.bfloat16
+        if (x.is_cuda and T >= 1 and D == 2304 and dt in (torch.bfloat16, torch.float16)
                 and (T <= 16 or os.getenv("KAILLM_INKLING_PREFILL_GLUE", "1") != "0")
                 and not chima_verifier.active() and os.getenv("KAILLM_INKLING_FUSED_ATTN_RMS", "1") != "0"):
             if self.swa:
                 if messages is not None:
-                    inputs = decode_fused.attn_rms_3(inputs, (self.attn_norm, self.attn_norm, self.attn_norm), self.eps)
+                    inputs = decode_fused.attn_rms_3(inputs, (self.attn_norm, self.attn_norm, self.attn_norm), self.eps, out_dtype=dt)
                 else:
-                    inputs = [decode_fused.attn_rms_1(inputs[0], self.attn_norm, self.eps)] * 3
+                    inputs = [decode_fused.attn_rms_1(inputs[0], self.attn_norm, self.eps, out_dtype=dt)] * 3
             else:
-                inputs = decode_fused.attn_rms_3(inputs, (self.q_norm, self.k_norm, self.v_norm), self.eps)
+                inputs = decode_fused.attn_rms_3(inputs, (self.q_norm, self.k_norm, self.v_norm), self.eps, out_dtype=dt)
         elif self.swa:
             if messages is not None:
                 inputs = [G.attention_rms(t, self.attn_norm, self.eps, dt, chima_rows=j < 2)
@@ -165,9 +165,9 @@ class InklingLayer(nn.Module):
                       for t, norm in zip(inputs, (self.q_norm, self.k_norm, self.v_norm), strict=True)]
         plan = self.projection_streams
         has_fused = (hasattr(a, "_fused_plan") and inputs[0].is_cuda
-                     and inputs[0].dtype == torch.bfloat16 and not chima_verifier.active())
+                     and inputs[0].dtype in (torch.bfloat16, torch.float16) and not chima_verifier.active())
         parallel = (plan[1] if plan and (1 <= T <= plan[0] if len(plan) > 2 and plan[2] else T == plan[0])
-                    and inputs[0].is_cuda and inputs[0].dtype == torch.bfloat16 and not chima_verifier.active()
+                    and inputs[0].is_cuda and inputs[0].dtype in (torch.bfloat16, torch.float16) and not chima_verifier.active()
                     else None)
         release = self.release_projection_inputs
         if has_fused:
@@ -208,14 +208,14 @@ class InklingLayer(nn.Module):
         can_pre_attn = (
             conv_info is not None and kv_cache is not None
             and getattr(kv_md, "tiles", None) is not None
-            and kv_cache.ndim == 4 and kv_cache.dtype == torch.bfloat16 and kv_cache.shape[2] == 16
+            and kv_cache.ndim == 4 and kv_cache.dtype in (torch.bfloat16, torch.float16) and kv_cache.shape[2] == 16
             and getattr(kv_md, "verify_width", 1) == 1 and not getattr(kv_md, "one_pass_decode", False)
             and kv_md.slot_mapping.dtype == torch.int64 and self.extent == 1024
             and os.getenv("KAILLM_INKLING_FUSED_PRE_ATTN", "1") != "0"
         )
         can_verify_pre_attn = (
             not can_pre_attn and verify_info is not None and kv_cache is not None
-            and kv_cache.ndim == 4 and kv_cache.dtype == torch.bfloat16 and kv_cache.shape[2] == 16
+            and kv_cache.ndim == 4 and kv_cache.dtype in (torch.bfloat16, torch.float16) and kv_cache.shape[2] == 16
             and not getattr(kv_md, "one_pass_decode", False)
             and kv_md.slot_mapping.dtype == torch.int64 and self.extent == 1024
             and os.getenv("KAILLM_INKLING_FUSED_VERIFY_ATTN", "1") != "0"
@@ -279,7 +279,7 @@ class InklingLayer(nn.Module):
             if release:
                 del q, k, v, rel, sink
         gate = take('gate_proj') if use_precomputed else self._lin(a.gate_proj, query_input)
-        if (att.is_cuda and T >= 1 and dt == torch.bfloat16 and gate.shape[-1] == 3072
+        if (att.is_cuda and T >= 1 and dt in (torch.bfloat16, torch.float16) and gate.shape[-1] == 3072
                 and (T <= 16 or os.getenv("KAILLM_INKLING_PREFILL_GLUE", "1") != "0")
                 and not chima_verifier.active() and os.getenv("KAILLM_INKLING_CUDA_GATE_ATTN", "1") != "0"):
             att = glue_cuda.gate_attn_cuda(att, gate)
@@ -343,14 +343,15 @@ class InklingLayer(nn.Module):
             prune_ratio = 0.0
             k_min = k_eff
         # hn: the float32 ffn_norm output, the compensators' input (the fused routes write it into hn when given)
-        if (h.is_cuda and 1 <= T <= 24 and D == 2304 and dt == torch.bfloat16
+        if (h.is_cuda and 1 <= T <= 24 and D == 2304 and dt in (torch.bfloat16, torch.float16)
                 and self.router.shape[0] == 128 and self.experts.k == 8
                 and not chima_verifier.active() and os.getenv("KAILLM_INKLING_CUDA_ROUTE", "1") != "0"):
             hn = None if self.comp is None else torch.empty(T, D, dtype=torch.float32, device=h.device)
             h_dt, ids, w = glue_cuda.rms_pair_route(h, self.ffn_norm, self.eps, self.router, self.router_bias,
                                                     self.experts.w_scale,
-                                                    k_eff=k_eff, prune_ratio=prune_ratio, k_min=k_min, h_f32=hn)
-        elif (h.is_cuda and T > 24 and D == 2304 and dt == torch.bfloat16
+                                                    k_eff=k_eff, prune_ratio=prune_ratio, k_min=k_min,
+                                                    h_f32=hn, out_dtype=dt)
+        elif (h.is_cuda and T > 24 and D == 2304 and dt in (torch.bfloat16, torch.float16)
                 and self.router.shape[0] == 128 and self.experts.k == 8
                 and not chima_verifier.active() and os.getenv("KAILLM_INKLING_PREFILL_GLUE", "1") != "0"
                 and os.getenv("KAILLM_INKLING_CUDA_ROUTE", "1") != "0"):
@@ -358,7 +359,7 @@ class InklingLayer(nn.Module):
             h_dt, ids, w = glue_cuda.rms_pair_route_prefill(h, self.ffn_norm, self.eps, self.router,
                                                             self.router_bias, self.experts.w_scale,
                                                             k_eff=k_eff, prune_ratio=prune_ratio, k_min=k_min,
-                                                            h_f32=hn)
+                                                            h_f32=hn, out_dtype=dt)
         else:
             h, h_dt = chima_verifier.ffn_pair(G.rms_pair, h, self.ffn_norm, self.eps, dt)
             ids, w = G.route(h, self.router, self.router_bias, k_eff, self.experts.w_scale,
@@ -399,7 +400,8 @@ class InklingLayer(nn.Module):
             inputs = [G.attention_rms(t, norm, self.eps, dt, chima_rows=True)
                       for t, norm in zip(inputs, (self.q_norm, self.k_norm, self.v_norm), strict=True)]
         plan = self.projection_streams
-        parallel = (plan[1] if plan and T == plan[0] and inputs[0].is_cuda and inputs[0].dtype == torch.bfloat16
+        parallel = (plan[1] if plan and T == plan[0] and inputs[0].is_cuda
+                    and inputs[0].dtype in (torch.bfloat16, torch.float16)
                     and not chima_verifier.active() else None)
         release = self.release_projection_inputs
         if parallel:
@@ -549,10 +551,11 @@ class InklingModel(nn.Module, EagleModelMixin):
             h = glue_cuda.mix_fused(blocks, x, self.output_res_query)[:, 0]
         else:
             h = G.mix(blocks, x, self.output_res_query)[:, 0]
-        if (h.is_cuda and h.shape[0] >= 1 and h.shape[1] == 2304 and self.model_dtype == torch.bfloat16
+        if (h.is_cuda and h.shape[0] >= 1 and h.shape[1] == 2304
+                and self.model_dtype in (torch.bfloat16, torch.float16)
                 and (h.shape[0] <= 16 or os.getenv("KAILLM_INKLING_PREFILL_GLUE", "1") != "0")
                 and not chima_verifier.active() and os.getenv("KAILLM_INKLING_FUSED_ATTN_RMS", "1") != "0"):
-            hidden = decode_fused.attn_rms_1(h, self.norm, c.rms_norm_eps)
+            hidden = decode_fused.attn_rms_1(h, self.norm, c.rms_norm_eps, out_dtype=self.model_dtype)
         else:
             hidden = G.attention_rms(h, self.norm, c.rms_norm_eps, self.model_dtype)
         if c.num_slots in self.aux_hidden_state_layers:
@@ -602,6 +605,9 @@ class InklingModel(nn.Module, EagleModelMixin):
 class Inkling2LoopForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsEagle3):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        if torch.cuda.is_available() and blackwell.is_turing(torch.device("cuda")):
+            # Track 1 exact FP16 on Turing (sm_75): ensure cuBLAS FP16 GEMMs accumulate in exact FP32!
+            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
         c = vllm_config.model_config.hf_text_config
         self.config = c
         self.model = InklingModel(vllm_config=vllm_config, prefix="model")

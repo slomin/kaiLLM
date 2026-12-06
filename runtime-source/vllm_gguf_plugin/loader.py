@@ -136,6 +136,14 @@ class GGUFModelLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = initialize_model(vllm_config=vllm_config, prefix=prefix)
+            # Release YAQA GGUF memmap readers right after initialize_model() so they
+            # don't hold duplicate file VMAs during CPU-offloaded model.load_weights().
+            from .weight_utils import _evict_gguf_reader_pages
+
+            for _ypath, _yreader in list(vllm_config.quant_config.yaqa_readers.items()):
+                _evict_gguf_reader_pages(_yreader, _ypath)
+            vllm_config.quant_config.yaqa_readers.clear()
+            vllm_config.quant_config.yaqa_tensor_maps.clear()
             adapter.prepare_model(model)
             consumed = vllm_config.quant_config.yaqa_consumed_tensors
             if consumed:

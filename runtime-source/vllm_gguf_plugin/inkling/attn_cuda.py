@@ -16,7 +16,7 @@ from ..native.cuda_architecture import bind_library_architecture, device_archite
 from ..quantization.yaqa_cuda import build_cuda_library
 
 SOURCE = Path(__file__).parents[1] / "native/kernels/inkling_attn_cuda.cu"
-BUILD_CONTRACT = "sm86-inkling-attn-cuda-v2"
+BUILD_CONTRACT = "sm86-inkling-attn-cuda-v3"
 
 _LIBRARIES: dict[str, ctypes.CDLL] = {}
 _SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -38,62 +38,70 @@ def library(device: torch.device) -> ctypes.CDLL:
     if key not in _LIBRARIES:
         lib = ctypes.CDLL(identity["library"])
         p, i, ll, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_longlong, ctypes.c_float
-        lib.inkling_flash_decode_g3.argtypes = [
-            p, i,        # Q, q_is_bf16
-            p,           # CACHE
-            p, p, p,     # BT, SEQ, QSL
-            p, p, i, p,  # REL, SINK, sink_is_bf16, BIAS
-            p, p, p,     # ML, ACC, OUT
-            i, i, i,     # requests, page_size, splits
-            i, i,        # stride_qt, stride_qh
-            ll, ll, ll,  # stride_cb, stride_ch, stride_cn
-            i, i, i,     # stride_bt, stride_rel_t, stride_rel_h
-            i, i, i,     # stride_sink_t, stride_ot, stride_oh
-            f, i, i, p,  # scale, window, E, stream
-        ]
-        lib.inkling_flash_decode_g3.restype = i
-        lib.inkling_flash_quest_decode_g3.argtypes = [
-            p, i,           # Q, q_is_bf16
-            p,              # CACHE
-            p, p, p, p,     # BT, SEL_PAGES, SEQ, QSL
-            p, p, i, p,     # REL, SINK, sink_is_bf16, BIAS
-            p, p, p,        # ML, ACC, OUT
-            i, i, i, i,     # requests, page_size, splits, budget
-            i, i,           # stride_qt, stride_qh
-            ll, ll, ll,     # stride_cb, stride_ch, stride_cn
-            i, i, i,        # stride_bt, stride_sel_r, stride_sel_h
-            i, i,           # stride_rel_t, stride_rel_h
-            i, i, i,        # stride_sink_t, stride_ot, stride_oh
-            f, i, p,        # scale, E, stream
-        ]
-        lib.inkling_flash_quest_decode_g3.restype = i
-        lib.inkling_flash_verify_g3.argtypes = [
-            p, i,                 # Q, q_is_bf16
-            p,                    # CACHE
-            p, p, p, p,           # BT, SEL_PAGES, SEQ, QSL
-            p, p, i, p,           # REL, SINK, sink_is_bf16, BIAS
-            p, p, p,              # ML, ACC, OUT
-            i, i, i, i, i, i,     # requests, max_v, page_size, splits, is_quest, budget
-            i, i,                 # stride_qt, stride_qh
-            ll, ll, ll,           # stride_cb, stride_ch, stride_cn
-            i, i, i,              # stride_bt, stride_sel_r, stride_sel_h
-            i, i,                 # stride_rel_t, stride_rel_h
-            i, i, i,              # stride_sink_t, stride_ot, stride_oh
-            f, i, i, p,           # scale, window, E, stream
-        ]
-        lib.inkling_flash_verify_g3.restype = i
-        lib.inkling_quest_score_g3.argtypes = [
-            p, i,           # Q, q_is_bf16
-            p, p,           # KMIN, KMAX
-            p, p, p,        # BT, SEQ, QSL
-            p,              # SCORES
-            i, i, i, i, i,  # requests, max_v, max_pages, sink_p, local_p
-            i, i,           # stride_qt, stride_qh
-            ll, ll,         # stride_kb, stride_kh
-            i, i, i,        # stride_bt, stride_sc_r, stride_sc_h
-            p,              # stream
-        ]
-        lib.inkling_quest_score_g3.restype = i
+        for fn_name in ("inkling_flash_decode_g3", "inkling_flash_decode_g3_f16"):
+            fn = getattr(lib, fn_name)
+            fn.argtypes = [
+                p, i,        # Q, q_is_16
+                p,           # CACHE
+                p, p, p,     # BT, SEQ, QSL
+                p, p, i, p,  # REL, SINK, sink_is_16, BIAS
+                p, p, p,     # ML, ACC, OUT
+                i, i, i,     # requests, page_size, splits
+                i, i,        # stride_qt, stride_qh
+                ll, ll, ll,  # stride_cb, stride_ch, stride_cn
+                i, i, i,     # stride_bt, stride_rel_t, stride_rel_h
+                i, i, i,     # stride_sink_t, stride_ot, stride_oh
+                f, i, i, p,  # scale, window, E, stream
+            ]
+            fn.restype = i
+        for fn_name in ("inkling_flash_quest_decode_g3", "inkling_flash_quest_decode_g3_f16"):
+            fn = getattr(lib, fn_name)
+            fn.argtypes = [
+                p, i,           # Q, q_is_16
+                p,              # CACHE
+                p, p, p, p,     # BT, SEL_PAGES, SEQ, QSL
+                p, p, i, p,     # REL, SINK, sink_is_16, BIAS
+                p, p, p,        # ML, ACC, OUT
+                i, i, i, i,     # requests, page_size, splits, budget
+                i, i,           # stride_qt, stride_qh
+                ll, ll, ll,     # stride_cb, stride_ch, stride_cn
+                i, i, i,        # stride_bt, stride_sel_r, stride_sel_h
+                i, i,           # stride_rel_t, stride_rel_h
+                i, i, i,        # stride_sink_t, stride_ot, stride_oh
+                f, i, p,        # scale, E, stream
+            ]
+            fn.restype = i
+        for fn_name in ("inkling_flash_verify_g3", "inkling_flash_verify_g3_f16"):
+            fn = getattr(lib, fn_name)
+            fn.argtypes = [
+                p, i,                 # Q, q_is_16
+                p,                    # CACHE
+                p, p, p, p,           # BT, SEL_PAGES, SEQ, QSL
+                p, p, i, p,           # REL, SINK, sink_is_16, BIAS
+                p, p, p,              # ML, ACC, OUT
+                i, i, i, i, i, i,     # requests, max_v, page_size, splits, is_quest, budget
+                i, i,                 # stride_qt, stride_qh
+                ll, ll, ll,           # stride_cb, stride_ch, stride_cn
+                i, i, i,              # stride_bt, stride_sel_r, stride_sel_h
+                i, i,                 # stride_rel_t, stride_rel_h
+                i, i, i,              # stride_sink_t, stride_ot, stride_oh
+                f, i, i, p,           # scale, window, E, stream
+            ]
+            fn.restype = i
+        for fn_name in ("inkling_quest_score_g3", "inkling_quest_score_g3_f16"):
+            fn = getattr(lib, fn_name)
+            fn.argtypes = [
+                p, i,           # Q, q_is_16
+                p, p,           # KMIN, KMAX
+                p, p, p,        # BT, SEQ, QSL
+                p,              # SCORES
+                i, i, i, i, i,  # requests, max_v, max_pages, sink_p, local_p
+                i, i,           # stride_qt, stride_qh
+                ll, ll,         # stride_kb, stride_kh
+                i, i, i,        # stride_bt, stride_sc_r, stride_sc_h
+                p,              # stream
+            ]
+            fn.restype = i
         _LIBRARIES[key] = lib
     return _LIBRARIES[key]
 
@@ -140,11 +148,26 @@ def pick_splits(requests: int, window: int | None, device: torch.device | None =
         if requests <= 16:
             return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B16", "1"))
         return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B32", "4"))
-    small_sm = device is not None and blackwell.is_ampere(device)
-    ampere_wide = small_sm and blackwell.sm_count(device) >= 48
+    is_amp = device is not None and blackwell.is_ampere(device)
+    small_sm = is_amp or (device is not None and blackwell.is_turing(device))
+    ampere_3090 = is_amp and blackwell.sm_count(device) >= 80
+    ampere_wide = is_amp and blackwell.sm_count(device) >= 48
     if window and window > 0:
+        if ampere_3090:
+            # RTX 3090 (sm_86, 82 SMs, 6 MiB L2, 936 GB/s GDDR6X): S=4 at B>=16 beats S=1 by +24%-63%!
+            if requests <= 1:
+                return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B1", "32"))
+            if requests <= 2:
+                return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B2", "16"))
+            if requests <= 4:
+                return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B4", "8"))
+            if requests <= 8:
+                return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B8", "4"))
+            if requests <= 16:
+                return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B16", "4"))
+            return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B32", "4"))
         if ampere_wide:
-            # RTX 3080 / 3090 (sm_86, 68-82 SMs, 760+ GB/s GDDR6X): warm CUDA-graph measured splits
+            # RTX 3080 (sm_86, 68 SMs, 5 MiB L2, 760 GB/s GDDR6X): warm CUDA-graph measured splits
             if requests <= 1:
                 return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B1", "32"))
             if requests <= 2:
@@ -175,6 +198,19 @@ def pick_splits(requests: int, window: int | None, device: torch.device | None =
         if requests <= 16:
             return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B16", "4"))
         return int(os.getenv("KAILLM_ATTN_SWA_SPLITS_B32", "4"))
+    if ampere_3090:
+        # RTX 3090 (82 SMs): B4/B8 S=32 (+25-35% @8k), B16 S=16 (+16%), B32 S=4
+        if requests <= 1:
+            return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B1", "32"))
+        if requests <= 2:
+            return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B2", "16"))
+        if requests <= 4:
+            return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B4", "32"))
+        if requests <= 8:
+            return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B8", "32"))
+        if requests <= 16:
+            return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B16", "16"))
+        return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B32", "4"))
     if ampere_wide:
         if requests <= 1:
             return int(os.getenv("KAILLM_ATTN_FULL_SPLITS_B1", "32"))
@@ -211,7 +247,7 @@ def pick_splits(requests: int, window: int | None, device: torch.device | None =
 
 
 def pick_verify_splits(requests: int, window: int | None, is_quest: bool, budget: int, device: torch.device) -> int:
-    small_sm = blackwell.is_gb10(device) or blackwell.is_ampere(device)
+    small_sm = blackwell.is_gb10(device) or blackwell.is_ampere(device) or blackwell.is_turing(device)
     if is_quest:
         if small_sm:
             if requests <= 1:
@@ -279,20 +315,23 @@ def flash_decode_g3(
     win = int(window or 0)
     S = splits if splits is not None else pick_splits(requests, win, dev)
 
-    qin = q if (q.dtype in (torch.bfloat16, torch.float32) and q.stride(-1) == 1) else q.float().contiguous()
+    is_f16 = cache.dtype == torch.float16
+    target_dt = torch.float16 if is_f16 else torch.bfloat16
+    qin = q if (q.dtype in (target_dt, torch.float32) and q.stride(-1) == 1) else q.float().contiguous()
     relin = rel if (rel.dtype == torch.float32 and rel.stride(-1) == 1) else rel.float().contiguous()
-    sinkin = sink if (sink.dtype in (torch.bfloat16, torch.float32) and sink.stride(-1) == 1) else sink.float().contiguous()
+    sinkin = sink if (sink.dtype in (target_dt, torch.float32) and sink.stride(-1) == 1) else sink.float().contiguous()
     biasin = bias if (bias.dtype == torch.float32 and bias.is_contiguous()) else bias.float().contiguous()
     out = torch.empty((T, H, D), dtype=torch.float32, device=dev)
     ml, acc = _get_scratch(dev, requests, S)
 
     lib = library(dev)
     stream = torch.cuda.current_stream(dev).cuda_stream
-    code = lib.inkling_flash_decode_g3(
-        qin.data_ptr(), 1 if qin.dtype == torch.bfloat16 else 0,
+    fn = lib.inkling_flash_decode_g3_f16 if is_f16 else lib.inkling_flash_decode_g3
+    code = fn(
+        qin.data_ptr(), 1 if qin.dtype == target_dt else 0,
         cache.data_ptr(),
         md.block_table.data_ptr(), md.seq_lens.data_ptr(), md.query_start_loc.data_ptr(),
-        relin.data_ptr(), sinkin.data_ptr(), 1 if sinkin.dtype == torch.bfloat16 else 0,
+        relin.data_ptr(), sinkin.data_ptr(), 1 if sinkin.dtype == target_dt else 0,
         biasin.data_ptr(),
         ml.data_ptr(), acc.data_ptr(), out.data_ptr(),
         int(requests), int(cache.shape[2]), int(S),
@@ -321,12 +360,15 @@ def quest_score_g3(
     dev = q.device
     bt = md.block_table
     max_pages = bt.shape[1]
-    qin = q if (q.dtype in (torch.bfloat16, torch.float32) and q.stride(-1) == 1) else q.float().contiguous()
+    is_f16 = kmin.dtype == torch.float16
+    target_dt = torch.float16 if is_f16 else torch.bfloat16
+    qin = q if (q.dtype in (target_dt, torch.float32) and q.stride(-1) == 1) else q.float().contiguous()
     scores = torch.empty((requests, 8, max_pages), dtype=torch.float32, device=dev)
     lib = library(dev)
     stream = torch.cuda.current_stream(dev).cuda_stream
-    code = lib.inkling_quest_score_g3(
-        qin.data_ptr(), 1 if qin.dtype == torch.bfloat16 else 0,
+    fn = lib.inkling_quest_score_g3_f16 if is_f16 else lib.inkling_quest_score_g3
+    code = fn(
+        qin.data_ptr(), 1 if qin.dtype == target_dt else 0,
         kmin.data_ptr(), kmax.data_ptr(),
         bt.data_ptr(), md.seq_lens.data_ptr(), md.query_start_loc.data_ptr(),
         scores.data_ptr(),
@@ -354,15 +396,17 @@ def flash_quest_decode_g3(
     budget: int,
     splits: int | None = None,
 ) -> torch.Tensor:
-    """Fast G=3 CUDA Quest sparse decode over selected BF16 KV pages."""
+    """Fast G=3 CUDA Quest sparse decode over selected BF16/FP16 KV pages."""
     T, H, D = q.shape
     dev = q.device
     requests = md.tiles.shape[0]
     S = splits if splits is not None else pick_verify_splits(requests, None, True, budget, dev)
 
-    qin = q if (q.dtype in (torch.bfloat16, torch.float32) and q.stride(-1) == 1) else q.float().contiguous()
+    is_f16 = cache.dtype == torch.float16
+    target_dt = torch.float16 if is_f16 else torch.bfloat16
+    qin = q if (q.dtype in (target_dt, torch.float32) and q.stride(-1) == 1) else q.float().contiguous()
     relin = rel if (rel.dtype == torch.float32 and rel.stride(-1) == 1) else rel.float().contiguous()
-    sinkin = sink if (sink.dtype in (torch.bfloat16, torch.float32) and sink.stride(-1) == 1) else sink.float().contiguous()
+    sinkin = sink if (sink.dtype in (target_dt, torch.float32) and sink.stride(-1) == 1) else sink.float().contiguous()
     biasin = bias if (bias.dtype == torch.float32 and bias.is_contiguous()) else bias.float().contiguous()
     sel = sel_pages if (sel_pages.dtype == torch.int32 and sel_pages.is_contiguous()) else sel_pages.to(torch.int32).contiguous()
     out = torch.empty((T, H, D), dtype=torch.float32, device=dev)
@@ -370,11 +414,12 @@ def flash_quest_decode_g3(
 
     lib = library(dev)
     stream = torch.cuda.current_stream(dev).cuda_stream
-    code = lib.inkling_flash_quest_decode_g3(
-        qin.data_ptr(), 1 if qin.dtype == torch.bfloat16 else 0,
+    fn = lib.inkling_flash_quest_decode_g3_f16 if is_f16 else lib.inkling_flash_quest_decode_g3
+    code = fn(
+        qin.data_ptr(), 1 if qin.dtype == target_dt else 0,
         cache.data_ptr(),
         md.block_table.data_ptr(), sel.data_ptr(), md.seq_lens.data_ptr(), md.query_start_loc.data_ptr(),
-        relin.data_ptr(), sinkin.data_ptr(), 1 if sinkin.dtype == torch.bfloat16 else 0,
+        relin.data_ptr(), sinkin.data_ptr(), 1 if sinkin.dtype == target_dt else 0,
         biasin.data_ptr(),
         ml.data_ptr(), acc.data_ptr(), out.data_ptr(),
         int(requests), int(cache.shape[2]), int(S), int(budget),
@@ -405,7 +450,7 @@ def flash_verify_g3(
     budget: int = 0,
     splits: int | None = None,
 ) -> torch.Tensor:
-    """Page-in-SMEM Multi-Query (V=2..8) exact OR Quest-sparse BF16 FlashVerify."""
+    """Page-in-SMEM Multi-Query (V=2..8) exact OR Quest-sparse BF16/FP16 FlashVerify."""
     T, H, D = q.shape
     dev = q.device
     requests = md.num_reqs
@@ -414,9 +459,11 @@ def flash_verify_g3(
     max_v = 4 if verify_width <= 4 else 8
     S = splits if splits is not None else pick_verify_splits(requests, win, is_quest, budget, dev)
 
-    qin = q if (q.dtype in (torch.bfloat16, torch.float32) and q.stride(-1) == 1) else q.float().contiguous()
+    is_f16 = cache.dtype == torch.float16
+    target_dt = torch.float16 if is_f16 else torch.bfloat16
+    qin = q if (q.dtype in (target_dt, torch.float32) and q.stride(-1) == 1) else q.float().contiguous()
     relin = rel if (rel.dtype == torch.float32 and rel.stride(-1) == 1) else rel.float().contiguous()
-    sinkin = sink if (sink.dtype in (torch.bfloat16, torch.float32) and sink.stride(-1) == 1) else sink.float().contiguous()
+    sinkin = sink if (sink.dtype in (target_dt, torch.float32) and sink.stride(-1) == 1) else sink.float().contiguous()
     biasin = bias if (bias.dtype == torch.float32 and bias.is_contiguous()) else bias.float().contiguous()
     sel = (
         sel_pages if (sel_pages.dtype == torch.int32 and sel_pages.is_contiguous()) else sel_pages.to(torch.int32).contiguous()
@@ -426,12 +473,13 @@ def flash_verify_g3(
 
     lib = library(dev)
     stream = torch.cuda.current_stream(dev).cuda_stream
-    code = lib.inkling_flash_verify_g3(
-        qin.data_ptr(), 1 if qin.dtype == torch.bfloat16 else 0,
+    fn = lib.inkling_flash_verify_g3_f16 if is_f16 else lib.inkling_flash_verify_g3
+    code = fn(
+        qin.data_ptr(), 1 if qin.dtype == target_dt else 0,
         cache.data_ptr(),
         md.block_table.data_ptr(), sel.data_ptr() if is_quest else 0,
         md.seq_lens.data_ptr(), md.query_start_loc.data_ptr(),
-        relin.data_ptr(), sinkin.data_ptr(), 1 if sinkin.dtype == torch.bfloat16 else 0,
+        relin.data_ptr(), sinkin.data_ptr(), 1 if sinkin.dtype == target_dt else 0,
         biasin.data_ptr(),
         ml.data_ptr(), acc.data_ptr(), out.data_ptr(),
         int(requests), int(max_v), int(cache.shape[2]), int(S), 1 if is_quest else 0, int(budget),

@@ -9,12 +9,37 @@ import re
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 
 
-def validate_filename(filename):
+def validate_filename(filename, suffixes=(".gguf",)):
     path = PurePosixPath(filename)
     if (not filename or path.is_absolute() or ".." in path.parts
-            or "\\" in filename or not filename.lower().endswith(".gguf")):
-        raise ValueError("Use a repository-relative .gguf filename without parent traversal")
+            or "\\" in filename or not any(filename.lower().endswith(s) for s in suffixes)):
+        allowed = " or ".join(suffixes)
+        raise ValueError(f"Use a repository-relative {allowed} filename without parent traversal")
     return filename
+
+
+def resolve_ple(reference, *, revision="main", dry_run=False):
+    """Resolve an external Qwen4 PLE/Engram file (local path or HF owner/repo:path/to/file.gguf_file)."""
+    local = Path(reference).expanduser()
+    if local.is_file():
+        return os.path.abspath(local)
+    if reference.startswith("hf://"):
+        parts = reference[5:].split("/", 2)
+        if len(parts) != 3:
+            raise ValueError("Use hf://owner/repository/path/to/engram.gguf_file")
+        repository, filename = "/".join(parts[:2]), parts[2]
+    elif ":" in reference:
+        repository, filename = reference.split(":", 1)
+    else:
+        raise ValueError(f"PLE/Engram file not found: {reference}")
+    if not REPOSITORY.fullmatch(repository):
+        raise ValueError("Use an existing local PLE file or owner/repository:path/to/engram.gguf_file")
+    filename = validate_filename(filename, suffixes=(".gguf", ".gguf_file"))
+    if dry_run:
+        return repository + ":" + filename
+    from huggingface_hub import hf_hub_download
+
+    return hf_hub_download(repo_id=repository, filename=filename, revision=revision)
 
 
 def resolve_model(reference, *, filename=None, revision="main", dry_run=False):

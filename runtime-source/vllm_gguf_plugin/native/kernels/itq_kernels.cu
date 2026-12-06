@@ -18,6 +18,7 @@
 // both instructions are no-ops, so one build serves both modes.  ITQ_FAST_FWHT=0 selects the original
 // shared-memory Hadamard prep/post instead of the register/shuffle ones.
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cooperative_groups.h>
 #include <algorithm>
@@ -461,7 +462,11 @@ __device__ __forceinline__ void block_fwht(float* v) {
   }
 }
 
-// grid (n / RB, rows); input element type T (bf16 or f32); outputs int8x4 + scales or bf16.
+__device__ __forceinline__ float itq_to_f32(float x) { return x; }
+__device__ __forceinline__ float itq_to_f32(__nv_bfloat16 x) { return __bfloat162float(x); }
+__device__ __forceinline__ float itq_to_f32(__half x) { return __half2float(x); }
+
+// grid (n / RB, rows); input element type T (bf16, f16, or f32); outputs int8x4 + scales or bf16.
 template <int RB, typename T, bool INT8>
 __global__ void itq_prep_kernel(const T* __restrict__ x, const float* __restrict__ pis,
                                 const int8_t* __restrict__ su, int* __restrict__ xq,
@@ -476,7 +481,7 @@ __global__ void itq_prep_kernel(const T* __restrict__ x, const float* __restrict
     for (int i = id * blockDim.x + threadIdx.x; i < zero_count; i += nblk * blockDim.x) zero[i] = 0.f;
   }
   for (int i = threadIdx.x; i < RB; i += blockDim.x) {
-    float value = float(x[size_t(b) * x_stride + base + i]);
+    float value = itq_to_f32(x[size_t(b) * x_stride + base + i]);
     if (pis) value *= pis[base + i];
     v[i] = value * float(su[base + i]);
   }
@@ -603,6 +608,17 @@ __device__ __forceinline__ void load8(const __nv_bfloat16* p, float (&v)[8]) {
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const float2 f = __bfloat1622float2(h[i]);
+    v[2 * i] = f.x;
+    v[2 * i + 1] = f.y;
+  }
+}
+
+__device__ __forceinline__ void load8(const __half* p, float (&v)[8]) {
+  const uint4 raw = *reinterpret_cast<const uint4*>(p);
+  const __half2* h = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f = __half22float2(h[i]);
     v[2 * i] = f.x;
     v[2 * i + 1] = f.y;
   }
@@ -1440,10 +1456,15 @@ __device__ __forceinline__ void load_a_frag(const uint32_t* s, int lane, uint32_
 }
 
 __device__ __forceinline__ void mma_s8_16832(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                "{%10,%10,%10,%10};"
                : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+#else
+  (void)a; (void)b0; (void)b1;
+  d[0] = d[1] = d[2] = d[3] = 0;
+#endif
 }
 
 // tot[c][j]: rows (lane >> 2) + 8 * (j >> 1) of the block, activation row 8 c + 2 (lane & 3) + (j & 1)
@@ -2180,12 +2201,24 @@ struct Vm2Tile {
 };
 
 __device__ __forceinline__ void vm2_cp_async16(void* smem, const void* gmem, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(s), "l"(gmem), "r"(valid ? 16 : 0) : "memory");
+#else
+  *reinterpret_cast<uint4*>(smem) = valid ? *reinterpret_cast<const uint4*>(gmem) : make_uint4(0u, 0u, 0u, 0u);
+#endif
 }
-__device__ __forceinline__ void vm2_cp_async_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void vm2_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
 template <int N>
-__device__ __forceinline__ void vm2_cp_async_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+__device__ __forceinline__ void vm2_cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+#endif
+}
 
 __device__ __forceinline__ uint32_t vm2_nf4_word(const int* lv8, uint32_t x) {   // 4 nibbles -> 4 int8 levels
   return uint32_t(lv8[x & 15u] | (lv8[(x >> 4) & 15u] << 8) | (lv8[(x >> 8) & 15u] << 16) | (lv8[(x >> 12) & 15u] << 24));
@@ -2489,6 +2522,7 @@ extern "C" int itq_prep(const void* x, int x_is_bf16, const void* pis, const voi
   auto z = reinterpret_cast<float*>(zero);
   if (n % block || (to_int8 && rows > 64)) return int(cudaErrorInvalidValue);   // pair-major int8 rows <= 64
 #define P(RB) if (block == RB) { \
+    if (x_is_bf16 == 2) return launch_prep<RB>(reinterpret_cast<const __half*>(x), p, sgn, q, s, r, rows, n, x_stride, to_int8 != 0, z, zero_count, stream); \
     if (x_is_bf16) return launch_prep<RB>(reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, q, s, r, rows, n, x_stride, to_int8 != 0, z, zero_count, stream); \
     return launch_prep<RB>(reinterpret_cast<const float*>(x), p, sgn, q, s, r, rows, n, x_stride, to_int8 != 0, z, zero_count, stream); }
   P(32) P(64) P(128) P(256) P(512) P(1024) P(2048) P(4096)
@@ -3043,6 +3077,8 @@ extern "C" int itq_prep_rows(const void* x, int x_is_bf16, const void* pis, cons
   const dim3 grid(n / block, rows);
 #define P(RB) if (block == RB) { \
     const int threads = RB >= 256 ? 256 : (RB >= 32 ? RB : 32); \
+    if (x_is_bf16 == 2) return launch_k(itq_prep_kernel<RB, __half, true>, grid, dim3(threads), 0, stream, \
+        reinterpret_cast<const __half*>(x), p, sgn, q, s, (__nv_bfloat16*) nullptr, n, x_stride, (float*) nullptr, 0, nb); \
     if (x_is_bf16) return launch_k(itq_prep_kernel<RB, __nv_bfloat16, true>, grid, dim3(threads), 0, stream, \
         reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, q, s, (__nv_bfloat16*) nullptr, n, x_stride, (float*) nullptr, 0, nb); \
     return launch_k(itq_prep_kernel<RB, float, true>, grid, dim3(threads), 0, stream, reinterpret_cast<const float*>(x), \
@@ -3119,6 +3155,12 @@ itq_prep_fast_128_kernel(const T* __restrict__ x, const float* __restrict__ pis,
     const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
     float2 f0 = __bfloat1622float2(h[0]);
     float2 f1 = __bfloat1622float2(h[1]);
+    v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+  } else if constexpr (std::is_same_v<T, __half>) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(x + size_t(b) * x_stride + e0);
+    const __half2* h = reinterpret_cast<const __half2*>(&raw);
+    float2 f0 = __half22float2(h[0]);
+    float2 f1 = __half22float2(h[1]);
     v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
   } else {
     const float4 f = *reinterpret_cast<const float4*>(x + size_t(b) * x_stride + e0);
@@ -3204,6 +3246,12 @@ itq_prep_blk128_i8_kernel(const T* __restrict__ x, const float* __restrict__ pis
       float2 f0 = __bfloat1622float2(h[0]);
       float2 f1 = __bfloat1622float2(h[1]);
       v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+    } else if constexpr (std::is_same_v<T, __half>) {
+      const uint2 raw = *reinterpret_cast<const uint2*>(x + size_t(b) * x_stride + e0);
+      const __half2* h = reinterpret_cast<const __half2*>(&raw);
+      float2 f0 = __half22float2(h[0]);
+      float2 f1 = __half22float2(h[1]);
+      v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
     } else {
       const float4 f = *reinterpret_cast<const float4*>(x + size_t(b) * x_stride + e0);
       v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w;
@@ -3230,11 +3278,11 @@ itq_prep_blk128_i8_kernel(const T* __restrict__ x, const float* __restrict__ pis
   }
 }
 
-// Fast BF16 rotated prep (for BF16 prefill mode): ZERO SMEM, ZERO __syncthreads!
-template <int RB, typename T>
+// Fast BF16/FP16 rotated prep (for exact BF16/FP16 prefill mode): ZERO SMEM, ZERO __syncthreads!
+template <int RB, typename T, typename OutT = __nv_bfloat16>
 __global__ void __launch_bounds__(32)
 itq_prep_fast_bf16_kernel(const T* __restrict__ x, const float* __restrict__ pis,
-                          const int8_t* __restrict__ su, __nv_bfloat16* __restrict__ xr,
+                          const int8_t* __restrict__ su, OutT* __restrict__ xr,
                           int n, int x_stride) {
   const int b = blockIdx.y;
   const int blk = blockIdx.x;
@@ -3254,10 +3302,17 @@ itq_prep_fast_bf16_kernel(const T* __restrict__ x, const float* __restrict__ pis
 #pragma unroll
     for (int i = 0; i < 8; ++i) v[i] *= float(int8_t(((i < 4 ? sg.x : sg.y) >> (8 * (i & 3))) & 0xffu));
     fwht_regs<1>(v, nullptr, true);
-    __nv_bfloat162 out2[4];
+    if constexpr (std::is_same_v<OutT, __half>) {
+      __half2 out2[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) out2[i] = __floats2bfloat162_rn(v[2 * i] * 0.0625f, v[2 * i + 1] * 0.0625f);
-    *reinterpret_cast<uint4*>(xr + size_t(b) * n + e0) = *reinterpret_cast<const uint4*>(out2);
+      for (int i = 0; i < 4; ++i) out2[i] = __floats2half2_rn(v[2 * i] * 0.0625f, v[2 * i + 1] * 0.0625f);
+      *reinterpret_cast<uint4*>(xr + size_t(b) * n + e0) = *reinterpret_cast<const uint4*>(out2);
+    } else {
+      __nv_bfloat162 out2[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) out2[i] = __floats2bfloat162_rn(v[2 * i] * 0.0625f, v[2 * i + 1] * 0.0625f);
+      *reinterpret_cast<uint4*>(xr + size_t(b) * n + e0) = *reinterpret_cast<const uint4*>(out2);
+    }
   } else {
     const int e0 = blk * 128 + lane * 4;
     float v[4];
@@ -3265,6 +3320,11 @@ itq_prep_fast_bf16_kernel(const T* __restrict__ x, const float* __restrict__ pis
       const uint2 raw = *reinterpret_cast<const uint2*>(x + size_t(b) * x_stride + e0);
       const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
       float2 f0 = __bfloat1622float2(h[0]), f1 = __bfloat1622float2(h[1]);
+      v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+    } else if constexpr (std::is_same_v<T, __half>) {
+      const uint2 raw = *reinterpret_cast<const uint2*>(x + size_t(b) * x_stride + e0);
+      const __half2* h = reinterpret_cast<const __half2*>(&raw);
+      float2 f0 = __half22float2(h[0]), f1 = __half22float2(h[1]);
       v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
     } else {
       const float4 f = *reinterpret_cast<const float4*>(x + size_t(b) * x_stride + e0);
@@ -3278,10 +3338,17 @@ itq_prep_fast_bf16_kernel(const T* __restrict__ x, const float* __restrict__ pis
 #pragma unroll
     for (int i = 0; i < 4; ++i) v[i] *= float(int8_t((sg >> (8 * i)) & 0xffu));
     fwht128_regs4(v);
-    __nv_bfloat162 out2[2];
-    out2[0] = __floats2bfloat162_rn(v[0] * 0.08838834764831845f, v[1] * 0.08838834764831845f);
-    out2[1] = __floats2bfloat162_rn(v[2] * 0.08838834764831845f, v[3] * 0.08838834764831845f);
-    *reinterpret_cast<uint2*>(xr + size_t(b) * n + e0) = *reinterpret_cast<const uint2*>(out2);
+    if constexpr (std::is_same_v<OutT, __half>) {
+      __half2 out2[2];
+      out2[0] = __floats2half2_rn(v[0] * 0.08838834764831845f, v[1] * 0.08838834764831845f);
+      out2[1] = __floats2half2_rn(v[2] * 0.08838834764831845f, v[3] * 0.08838834764831845f);
+      *reinterpret_cast<uint2*>(xr + size_t(b) * n + e0) = *reinterpret_cast<const uint2*>(out2);
+    } else {
+      __nv_bfloat162 out2[2];
+      out2[0] = __floats2bfloat162_rn(v[0] * 0.08838834764831845f, v[1] * 0.08838834764831845f);
+      out2[1] = __floats2bfloat162_rn(v[2] * 0.08838834764831845f, v[3] * 0.08838834764831845f);
+      *reinterpret_cast<uint2*>(xr + size_t(b) * n + e0) = *reinterpret_cast<const uint2*>(out2);
+    }
   }
 }
 
@@ -3433,6 +3500,13 @@ itq_moe_post_situ_prep_kernel(const float* __restrict__ y, const int8_t* __restr
     for (int i = 0; i < 4; ++i) word |= (unsigned(__float2int_rn(h[i] * inv_sc)) & 0xffu) << (8 * i);
     *reinterpret_cast<uint32_t*>(reinterpret_cast<int8_t*>(out_q) + size_t(r) * 1152 + e0_dn) = word;
     if (lane == 0) out_s[size_t(r) * 9 + warp] = sc * 0.08838834764831845f;
+  } else if constexpr (OUT_MODE == 3) {
+    // Prefill FP16 rotated [R, 1152]
+    __half2 out2[2];
+    out2[0] = __floats2half2_rn(h[0] * 0.08838834764831845f, h[1] * 0.08838834764831845f);
+    out2[1] = __floats2half2_rn(h[2] * 0.08838834764831845f, h[3] * 0.08838834764831845f);
+    *reinterpret_cast<uint2*>(reinterpret_cast<__half*>(out_q) + size_t(r) * 1152 + e0_dn) =
+        *reinterpret_cast<const uint2*>(out2);
   } else {
     // Prefill BF16 rotated [R, 1152]
     __nv_bfloat162 out2[2];
@@ -3525,12 +3599,18 @@ extern "C" int itq_prep_blk128_i8(const void* x, int x_is_bf16, const void* pis,
   auto sc = reinterpret_cast<float*>(xs);
   const dim3 grid(n / block, rows);
   if (block == 256) {
+    if (x_is_bf16 == 2)
+      return launch_k(itq_prep_blk128_i8_kernel<256, __half>, grid, dim3(32), 0, stream,
+                      reinterpret_cast<const __half*>(x), p, sgn, q, sc, n, x_stride);
     if (x_is_bf16)
       return launch_k(itq_prep_blk128_i8_kernel<256, __nv_bfloat16>, grid, dim3(32), 0, stream,
                       reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, q, sc, n, x_stride);
     return launch_k(itq_prep_blk128_i8_kernel<256, float>, grid, dim3(32), 0, stream,
                     reinterpret_cast<const float*>(x), p, sgn, q, sc, n, x_stride);
   }
+  if (x_is_bf16 == 2)
+    return launch_k(itq_prep_blk128_i8_kernel<128, __half>, grid, dim3(32), 0, stream,
+                    reinterpret_cast<const __half*>(x), p, sgn, q, sc, n, x_stride);
   if (x_is_bf16)
     return launch_k(itq_prep_blk128_i8_kernel<128, __nv_bfloat16>, grid, dim3(32), 0, stream,
                     reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, q, sc, n, x_stride);
@@ -3548,16 +3628,51 @@ extern "C" int itq_prep_fast_bf16(const void* x, int x_is_bf16, const void* pis,
   auto o = reinterpret_cast<__nv_bfloat16*>(xr);
   const dim3 grid(n / block, rows);
   if (block == 256) {
+    if (x_is_bf16 == 2)
+      return launch_k(itq_prep_fast_bf16_kernel<256, __half, __nv_bfloat16>, grid, dim3(32), 0, stream,
+                      reinterpret_cast<const __half*>(x), p, sgn, o, n, x_stride);
     if (x_is_bf16)
-      return launch_k(itq_prep_fast_bf16_kernel<256, __nv_bfloat16>, grid, dim3(32), 0, stream,
+      return launch_k(itq_prep_fast_bf16_kernel<256, __nv_bfloat16, __nv_bfloat16>, grid, dim3(32), 0, stream,
                       reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, o, n, x_stride);
-    return launch_k(itq_prep_fast_bf16_kernel<256, float>, grid, dim3(32), 0, stream,
+    return launch_k(itq_prep_fast_bf16_kernel<256, float, __nv_bfloat16>, grid, dim3(32), 0, stream,
                     reinterpret_cast<const float*>(x), p, sgn, o, n, x_stride);
   }
+  if (x_is_bf16 == 2)
+    return launch_k(itq_prep_fast_bf16_kernel<128, __half, __nv_bfloat16>, grid, dim3(32), 0, stream,
+                    reinterpret_cast<const __half*>(x), p, sgn, o, n, x_stride);
   if (x_is_bf16)
-    return launch_k(itq_prep_fast_bf16_kernel<128, __nv_bfloat16>, grid, dim3(32), 0, stream,
+    return launch_k(itq_prep_fast_bf16_kernel<128, __nv_bfloat16, __nv_bfloat16>, grid, dim3(32), 0, stream,
                     reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, o, n, x_stride);
-  return launch_k(itq_prep_fast_bf16_kernel<128, float>, grid, dim3(32), 0, stream,
+  return launch_k(itq_prep_fast_bf16_kernel<128, float, __nv_bfloat16>, grid, dim3(32), 0, stream,
+                  reinterpret_cast<const float*>(x), p, sgn, o, n, x_stride);
+}
+
+extern "C" int itq_prep_fast_f16(const void* x, int x_is_bf16, const void* pis, const void* su,
+                                 void* xr, int rows, int n, int x_stride, int block,
+                                 void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (rows < 1 || n % block || (block != 256 && block != 128)) return int(cudaErrorInvalidValue);
+  auto p = reinterpret_cast<const float*>(pis);
+  auto sgn = reinterpret_cast<const int8_t*>(su);
+  auto o = reinterpret_cast<__half*>(xr);
+  const dim3 grid(n / block, rows);
+  if (block == 256) {
+    if (x_is_bf16 == 2)
+      return launch_k(itq_prep_fast_bf16_kernel<256, __half, __half>, grid, dim3(32), 0, stream,
+                      reinterpret_cast<const __half*>(x), p, sgn, o, n, x_stride);
+    if (x_is_bf16)
+      return launch_k(itq_prep_fast_bf16_kernel<256, __nv_bfloat16, __half>, grid, dim3(32), 0, stream,
+                      reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, o, n, x_stride);
+    return launch_k(itq_prep_fast_bf16_kernel<256, float, __half>, grid, dim3(32), 0, stream,
+                    reinterpret_cast<const float*>(x), p, sgn, o, n, x_stride);
+  }
+  if (x_is_bf16 == 2)
+    return launch_k(itq_prep_fast_bf16_kernel<128, __half, __half>, grid, dim3(32), 0, stream,
+                    reinterpret_cast<const __half*>(x), p, sgn, o, n, x_stride);
+  if (x_is_bf16)
+    return launch_k(itq_prep_fast_bf16_kernel<128, __nv_bfloat16, __half>, grid, dim3(32), 0, stream,
+                    reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, o, n, x_stride);
+  return launch_k(itq_prep_fast_bf16_kernel<128, float, __half>, grid, dim3(32), 0, stream,
                   reinterpret_cast<const float*>(x), p, sgn, o, n, x_stride);
 }
 
@@ -3580,6 +3695,9 @@ extern "C" int itq_moe_post_situ_prep(const void* y, const void* sv_gu, const vo
                     yp, svp, posp, idp, sup, out_q, sp, beta, lb, R);
   if (out_mode == 2)
     return launch_k(itq_moe_post_situ_prep_kernel<2>, dim3(R), dim3(288), 0, stream,
+                    yp, svp, posp, idp, sup, out_q, sp, beta, lb, R);
+  if (out_mode == 3)
+    return launch_k(itq_moe_post_situ_prep_kernel<3>, dim3(R), dim3(288), 0, stream,
                     yp, svp, posp, idp, sup, out_q, sp, beta, lb, R);
   return int(cudaErrorInvalidValue);
 }
@@ -3676,12 +3794,16 @@ extern "C" int itq_prep_rows_fast(const void* x, int x_is_bf16, const void* pis,
   auto s = reinterpret_cast<float*>(xs);
   const dim3 grid(n / block, rows);
   if (block == 256 && ((x_is_bf16 ? (x_stride % 8) : (x_stride % 4)) == 0)) {
+    if (x_is_bf16 == 2) return launch_k(itq_prep_fast_kernel<256, __half>, grid, dim3(32), 0, stream,
+        reinterpret_cast<const __half*>(x), p, sgn, q, s, n, x_stride, (float*) nullptr, 0, nb);
     if (x_is_bf16) return launch_k(itq_prep_fast_kernel<256, __nv_bfloat16>, grid, dim3(32), 0, stream,
         reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, q, s, n, x_stride, (float*) nullptr, 0, nb);
     return launch_k(itq_prep_fast_kernel<256, float>, grid, dim3(32), 0, stream,
         reinterpret_cast<const float*>(x), p, sgn, q, s, n, x_stride, (float*) nullptr, 0, nb);
   }
   if (block == 128 && (x_stride % 4 == 0)) {
+    if (x_is_bf16 == 2) return launch_k(itq_prep_fast_128_kernel<__half>, grid, dim3(32), 0, stream,
+        reinterpret_cast<const __half*>(x), p, sgn, q, s, n, x_stride, nb);
     if (x_is_bf16) return launch_k(itq_prep_fast_128_kernel<__nv_bfloat16>, grid, dim3(32), 0, stream,
         reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, q, s, n, x_stride, nb);
     return launch_k(itq_prep_fast_128_kernel<float>, grid, dim3(32), 0, stream,
@@ -3689,6 +3811,8 @@ extern "C" int itq_prep_rows_fast(const void* x, int x_is_bf16, const void* pis,
   }
 #define P(RB) if (block == RB) { \
     const int threads = RB >= 256 ? 256 : (RB >= 32 ? RB : 32); \
+    if (x_is_bf16 == 2) return launch_k(itq_prep_kernel<RB, __half, true>, grid, dim3(threads), 0, stream, \
+        reinterpret_cast<const __half*>(x), p, sgn, q, s, (__nv_bfloat16*) nullptr, n, x_stride, (float*) nullptr, 0, nb); \
     if (x_is_bf16) return launch_k(itq_prep_kernel<RB, __nv_bfloat16, true>, grid, dim3(threads), 0, stream, \
         reinterpret_cast<const __nv_bfloat16*>(x), p, sgn, q, s, (__nv_bfloat16*) nullptr, n, x_stride, (float*) nullptr, 0, nb); \
     return launch_k(itq_prep_kernel<RB, float, true>, grid, dim3(threads), 0, stream, reinterpret_cast<const float*>(x), \

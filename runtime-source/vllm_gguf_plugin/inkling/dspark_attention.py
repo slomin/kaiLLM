@@ -71,7 +71,7 @@ def _draft_local_tc_split_kernel(
         alpha = tl.where(l_i > 0.0, tl.math.exp2(m_i - m_new), 0.0)
         p = tl.where(vis, tl.math.exp2(s - m_new[:, None]), 0.0)
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v, out_dtype=tl.float32)
+        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v, out_dtype=tl.float32)
         m_i = m_new
 
     if do_cur:
@@ -92,7 +92,7 @@ def _draft_local_tc_split_kernel(
         alpha = tl.where(l_i > 0.0, tl.math.exp2(m_i - m_new), 0.0)
         pc = tl.where(vis_c, tl.math.exp2(sc - m_new[:, None]), 0.0)
         l_i = l_i * alpha + tl.sum(pc, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(pc.to(tl.bfloat16), vc, out_dtype=tl.float32)
+        acc = acc * alpha[:, None] + tl.dot(pc.to(q.dtype), vc, out_dtype=tl.float32)
         m_i = m_new
 
     tl.store(ML + 2 * slot, m_i, mask=row_ok)
@@ -121,7 +121,7 @@ def _draft_local_tc_reduce_kernel(
     acc = tl.load(ACC + slot[:, None] * D + offs_d[None, :], mask=(l > 0.0)[:, None], other=0.0)
     num = tl.sum(acc * w[:, None], axis=0)
     den = tl.sum(l * w, axis=0)
-    out_val = tl.where(den > 0.0, num / den, 0.0).to(tl.bfloat16)
+    out_val = tl.where(den > 0.0, num / den, 0.0).to(OUT.dtype.element_ty)
     qb = row_id // G
     hg = row_id - qb * G
     head = kvh * G + hg
@@ -141,8 +141,9 @@ def _flash_draft_local_tc(q, k, v, positions, block_table, cache, window, block_
     kc = k if k.stride(2) == 1 else k.contiguous()
     vc = v if v.stride(2) == 1 else v.contiguous()
     bt = block_table if (block_table.dtype == torch.int32 and block_table.stride(1) == 1) else block_table.to(torch.int32).contiguous()
+    from . import blackwell
     sm = torch.cuda.get_device_properties(dev).multi_processor_count
-    target_ctas = max(sm * 2, 128)
+    target_ctas = sm if (blackwell.is_ampere(dev) and sm >= 80) else max(sm * 2, 128)
     s_raw = max(1, min(32, (int(window) + 63) // 64, (target_ctas + reqs * hkv - 1) // (reqs * hkv)))
     S = 1 << (s_raw.bit_length() - 1)
     if S < s_raw and S * 2 <= 32 and S * 2 <= max(1, (int(window) + 63) // 64):
@@ -150,7 +151,7 @@ def _flash_draft_local_tc(q, k, v, positions, block_table, cache, window, block_
     block_m = 16 if bl * g <= 16 else 32
     ml = torch.empty((reqs, hkv, bl * g, S, 2), dtype=torch.float32, device=dev)
     acc = torch.empty((reqs, hkv, bl * g, S, dim), dtype=torch.float32, device=dev)
-    out = torch.empty((rows, heads * dim), dtype=torch.bfloat16, device=dev)
+    out = torch.empty((rows, heads * dim), dtype=q.dtype, device=dev)
     scale_log2 = (dim ** -0.5) * _LOG2E
     _draft_local_tc_split_kernel[(reqs, hkv, S)](
         qc, kc, vc, positions, bt, cache, ml, acc,
@@ -182,7 +183,8 @@ def local_block_attention(q, k, v, positions, block_table, cache, window, block_
     if (
         fast_mode != '0'
         and q.is_cuda
-        and q.dtype == k.dtype == v.dtype == cache.dtype == torch.bfloat16
+        and q.dtype == k.dtype == v.dtype == cache.dtype
+        and q.dtype in (torch.bfloat16, torch.float16)
         and dim == 128
         and heads == kv_heads * 3
         and 1 <= block_length <= 8
@@ -194,7 +196,7 @@ def local_block_attention(q, k, v, positions, block_table, cache, window, block_
     ):
         from . import blackwell
         if blackwell.enabled(q):
-            if fast_mode == 'cuda':
+            if fast_mode == 'cuda' or blackwell.is_turing(q.device) or not blackwell.has_tensor_cores(q.device):
                 from . import glue_cuda
                 return glue_cuda.flash_draft_local_g3(
                     q, k, v, positions, block_table, cache, window, block_length
@@ -207,7 +209,8 @@ def local_block_attention(q, k, v, positions, block_table, cache, window, block_
         prepare_window = _default_prepare_window
     if (prepare_window is not None and requests >= 1 and block_length >= 1
             and cache.shape[2] in (16, 32, 64)
-            and block_table.stride(1) == 1 and cache.dtype == k.dtype == torch.bfloat16):
+            and block_table.stride(1) == 1 and cache.dtype == k.dtype
+            and cache.dtype in (torch.bfloat16, torch.float16)):
         keys, values, keep = prepare_window(k, v, positions, block_table, cache, window, block_length, tile=512)
     else:
         anchors = positions.reshape(requests, block_length)[:, :1]

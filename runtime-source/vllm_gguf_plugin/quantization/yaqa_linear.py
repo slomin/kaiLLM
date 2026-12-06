@@ -33,7 +33,12 @@ def configure_yaqa_loading(quant_config, load_spec):
     for path in load_spec.weights_source:
         reader = gguf.GGUFReader(path)
         readers[path] = reader
-        views = gguf_tensor_views(reader.tensors, getattr(load_spec, "gguf_row_splits", None))
+        views = gguf_tensor_views(
+            reader.tensors,
+            getattr(load_spec, "gguf_row_splits", None),
+            row_concats=getattr(load_spec, "gguf_row_concats", None),
+            col_splits=getattr(load_spec, "gguf_col_splits", None),
+        )
         tensor_maps[path] = {tensor.name: tensor for tensor in views}
         profile = read_yaqa_profile(reader)
         if profile is not None:
@@ -79,6 +84,15 @@ def configure_yaqa_loading(quant_config, load_spec):
 
 def get_yaqa_parts(quant_config, prefix):
     """Resolve individual and fused projections without changing shard order."""
+    if getattr(quant_config, "_qwen4_skip_yaqa_temp", False):
+        return None
+    mtp_offset = int(getattr(quant_config, "_qwen4_mtp_layer_offset", 0) or 0)
+    if mtp_offset > 0 and prefix.startswith("mtp.layers."):
+        parts_str = prefix.split(".", 3)
+        if len(parts_str) == 4 and parts_str[2].isdigit():
+            layer_idx = int(parts_str[2])
+            if layer_idx >= mtp_offset:
+                prefix = f"mtp.layers.{layer_idx - mtp_offset}.{parts_str[3]}"
     sources = getattr(quant_config, "yaqa_sources", {})
     direct = prefix + ".weight"
     compact = getattr(quant_config, "compact_gguf", False)

@@ -22,20 +22,10 @@ def is_layer_skipped_gguf(
             for shard_proj_name in fused_mapping[proj_name]
         ]
 
-        is_skipped = None
-        for shard_prefix in shard_prefixes:
-            is_shard_skipped = any(
-                shard_prefix in module_name for module_name in unquantized_modules
-            )
-
-            if is_skipped is None:
-                is_skipped = is_shard_skipped
-            elif is_shard_skipped != is_skipped:
-                raise ValueError(
-                    f"Detected some but not all shards of {prefix} "
-                    "are quantized. All shards of fused layers "
-                    "to have the same precision."
-                )
+        is_skipped = all(
+            any(shard_prefix in module_name for module_name in unquantized_modules)
+            for shard_prefix in shard_prefixes
+        )
     else:
         is_skipped = any(module_name in prefix for module_name in unquantized_modules)
 

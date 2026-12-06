@@ -286,6 +286,41 @@ static inline float round_bf16_f32(float x) {
   return out;
 }
 
+static inline float round_f16_f32(float x) {
+#if defined(__F16C__)
+  return _cvtsh_ss(_cvtss_sh(x, _MM_FROUND_TO_NEAREST_INT));
+#else
+  uint32_t u;
+  std::memcpy(&u, &x, sizeof(u));
+  const uint32_t sign = (u >> 16) & 0x8000u;
+  const uint32_t abs_u = u & 0x7fffffffu;
+  uint16_t h;
+  if (abs_u >= 0x47800000u) {
+    // Inf / NaN / overflow -> saturate to inf (matches IEEE-754 __float2half_rn)
+    h = (abs_u > 0x7f800000u) ? uint16_t(sign | 0x7e00u | ((u >> 13) & 0x01ffu)) : uint16_t(sign | 0x7c00u);
+  } else if (abs_u < 0x38800000u) {
+    // Subnormal or underflow to 0
+    if (abs_u < 0x33000000u) {
+      h = uint16_t(sign);
+    } else {
+      const int shift = 113 - int(abs_u >> 23);
+      uint32_t mant = (abs_u & 0x007fffffu) | 0x00800000u;
+      const uint32_t rbit = 1u << (shift + 12);
+      const uint32_t sticky = mant & (rbit - 1u);
+      uint32_t q = mant >> (shift + 13);
+      if ((mant & rbit) && (sticky || (q & 1u))) ++q;
+      h = uint16_t(sign | q);
+    }
+  } else {
+    uint32_t exp_m = abs_u - 0x38000000u;
+    const uint32_t lsb = (exp_m >> 13) & 1u;
+    exp_m += 0x0fffu + lsb;
+    h = uint16_t(sign | (exp_m >> 13));
+  }
+  return f16_bits_to_f32(h);
+#endif
+}
+
 static inline float ue4m3_half_compute(uint32_t x) {
   if (x == 0u || x == 0x7fu) return 0.f;
   const int e = int((x >> 3) & 0xfu);
@@ -470,6 +505,17 @@ static inline __m256 avx2_round_bf16_ps(__m256 x) {
                                _mm256_set1_epi32(int(0xffff0000u)));
   return _mm256_castsi256_ps(_mm256_blendv_epi8(r, u, is_nan));
 }
+
+static inline __m256 avx2_round_f16_ps(__m256 x) {
+#if defined(__F16C__)
+  return _mm256_cvtph_ps(_mm256_cvtps_ph(x, _MM_FROUND_TO_NEAREST_INT));
+#else
+  alignas(32) float tmp[8];
+  _mm256_store_ps(tmp, x);
+  for (int i = 0; i < 8; ++i) tmp[i] = round_f16_f32(tmp[i]);
+  return _mm256_load_ps(tmp);
+#endif
+}
 #endif
 
 // Ultra-low-latency sense-reversing spin barrier (keeps all threads in 1 pool().run() per layer!)
@@ -580,7 +626,14 @@ static inline void gguf_row_dot_multi(int qtype, const uint8_t* __restrict__ wro
       alignas(32) float w[32];
       for (int k0 = 0; k0 < K; k0 += 32) {
         const uint8_t* bp = wrow + k0 * 2;
+#if defined(__F16C__) && defined(__AVX2__)
+        for (int i = 0; i < 32; i += 8) {
+          __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 2 * i));
+          _mm256_store_ps(w + i, _mm256_cvtph_ps(h));
+        }
+#else
         for (int i = 0; i < 32; ++i) w[i] = load_f16(bp + 2 * i);
+#endif
         for (int g = 0; g < m; ++g) xs[g] = xs_base[g] + k0;
         dot_f32_multi(w, 32, xs, m, acc);
       }
@@ -2410,6 +2463,7 @@ struct FusedWorkState {
   int T;
   int k;
   int pass_index;
+  int act_is_fp16;
 
   // Per-call working arrays (member static, ~5 MB total, zero malloc in hot path)
   alignas(32) float x_f32[kMaxBatchT * 2304];
@@ -2459,6 +2513,25 @@ static inline void bf16_row_to_f32(const uint16_t* __restrict__ src, float* __re
   for (; i < n; ++i) dst[i] = bf16_to_f32(src[i]);
 }
 
+static inline void f16_row_to_f32(const uint16_t* __restrict__ src, float* __restrict__ dst, int n) {
+  int i = 0;
+#if defined(__F16C__) && defined(__AVX2__)
+  for (; i + 8 <= n; i += 8) {
+    __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h));
+  }
+#endif
+  for (; i < n; ++i) dst[i] = f16_bits_to_f32(src[i]);
+}
+
+static inline void act16_row_to_f32(const uint16_t* __restrict__ src, float* __restrict__ dst, int n, int is_fp16) {
+  if (is_fp16) {
+    f16_row_to_f32(src, dst, n);
+  } else {
+    bf16_row_to_f32(src, dst, n);
+  }
+}
+
 static inline void itq_post_row_avx2(float* __restrict__ y, int rows, float inv_sqrt,
                                      const int8_t* __restrict__ sv, const float* __restrict__ pos_e,
                                      const float* __restrict__ ps_e) {
@@ -2494,7 +2567,7 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
       if (idx >= st->num_active_toks) break;
       const int t = st->active_toks[idx];
       float* xf = st->x_f32 + size_t(t) * d.D;
-      bf16_row_to_f32(st->x_bf16 + size_t(t) * d.D, xf, d.D);
+      act16_row_to_f32(st->x_bf16 + size_t(t) * d.D, xf, d.D, st->act_is_fp16);
       if (d.gu.kind == STAGE_ITQ) {
         itq_prep_row_cpu(xf, d.gu.pis, d.gu.su, d.D, d.gu.block_in,
                          st->gu_xq[0] + size_t(t) * d.D,
@@ -2641,7 +2714,8 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
         const __m256 sig_den = _mm256_add_ps(v_one, avx2_exp_ps(_mm256_xor_ps(g, v_neg0)));
         const __m256 act = _mm256_div_ps(_mm256_mul_ps(v_beta, th_g), sig_den);
         const __m256 upv = has_lb ? _mm256_mul_ps(v_lb, avx2_tanh_ps(_mm256_mul_ps(u, v_ilb))) : u;
-        _mm256_storeu_ps(h + i, avx2_round_bf16_ps(_mm256_mul_ps(act, upv)));
+        const __m256 prod = _mm256_mul_ps(act, upv);
+        _mm256_storeu_ps(h + i, st->act_is_fp16 ? avx2_round_f16_ps(prod) : avx2_round_bf16_ps(prod));
       }
 #endif
       for (; i < d.F; ++i) {
@@ -2649,7 +2723,7 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
         const float u = y[i + d.F];
         const float act = d.beta * std::tanh(g * inv_beta) / (1.0f + std::exp(-g));
         const float upv = d.lb > 0.0f ? (d.lb * std::tanh(u * inv_lb)) : u;
-        h[i] = round_bf16_f32(act * upv);
+        h[i] = st->act_is_fp16 ? round_f16_f32(act * upv) : round_bf16_f32(act * upv);
       }
 
       // Prep for ITQ down (if down is ITQ and expert e is not hybrid NVFP4)
@@ -2814,7 +2888,7 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
 
 static void execute_fused_moe_host(const LayerMoEDesc* desc, const uint16_t* x_bf16,
                                    const int32_t* ids, const float* weights, float* out_f32,
-                                   int T, int k, int pass_index) {
+                                   int T, int k, int pass_index, int act_is_fp16 = 0) {
   auto& st = shared_work_state();
   st.desc = desc;
   st.x_bf16 = x_bf16;
@@ -2824,6 +2898,7 @@ static void execute_fused_moe_host(const LayerMoEDesc* desc, const uint16_t* x_b
   st.T = T;
   st.k = k;
   st.pass_index = pass_index;
+  st.act_is_fp16 = act_is_fp16;
 
   const int D = desc->D;
   const int R = T * k;
@@ -2903,12 +2978,13 @@ struct HostMoEJob {
   int32_t T;
   int32_t k;
   int32_t pass_index;
+  int32_t act_is_fp16;
 };
 
 static void host_moe_trampoline(void* user_data) {
   const auto* job = static_cast<const HostMoEJob*>(user_data);
   execute_fused_moe_host(job->desc, job->x_host, job->ids_host, job->w_host, job->out_host,
-                         job->T, job->k, job->pass_index);
+                         job->T, job->k, job->pass_index, job->act_is_fp16);
 }
 
 // ============================================================================
@@ -2990,7 +3066,18 @@ int offload_fused_moe_cpu_sync(const void* desc_ptr, const void* x_bf16, const v
                          static_cast<const uint16_t*>(x_bf16),
                          static_cast<const int32_t*>(ids),
                          static_cast<const float*>(weights),
-                         static_cast<float*>(out_f32), T, k, pass_index);
+                         static_cast<float*>(out_f32), T, k, pass_index, 0);
+  return 0;
+}
+
+int offload_fused_moe_cpu_sync_f16(const void* desc_ptr, const void* x_fp16, const void* ids,
+                                   const void* weights, void* out_f32, int T, int k, int pass_index) {
+  if (T <= 0 || T > kMaxBatchT || k <= 0 || k > kMaxTopK) return -1;
+  execute_fused_moe_host(static_cast<const LayerMoEDesc*>(desc_ptr),
+                         static_cast<const uint16_t*>(x_fp16),
+                         static_cast<const int32_t*>(ids),
+                         static_cast<const float*>(weights),
+                         static_cast<float*>(out_f32), T, k, pass_index, 1);
   return 0;
 }
 
@@ -3017,15 +3104,21 @@ int offload_fused_moe_cuda_async(void* job_ptr, const void* x_dev, const void* i
   return rc;
 }
 
-// Standalone single-stage sync CPU call (for testing individual GGUF/ITQ stages)
-int offload_single_stage_cpu_sync(const void* stage_ptr, const void* iq_ptr, const void* x_bf16,
-                                  const void* ids, void* out_f32, int T, int k, int shared, int pass_index) {
+}  // extern "C"
+
+namespace {
+
+int offload_single_stage_cpu_impl(const void* stage_ptr, const void* iq_ptr, const void* x_16,
+                                  const void* ids, void* out_f32, int T, int k, int shared,
+                                  int pass_index, int act_is_fp16) {
   const auto* sg = static_cast<const StageDesc*>(stage_ptr);
   const auto* iq = static_cast<const IqTables*>(iq_ptr);
   const int n_act = shared ? T : (T * k);
   std::vector<float> xf(size_t(n_act) * sg->cols);
-  const auto* xb = static_cast<const uint16_t*>(x_bf16);
-  for (size_t i = 0; i < xf.size(); ++i) xf[i] = bf16_to_f32(xb[i]);
+  const auto* xb = static_cast<const uint16_t*>(x_16);
+  for (int a = 0; a < n_act; ++a) {
+    act16_row_to_f32(xb + size_t(a) * sg->cols, xf.data() + size_t(a) * sg->cols, sg->cols, act_is_fp16);
+  }
 
   std::vector<int8_t> xq_plain, xq_v4, xq_v2;
   std::vector<float> xs;
@@ -3097,6 +3190,21 @@ int offload_single_stage_cpu_sync(const void* stage_ptr, const void* iq_ptr, con
     }
   }
   return 0;
+}
+
+}  // namespace
+
+extern "C" {
+
+// Standalone single-stage sync CPU calls (for testing individual GGUF/ITQ stages in BF16 or FP16)
+int offload_single_stage_cpu_sync(const void* stage_ptr, const void* iq_ptr, const void* x_bf16,
+                                  const void* ids, void* out_f32, int T, int k, int shared, int pass_index) {
+  return offload_single_stage_cpu_impl(stage_ptr, iq_ptr, x_bf16, ids, out_f32, T, k, shared, pass_index, 0);
+}
+
+int offload_single_stage_cpu_sync_f16(const void* stage_ptr, const void* iq_ptr, const void* x_fp16,
+                                      const void* ids, void* out_f32, int T, int k, int shared, int pass_index) {
+  return offload_single_stage_cpu_impl(stage_ptr, iq_ptr, x_fp16, ids, out_f32, T, k, shared, pass_index, 1);
 }
 
 }  // extern "C"

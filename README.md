@@ -13,6 +13,35 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
+- **December 5, 2026 · Qwen4-35B-A3B (`chimachima` & `dondon`), `--ple`, and Turing `sm_75`.**
+  Added full `Qwen4-35B-A3B` (`qwen4exp`) serving across Blackwell (`sm_120`),
+  Ampere (`sm_86`), and Turing (`sm_75`, including 6 GB GPUs with pageable
+  CPU-RAM expert offloading): supports
+  [Chimachima](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ)
+  (`itq-moe` routed experts + BF16 dense MLP compensators + fused Blackwell
+  SwiGLU ITQ kernels),
+  [Dondon](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF)
+  (stock GGML GGUFs), and split 2-shard GGUFs (`unsloth/Qwen4-35B-A3B-GGUF`)
+  with zero-VRAM host-mmap PLE/Engram loading via `--ple` or
+  `KAILLM_QWEN4_PLE`, built-in `qwen3` reasoning and `qwen3_xml` tool-call
+  parsing, and automatic long-context KV sizing.
+- **December 3, 2026 · RTX 3090 3-track optimizations & Inkling serving UX.**
+  Full 3-track Inkling 2 Mini optimization on 24 GB RTX 3090 (`sm_86`, exact BF16
+  KV cache only): 82-SM attention splits, hybrid `dp4a` + `iq_cuda` decode
+  dispatch, concurrent ITQ+NVFP4 side-stream, Triton BF16 Tensor-Core DSpark
+  verify attention (`1.7–5.2×`), and native Ampere `sm_86` INT8 Tensor Core
+  (`W8A8`) GGUF MoE prefill across all 22 formats under `--trust-me-bro 1|2|3`
+  (exact B1 `+45%–54%`, prefill `+24%–62%`, up to `5,746 tok/s` prefill and
+  `726.6 tok/s` B24 decode, `192.9 tok/s` over 65,536 coding tokens with L3
+  `--dspark K=6`, and `< 0.1%` 16k exact PPL across `Chimachima`, `Dondon`, and
+  `UD-Q4_K_M`). Also adds automatic `--kv-cache-memory-bytes` sizing for large
+  `--max-model-len` (e.g., 131k on `Q3_K_M` without manual KV flags), built-in
+  `--reasoning-parser inkling` and `--tool-call-parser inkling` defaults for
+  Inkling chat, and opt-in `--enable-prefix-caching` (up to `5.5–7.3×` 8k
+  multi-turn and `27×` 16k shared-prefix TTFT speedup, plus verified
+  `--kv-offloading-size` support).
+  [Release notes](docs/release-notes.md#december-3-2026) ·
+  [RTX 3090](speed.md#gpu-3090-1-inkling-dec3)
 - **December 3, 2026 · Available on `main`.** Cross-architecture Inkling 2 Mini
   optimizations across Blackwell (`sm_120` RTX 5090, `sm_121` DGX Spark GB10)
   and Ampere (`sm_86` RTX 3080 10 GB and RTX 3050 6 GB), keeping an exact BF16
@@ -93,6 +122,8 @@ These batch-one decode highlights each use 65,536 output tokens.
 | [RTX 5090](speed.md#gpu-5090-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose / code tokens, `--trust-me-bro 3 --dspark --spec-tokens 6` | 230.2 / 378.2 |
 | [RTX 5080](speed.md#gpu-5080-1-inkling-dec2) | Inkling 2 Mini kaiPTQ `Q2_K_XXS` | 4,096 prose tokens, exact, temperature 1.0 | 119.6 |
 | [RTX 5080](speed.md#gpu-5080-1-model-lfm) | LFM3 1.7B `QAD-Q4_0` | 8,192 code tokens, plain, greedy | 366.0 |
+| [RTX 3090](speed.md#gpu-3090-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XXS` | 4,096 prose / code tokens, exact, temperature 1.0 | 99.4 / 99.4 |
+| [RTX 3090](speed.md#gpu-3090-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose / code tokens, `--trust-me-bro 3 --dspark --spec-tokens 6` | 79.2 / 192.9 |
 | [DGX Spark](speed.md#gpu-dgx-spark-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XXS` | 4,096 prose tokens, exact, temperature 1.0 | 45.4 |
 | [DGX Spark](speed.md#gpu-dgx-spark-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose tokens, `--trust-me-bro 3 --dspark --spec-tokens 6` | 61.4 |
 
@@ -110,6 +141,7 @@ The GPU links open the corresponding results in the speed report.
 | **Qwen3.8 27B** | [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (UD-Q2_K_XL) · [kaitchup/Qwen3.8-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen3.8-27B-chimachima-kaiPTQ) (Q2_K_XXS) | [RTX 3090](speed.md#gpu-3090-1-model-qwen) · [RTX 5080](speed.md#gpu-5080-1-model-qwen) · [RTX 5090](speed.md#gpu-5090-1-model-qwen) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen) |
 | **Inkling 2 Mini** | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (UD-IQ1_M, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL) · [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) (IQ4_NL) · [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) (Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) · [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (Q1_0_XS, Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) | [RTX 3050](speed.md#gpu-3050-1-model-inkling) · [RTX 3060](speed.md#gpu-3060-1-model-inkling) · [RTX 3080](speed.md#gpu-3080-1-model-inkling) · [RTX 3090](speed.md#gpu-3090-1-model-inkling) · [RTX 5070 Ti](speed.md#gpu-5070-ti-1-model-inkling) · [RTX 5080](speed.md#gpu-5080-1-model-inkling) · [RTX 5090](speed.md#gpu-5090-1-model-inkling) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-inkling) · [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) |
 | **Hy4 Flash** | [Xylolabs/Hy4-flash-GGUF](https://huggingface.co/Xylolabs/Hy4-flash-GGUF) (IQ2_M-E4) | [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-hy4) |
+| **Qwen4-35B-A3B** | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [kaitchup/Qwen4-35B-A3B-dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (2-shard) | RTX PRO 6000 · RTX 3090 · RTX 2060 · GTX 1660S |
 
 Earlier measurements cover LFM3 on RTX 3060 and A40 and Qwen3.8 Chimachima
 on RTX 3060. [Earlier short-context benchmarks](speed.md#earlier-short-context-benchmarks)
@@ -191,6 +223,29 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"kaillm","messages":[{"role":"user","content":"What is 6 + 7?"}],"max_tokens":256}'
 ```
 
+### Qwen4-35B-A3B and external Engram (`--ple` / `KAILLM_QWEN4_PLE`)
+
+Single-file `Qwen4-35B-A3B` checkpoints (`chimachima` kaiPTQ and `dondon` GGUF)
+keep the host-mmap PLE/Engram table (`per_layer_token_embd.weight`, 0 MiB VRAM)
+in a separate `.gguf_file` / `.gguf` file. Pass it with `--ple` (local path or
+Hugging Face `owner/repo:path/to/engram.gguf_file`) or `KAILLM_QWEN4_PLE`:
+
+```bash
+# Chimachima kaiPTQ (ITQ routed experts + BF16 dense MLP compensators) with --ple
+kaillm serve kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ:Qwen4-35B-A3B-chimachima-kaiPTQ-Q3_K_S.gguf \
+  --ple unsloth/Qwen4-35B-A3B-GGUF:engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file
+
+# Dondon stock GGUF with local Engram via KAILLM_QWEN4_PLE
+KAILLM_QWEN4_PLE=/path/to/Qwen4-35B-A3B-engram-BF16.gguf_file \
+  kaillm serve /path/to/Qwen4-35B-A3B-dondon-Q3_K_S.gguf
+```
+
+Split 2-shard Qwen4 GGUFs (where shard 2 holds the Engram table) work out of
+the box without `--ple`, and `--ple` / `KAILLM_QWEN4_PLE` overrides shard 2 if
+set. Reasoning (`--reasoning-parser qwen3`) and tool calling
+(`--enable-auto-tool-choice --tool-call-parser qwen3_xml`) are enabled by
+default for the GGUF's Qwen4 chat template.
+
 ### Speculative decoding
 
 | Target | Drafter | Default |
@@ -236,11 +291,13 @@ as DGX Spark skip automatic CPU offloading unless explicitly forced.
 ### Opt-in approximate optimizations (`--trust-me-bro`)
 
 Pass `--trust-me-bro [1|2|3]` (bare `--trust-me-bro` defaults to `1`) to
-`kaillm serve` on Inkling 2 Mini checkpoints on Blackwell GPUs to enable
-opt-in approximate speedups while always keeping an exact BF16 KV cache:
+`kaillm serve` on Inkling 2 Mini checkpoints on Blackwell and Ampere (RTX 3090)
+GPUs to enable opt-in approximate speedups while always keeping an exact BF16
+KV cache:
 
 - **Level 1 (`--trust-me-bro` or `--trust-me-bro 1`, balanced):** CUDA-fused
-  Quest256 BF16 sparse global attention, auto-scaled FP8 prefill MoE, W4A8/W5A8
+  Quest256 BF16 sparse global attention, auto-scaled FP8 prefill MoE on Blackwell
+  (native INT8 Tensor Core `W8A8` GGUF prefill MoE on Ampere `sm_86`), W4A8/W5A8
   INT8 dense and untied `lm_head` projections, and exact speculative
   verification under `--dspark` (`KAILLM_T2_LOSSY_SPEC=0` by default). Preserves
   100% 57k exact-copy prose recall on RTX 5090 with `+0.96%` prose / `+0.05%`
@@ -282,6 +339,30 @@ exact-copy prose recall moves from `100%` (Exact / L1) to `76.6%` (L2) and
 [RTX 5090 results](speed.md#gpu-5090-1-inkling-dec3) ·
 [DGX Spark results](speed.md#gpu-dgx-spark-1-inkling-dec3) ·
 [RTX 5080 results](speed.md#gpu-5080-1-inkling-dec2)
+
+### Inkling chat parsers, auto-KV sizing, and prefix caching
+
+- **Automatic KV sizing for long context:** For default `--max-model-len <= 8192`,
+  `kaillm serve` keeps the existing 2 GiB (`sm_86`) / 4 GiB (`sm_120`/`sm_121`)
+  KV reservation. When `--max-model-len > 8192` is requested without an explicit
+  `--kv-cache-memory-bytes`, the launcher reads the GGUF header and scales the
+  BF16 KV reservation automatically to fit the requested context within available
+  VRAM (for example, `6.88 GiB` for 131k on `Q3_K_M` on an RTX 3090, or raising
+  an actionable error before engine startup if VRAM is insufficient).
+- **Default reasoning & tool parsing:** With the GGUF's standard Inkling chat
+  template, `kaillm serve` enables `--reasoning-parser inkling` and
+  `--enable-auto-tool-choice --tool-call-parser inkling` automatically, cleanly
+  separating `reasoning` / `reasoning_content`, visible `content`, and structured
+  `tool_calls` in both streaming and non-streaming `/v1/chat/completions`
+  responses. Pass `--reasoning-parser none`, `--no-enable-auto-tool-choice`, or
+  custom parser flags to override.
+- **Multi-turn prefix caching & CPU KV offload:** Pass `--enable-prefix-caching`
+  to enable vLLM automatic prefix caching (vLLM aligns Inkling's short-conv
+  cache automatically), cutting multi-turn 8k TTFT by `5.5–7.3×` and 16k
+  shared-prefix TTFT by `25–27×` in both plain and `--dspark` serving. For
+  multi-session host-RAM KV caching, vLLM's CPU offloading also works with
+  `--enable-prefix-caching --extra-vllm-args '["--kv-offloading-size","8"]'`
+  (ensure `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` is unset).
 
 ### LFM3 tools and reasoning
 

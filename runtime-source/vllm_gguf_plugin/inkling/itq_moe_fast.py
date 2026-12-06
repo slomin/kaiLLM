@@ -14,7 +14,7 @@ from ..native.cuda_architecture import bind_library_architecture, device_archite
 from ..quantization.yaqa_cuda import build_cuda_library
 
 SOURCE = Path(__file__).parents[1] / "native/kernels/inkling_itq_moe_fast.cu"
-BUILD_CONTRACT = "sm86-inkling-itq-moe-fast-v5"
+BUILD_CONTRACT = "sm86-inkling-itq-moe-fast-v7-qwen4"
 
 _LIBRARIES: dict[str, ctypes.CDLL] = {}
 _F32_WS: dict[int, torch.Tensor] = {}
@@ -52,6 +52,10 @@ def library(device: torch.device) -> ctypes.CDLL:
         lib.itq_moe_hybrid_post_situ_prep.restype = i
         lib.itq_moe_hybrid_post_combine.argtypes = [p, p, p, p, p, p, p, p, i, i, p]
         lib.itq_moe_hybrid_post_combine.restype = i
+        lib.itq_moe_qwen4_post_swiglu_prep.argtypes = [p, p, p, p, p, p, p, i, i, p]
+        lib.itq_moe_qwen4_post_swiglu_prep.restype = i
+        lib.itq_moe_qwen4_post_combine.argtypes = [p, p, p, p, p, p, i, i, p]
+        lib.itq_moe_qwen4_post_combine.restype = i
         _LIBRARIES[key] = lib
     return _LIBRARIES[key]
 

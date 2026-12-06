@@ -63,6 +63,37 @@ _OFFLOAD_STREAMS: dict[int, torch.cuda.Stream] = {}
 _DMA_STAGING: dict[int, list[torch.Tensor]] = {}
 _IQ_CPU_CACHE: dict[str, Any] = {}
 _HOST_JOBS_KEEP: list[Any] = []
+_PCIE_GBPS_CACHE: dict[int, float] = {}
+
+
+def _measure_pcie_gbps(device: torch.device) -> float:
+    """Measure real pinned H2D PCIe bandwidth once (<1 ms, container-safe, never called inside graph capture)."""
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _PCIE_GBPS_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_current_stream_capturing():
+        return 0.0
+    try:
+        nbytes = 4 * MIB
+        src = torch.empty(nbytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+        dst = torch.empty(nbytes, dtype=torch.uint8, device=device)
+        dst.copy_(src, non_blocking=True)
+        torch.cuda.synchronize(device)
+        ev0 = torch.cuda.Event(enable_timing=True)
+        ev1 = torch.cuda.Event(enable_timing=True)
+        ev0.record()
+        for _ in range(4):
+            dst.copy_(src, non_blocking=True)
+        ev1.record()
+        torch.cuda.synchronize(device)
+        ms = max(ev0.elapsed_time(ev1), 1e-3)
+        gbps = (4.0 * nbytes) / (ms * 1e6)
+        del src, dst
+    except Exception:
+        gbps = 0.0
+    _PCIE_GBPS_CACHE[idx] = gbps
+    return gbps
 
 
 # ============================================================================
@@ -137,6 +168,7 @@ class _HostMoEJobC(ctypes.Structure):
         ("T", ctypes.c_int32),
         ("k", ctypes.c_int32),
         ("pass_index", ctypes.c_int32),
+        ("act_is_fp16", ctypes.c_int32),
     ]
 
 
@@ -177,7 +209,7 @@ def get_cpu_lib() -> ctypes.CDLL | None:
     try:
         src_bytes = _SOURCE.read_bytes()
         arch_tag = f"{platform.machine()}-{os.cpu_count()}"
-        key = hashlib.sha256(src_bytes + arch_tag.encode() + b"-v1").hexdigest()[:20]
+        key = hashlib.sha256(src_bytes + arch_tag.encode() + b"-v2").hexdigest()[:20]
         cache_dir = Path(os.getenv("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "kaillm" / "offload_cpu"
         cache_dir.mkdir(parents=True, exist_ok=True)
         so_path = cache_dir / f"inkling_offload_{key}.so"
@@ -211,10 +243,14 @@ def get_cpu_lib() -> ctypes.CDLL | None:
         lib.offload_has_cuda_bridge.restype = i
         lib.offload_fused_moe_cpu_sync.argtypes = [p, p, p, p, p, i, i, i]
         lib.offload_fused_moe_cpu_sync.restype = i
+        lib.offload_fused_moe_cpu_sync_f16.argtypes = [p, p, p, p, p, i, i, i]
+        lib.offload_fused_moe_cpu_sync_f16.restype = i
         lib.offload_fused_moe_cuda_async.argtypes = [p, p, p, p, p, p]
         lib.offload_fused_moe_cuda_async.restype = i
         lib.offload_single_stage_cpu_sync.argtypes = [p, p, p, p, p, i, i, i, i]
         lib.offload_single_stage_cpu_sync.restype = i
+        lib.offload_single_stage_cpu_sync_f16.argtypes = [p, p, p, p, p, i, i, i, i]
+        lib.offload_single_stage_cpu_sync_f16.restype = i
         _CPU_LIB = lib
         return lib
     except Exception as exc:
@@ -555,7 +591,9 @@ def resolve_offload_mode() -> str:
     return "cpu" if get_cpu_lib() is not None else "zerocopy"
 
 
-def _resolve_kv_and_spec_reserve(total_vram: int) -> tuple[int, int]:
+def _resolve_kv_and_spec_reserve(
+    total_vram: int, device: torch.device | None = None
+) -> tuple[int, int]:
     kv_bytes = 0
     spec_reserve = 0
     try:
@@ -571,7 +609,17 @@ def _resolve_kv_and_spec_reserve(total_vram: int) -> tuple[int, int]:
                     util = float(getattr(cc, "gpu_memory_utilization", 0.85) or 0.85)
                     kv_bytes = int(max(0, total_vram * (1.0 - util)))
             if getattr(vcfg, "speculative_config", None) is not None:
-                default_spec = "960" if total_vram <= 8 * GIB else "550"
+                is_turing = False
+                if device is not None and device.type == "cuda":
+                    try:
+                        from . import blackwell
+                        is_turing = blackwell.is_turing(device)
+                    except Exception:
+                        pass
+                if total_vram <= 8 * GIB:
+                    default_spec = "1152" if is_turing else "960"
+                else:
+                    default_spec = "550"
                 spec_reserve = int(os.environ.get("KAILLM_OFFLOAD_SPEC_RESERVE_MIB", default_spec)) * MIB
     except Exception:
         pass
@@ -580,7 +628,7 @@ def _resolve_kv_and_spec_reserve(total_vram: int) -> tuple[int, int]:
     return kv_bytes, spec_reserve
 
 
-def _default_runtime_reserve_mib(total_vram: int) -> int:
+def _default_runtime_reserve_mib(total_vram: int, device: torch.device | None = None) -> int:
     if total_vram > 8 * GIB:
         return 480
     mbt = 0
@@ -599,6 +647,20 @@ def _default_runtime_reserve_mib(total_vram: int) -> int:
     # allocator fragmentation, freeing +100..160 MiB for extra looped-core experts in VRAM.
     # Multi-seq serving (max_num_seqs >= 4) adds ~40 MiB of scheduler/CUDA-graph buffers.
     seq_pad = 40 if max_seqs >= 4 else 0
+    is_turing = False
+    if device is not None and device.type == "cuda":
+        try:
+            from . import blackwell
+            is_turing = blackwell.is_turing(device)
+        except Exception:
+            pass
+    if is_turing:
+        # Turing 6.1 GB GPUs need extra CUDA driver headroom for Triton JIT load_binary after 16k PPL.
+        if mbt >= 4096:
+            return (960 if exp_seg else 1000) + seq_pad
+        if exp_seg:
+            return (820 if mbt <= 1024 else 840) + seq_pad
+        return 900 + seq_pad
     if mbt >= 4096:
         return (840 if exp_seg else 880) + seq_pad
     if exp_seg:
@@ -676,11 +738,11 @@ def begin_load_plan(model, device: torch.device) -> OffloadPlan:
     free_vram, total_vram, is_unified = _effective_free_vram(device)
     already_alloc = torch.cuda.memory_allocated(device)
     free_plus_model = free_vram + already_alloc
-    kv_bytes, spec_reserve = _resolve_kv_and_spec_reserve(total_vram)
+    kv_bytes, spec_reserve = _resolve_kv_and_spec_reserve(total_vram, device)
 
     # Conservative pre-load fit check: keep >8 GiB GPUs (e.g. 10 GB RTX 3080) 100% VRAM-resident
     # whenever the full model + KV actually fits; 780 MiB on <=8 GiB covers mbt=2048/4096 + ec=8 + eval_ppl.
-    default_reserve = _default_runtime_reserve_mib(total_vram)
+    default_reserve = _default_runtime_reserve_mib(total_vram, device)
     runtime_reserve = int(os.environ.get("KAILLM_OFFLOAD_RESERVE_MIB", str(default_reserve))) * MIB
     non_exp_upper = (int(non_expert_bytes * 1.45) + 192 * MIB) if total_vram <= 8 * GIB else (int(non_expert_bytes * 1.15) + 96 * MIB)
     budget_all = free_plus_model - kv_bytes - spec_reserve - runtime_reserve
@@ -795,8 +857,8 @@ def finalize_load_plan(model, device: torch.device, plan: OffloadPlan) -> Offloa
         for nb, desc in sorted(top_t, key=lambda x: -x[0])[:12]:
             print(f"  top_tensor {nb/MIB:7.1f} MiB  {desc}", file=sys.stderr, flush=True)
 
-    kv_bytes, spec_reserve = _resolve_kv_and_spec_reserve(total_vram)
-    default_reserve = _default_runtime_reserve_mib(total_vram)
+    kv_bytes, spec_reserve = _resolve_kv_and_spec_reserve(total_vram, device)
+    default_reserve = _default_runtime_reserve_mib(total_vram, device)
     runtime_reserve = int(os.environ.get("KAILLM_OFFLOAD_RESERVE_MIB", str(default_reserve))) * MIB
 
     if total_vram <= 8 * GIB:
@@ -831,8 +893,9 @@ def finalize_load_plan(model, device: torch.device, plan: OffloadPlan) -> Offloa
     # (0.00% PPL drift vs stock main!), disable hybrid side-stream (faster on sm_86), and use ec=8
     # (40.5 MiB shared int8 workspace) so VRAM-resident layers avoid 32x ec=4 launch overhead!
     if total_vram <= 8 * GIB:
+        from . import blackwell
         exp_seg = "expandable_segments:true" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "").lower()
-        os.environ.setdefault("KAILLM_ITQ_PREFILL_MODE", "bf16")
+        os.environ.setdefault("KAILLM_ITQ_PREFILL_MODE", "fp16" if blackwell.is_turing(device) else "bf16")
         os.environ.setdefault("KAILLM_ITQ_HYBRID_STREAM", "0")
         os.environ.setdefault("KAILLM_ITQ_PREFILL_E_CHUNK", "8")
         os.environ.setdefault("KAILLM_ITQ_PREFILL_CHUNK_T", "1024" if exp_seg else "512")
@@ -925,7 +988,7 @@ def _get_pinned_scratch(device: torch.device, D: int = 2304, max_T: int = 32, ma
     sc = _SCRATCH_POOLS.get(idx)
     if sc is None:
         sc = {
-            "x": torch.empty((max_T, D), dtype=torch.bfloat16, device="cpu", pin_memory=True),
+            "x": torch.empty((max_T, D), dtype=torch.int16, device="cpu", pin_memory=True),
             "ids": torch.empty((max_T, max_k), dtype=torch.int32, device="cpu", pin_memory=True),
             "w": torch.empty((max_T, max_k), dtype=torch.float32, device="cpu", pin_memory=True),
             "out": torch.empty((max_T, D), dtype=torch.float32, device="cpu", pin_memory=True),
@@ -1229,7 +1292,8 @@ class OffloadedLayerController:
 
         # Build C++ LayerMoEDesc for CPU AVX2+ThreadPool execution
         self._c_desc = None
-        self._jobs: dict[tuple[int, int, int], _HostMoEJobC] = {}
+        self._jobs: dict[tuple[int, int, int, int], _HostMoEJobC] = {}
+        self._pcie_gbps = _measure_pcie_gbps(device) if device.type == "cuda" else 0.0
         if self.mode == "cpu" and get_cpu_lib() is not None:
             self._c_desc = self._build_c_desc()
 
@@ -1299,7 +1363,8 @@ class OffloadedLayerController:
                 gg_st.data = alias
                 # Enable fast CUDA MoE kernels reading over UVA PCIe (0 extra VRAM; used by zerocopy & CPU+UVA hybrid!)
                 from .iq_cuda import can_run_gguf_moe_cuda
-                if (gg_st.data.dtype == torch.uint8 or (gg_st.type == 30 and gg_st.data.dtype == torch.bfloat16)) \
+                if (gg_st.data.dtype == torch.uint8 or (gg_st.type == 30 and gg_st.data.dtype == torch.bfloat16)
+                        or (gg_st.type == 1 and gg_st.data.dtype == torch.float16)) \
                         and can_run_gguf_moe_cuda(gg_st.type, gg_st.cols):
                     gg_st._gguf_moe_cuda = True
                 gg_st.iq_packed = None
@@ -1366,8 +1431,9 @@ class OffloadedLayerController:
         desc.lb = float(self.experts.lb)
         return desc
 
-    def _get_host_job(self, T: int, k: int, pass_index: int) -> _HostMoEJobC:
-        key = (T, k, pass_index)
+    def _get_host_job(self, T: int, k: int, pass_index: int, is_fp16: bool = False) -> _HostMoEJobC:
+        f16_flag = 1 if is_fp16 else 0
+        key = (T, k, pass_index, f16_flag)
         job = self._jobs.get(key)
         if job is None:
             sc = _get_pinned_scratch(self.device, D=self.D)
@@ -1380,6 +1446,7 @@ class OffloadedLayerController:
                 T=T,
                 k=k,
                 pass_index=pass_index,
+                act_is_fp16=f16_flag,
             )
             self._jobs[key] = job
             _HOST_JOBS_KEEP.append(job)
@@ -1412,7 +1479,9 @@ class OffloadedLayerController:
                 run_nvfp4_moe_lut(x, gu.nv_stage.data, ids32, gu.nv_slot, gu.nv_stage.rows, gu.nv_stage.cols, True, k, y_gu)
             xq_dn = torch.empty(R * dn.n // 4, dtype=torch.int32, device=dev)
             xs_dn = torch.empty(R * dn.n // 32, dtype=torch.float32, device=dev)
-            x_dn_nv = torch.empty((R, dn.n), dtype=torch.bfloat16, device=dev) if dn.nv_experts else None
+            nv_dt = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+            x_dn_nv = torch.empty((R, dn.n), dtype=nv_dt, device=dev) if dn.nv_experts else None
+            dec_mode = 4 if (dn.nv_experts and nv_dt == torch.float16) else 0
             _check(flib.itq_moe_hybrid_post_situ_prep(
                 y_gu.data_ptr(), gu.sv.data_ptr(),
                 None if gu.pos is None else gu.pos.data_ptr(),
@@ -1422,7 +1491,7 @@ class OffloadedLayerController:
                 dn.nv_is_u8.data_ptr() if dn.nv_experts else None,
                 xq_dn.data_ptr(), xs_dn.data_ptr(),
                 x_dn_nv.data_ptr() if dn.nv_experts else None,
-                float(self.experts.beta), float(self.experts.lb), R, 0, stream,
+                float(self.experts.beta), float(self.experts.lb), R, dec_mode, stream,
             ), "offload_vram_post_situ_prep")
             del y_gu
             y_dn = dn._run_decode_gemv(xq_dn, xs_dn, R, ids32, R, 1, dev, stream)
@@ -1478,7 +1547,8 @@ class OffloadedLayerController:
         ids32 = ids.reshape(-1).to(torch.int32).contiguous()
         perm, offs = sort_tokens_by_expert(ids32, E)
         perm32 = perm.to(torch.int32)
-        bm = 64 if R >= 8192 else 32
+        from . import blackwell
+        bm = 64 if (R >= 8192 or (not blackwell.has_tensor_cores(dev) and R >= 2048)) else 32
         e_chunk = default_expert_chunk(dev, E)
 
         out = torch.empty((R, rows), dtype=torch.float32, device=dev)
@@ -1506,6 +1576,8 @@ class OffloadedLayerController:
                 dst.copy_(stage._cpu_data[e_start : e_start + e_count], non_blocking=True)
                 evs[slot].record(copy_s)
 
+        # Ensure prior stages/layers on main_s finished reading the shared staging pair before DMA overwrites it.
+        copy_s.wait_stream(main_s)
         if chunks:
             _launch_dma(0)
 
@@ -1546,7 +1618,7 @@ class OffloadedLayerController:
             grouped_moe_triton(
                 xin_fp16, w_chunk, perm32, t0, t1, te,
                 top_k=k, shared_x=shared, x_is_sorted=False, scatter_y=True,
-                scalar_scale=1.0, bm=bm, out=out,
+                scalar_scale=1.0, bm=bm, out=out, offs=offs, e_start=e_start,
             )
         return out
 
@@ -1556,8 +1628,8 @@ class OffloadedLayerController:
         from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
         from . import itq_moe_fast
         from .iq_moe_cuda import get_shared_moe_workspace
-        from .itq_moe import _check, _lib, _lut_neg_safe
-        from .itq_moe_prefill import moe_dense_bf16_fast, moe_dense_i8_blk128
+        from .itq_moe import _check, _default_prefill_mode, _itq_x_dtype, _lib, _lut_neg_safe
+        from .itq_moe_prefill import moe_dense_bf16_fast, moe_dense_fp16_fast, moe_dense_i8_blk128
 
         dev = x.device
         main_s = torch.cuda.current_stream(dev)
@@ -1568,42 +1640,59 @@ class OffloadedLayerController:
         R = T * k
         E = stage.E
 
-        # Prep rotated activations: exact BF16 by default for 0.00% PPL drift vs stock main!
+        # Prep rotated activations: exact BF16 (or FP16 on Turing sm_75) for 0.00% PPL drift vs stock main!
         ids_itq = _lut_neg_safe(stage.itq_id_lut, ids) if stage.nv_experts else ids
         xin, pis_ptr = stage._prepared_input(x, ids_itq, shared)
         rows_act = xin.shape[0]
-        bf16 = 1 if xin.dtype == torch.bfloat16 else 0
-        if xin.dtype not in (torch.bfloat16, torch.float32):
-            xin, bf16 = xin.float(), 0
-        pf_mode = os.getenv("KAILLM_ITQ_PREFILL_MODE", "bf16").strip().lower()
+        xin, x_code = _itq_x_dtype(xin)
+        pf_mode = _default_prefill_mode(dev)
         use_i8 = (pf_mode == "int8_128" and stage.block_in in (128, 256) and stage.n % 128 == 0)
+        use_fp16 = (pf_mode == "fp16")
         if use_i8:
             xq = torch.empty((rows_act, stage.n), dtype=torch.int8, device=dev)
             xs = torch.empty((rows_act, stage.n // 128), dtype=torch.float32, device=dev)
             _check(lib.itq_prep_blk128_i8(
-                xin.data_ptr(), bf16, pis_ptr, stage.su.data_ptr(),
+                xin.data_ptr(), x_code, pis_ptr, stage.su.data_ptr(),
                 xq.data_ptr(), xs.data_ptr(), rows_act, stage.n,
                 xin.stride(0), stage.block_in, main_s.cuda_stream,
             ), "offload_itq_prep_blk128_i8")
             xr = None
+        elif use_fp16:
+            xq = xs = None
+            if stage.block_in in (128, 256):
+                xr = torch.empty((rows_act, stage.n), dtype=torch.float16, device=dev)
+                _check(lib.itq_prep_fast_f16(
+                    xin.data_ptr(), x_code, pis_ptr, stage.su.data_ptr(),
+                    xr.data_ptr(), rows_act, stage.n,
+                    xin.stride(0), stage.block_in, main_s.cuda_stream,
+                ), "offload_itq_prep_fast_f16")
+            else:
+                xr_bf = torch.empty((rows_act, stage.n), dtype=torch.bfloat16, device=dev)
+                _check(lib.itq_prep(
+                    xin.data_ptr(), x_code, pis_ptr, stage.su.data_ptr(), None, None,
+                    xr_bf.data_ptr(), rows_act, stage.n, xin.stride(0), stage.block_in,
+                    0, None, 0, main_s.cuda_stream,
+                ), "offload_itq_prep_bf16")
+                xr = xr_bf.to(torch.float16)
         else:
             xq = xs = None
             xr = torch.empty((rows_act, stage.n), dtype=torch.bfloat16, device=dev)
             if stage.block_in in (128, 256):
                 _check(lib.itq_prep_fast_bf16(
-                    xin.data_ptr(), bf16, pis_ptr, stage.su.data_ptr(),
+                    xin.data_ptr(), x_code, pis_ptr, stage.su.data_ptr(),
                     xr.data_ptr(), rows_act, stage.n,
                     xin.stride(0), stage.block_in, main_s.cuda_stream,
                 ), "offload_itq_prep_fast_bf16")
             else:
                 _check(lib.itq_prep(
-                    xin.data_ptr(), bf16, pis_ptr, stage.su.data_ptr(), None, None,
+                    xin.data_ptr(), x_code, pis_ptr, stage.su.data_ptr(), None, None,
                     xr.data_ptr(), rows_act, stage.n, xin.stride(0), stage.block_in,
                     0, None, 0, main_s.cuda_stream,
                 ), "offload_itq_prep_bf16")
 
         route = (ids_itq if shared else ids_itq.reshape(-1, 1)).to(torch.int32)
-        block_m = 64 if R > 4096 else 32
+        from . import blackwell
+        block_m = 64 if (R > 4096 or (not blackwell.has_tensor_cores(dev) and R >= 2048)) else 32
         if stage.nv_experts:
             route = torch.where(route < 0, torch.full_like(route, E), route)
             sorted_ids, expert_ids, _ = moe_align_block_size(route, block_m, E + 1)
@@ -1638,6 +1727,8 @@ class OffloadedLayerController:
                     dst_w.copy_(stage._cpu_words[w0:w1], non_blocking=True)
                 evs[slot].record(copy_s)
 
+        # Ensure prior stages/layers on main_s finished reading the shared staging pair before DMA overwrites it.
+        copy_s.wait_stream(main_s)
         if chunks:
             _launch_dma(0)
 
@@ -1669,6 +1760,11 @@ class OffloadedLayerController:
             if use_i8:
                 moe_dense_i8_blk128(
                     xq, xs, w8_c, stage.wscale[e0:e1], sorted_ids, eids_c,
+                    stage.m, k if shared else 1, R, block_m=block_m, out=out,
+                )
+            elif use_fp16:
+                moe_dense_fp16_fast(
+                    xr, w8_c, stage.wscale[e0:e1], sorted_ids, eids_c,
                     stage.m, k if shared else 1, R, block_m=block_m, out=out,
                 )
             else:
@@ -1764,7 +1860,7 @@ class OffloadedLayerController:
         """On-demand async PCIe DMA of active ITQ experts into VRAM staging + GPU ITQ GEMV (`dma` mode)."""
         from . import glue as G, itq_moe_fast
         from .iq_cuda import run_nvfp4_moe_lut
-        from .itq_moe import _check, _lib
+        from .itq_moe import _check, _itq_x_dtype, _lib
 
         dev = x.device
         T, k = ids.shape
@@ -1810,14 +1906,11 @@ class OffloadedLayerController:
         flib = itq_moe_fast.library(dev)
 
         # Prep + GEMV gate_up
-        xin = x.contiguous()
-        bf16 = 1 if xin.dtype == torch.bfloat16 else 0
-        if xin.dtype not in (torch.bfloat16, torch.float32):
-            xin, bf16 = xin.float(), 0
+        xin, x_code = _itq_x_dtype(x.contiguous())
         xq = torch.empty(T * gu.n // 4, dtype=torch.int32, device=dev)
         xs = torch.empty(T * gu.n // 32, dtype=torch.float32, device=dev)
         _check(lib.itq_prep_rows_fast(
-            xin.data_ptr(), bf16, None if gu.pis is None else gu.pis.data_ptr(), gu.su.data_ptr(),
+            xin.data_ptr(), x_code, None if gu.pis is None else gu.pis.data_ptr(), gu.su.data_ptr(),
             xq.data_ptr(), xs.data_ptr(), T, gu.n, xin.stride(0), gu.block_in, T, stream,
         ), "dma_itq_prep_gu")
         y_gu = torch.zeros((R, gu.m), dtype=torch.float32, device=dev)
@@ -1839,7 +1932,9 @@ class OffloadedLayerController:
         ids32_orig = torch.where(remapped >= 0, ids.reshape(-1).to(torch.int32), torch.full_like(remapped, -1))
         xq_dn = torch.empty(R * dn.n // 4, dtype=torch.int32, device=dev)
         xs_dn = torch.empty(R * dn.n // 32, dtype=torch.float32, device=dev)
-        x_dn_nv = torch.empty((R, dn.n), dtype=torch.bfloat16, device=dev) if dn.nv_experts else None
+        nv_dt = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+        x_dn_nv = torch.empty((R, dn.n), dtype=nv_dt, device=dev) if dn.nv_experts else None
+        dec_mode = 4 if (dn.nv_experts and nv_dt == torch.float16) else 0
         _check(flib.itq_moe_hybrid_post_situ_prep(
             y_gu.data_ptr(), gu.sv.data_ptr(),
             None if gu.pos is None else gu.pos.data_ptr(),
@@ -1848,7 +1943,7 @@ class OffloadedLayerController:
             dn.nv_is_u8.data_ptr() if dn.nv_experts else None,
             xq_dn.data_ptr(), xs_dn.data_ptr(),
             x_dn_nv.data_ptr() if dn.nv_experts else None,
-            float(self.experts.beta), float(self.experts.lb), R, 0, stream,
+            float(self.experts.beta), float(self.experts.lb), R, dec_mode, stream,
         ), "dma_itq_post_situ")
         del y_gu
 
@@ -1885,27 +1980,31 @@ class OffloadedLayerController:
         """Choose how many of the k active experts run on GPU PCIe UVA concurrently with CPU DDR4.
 
         Zero extra VRAM, zero host sync, 100% CUDA-Graph capturable! Combines DDR4 CPU compute
-        + PCIe x4 GPU UVA simultaneously on 100% host-only layers (e.g., 5 CPU + 3 UVA on ITQ cuts
-        layer time from 4.65 ms -> ~2.9 ms = 1.6x faster!).
+        + GPU PCIe UVA simultaneously on 100% host-only layers (e.g., on PCIe x16 10.4 GB/s Turing
+        GPUs, 4 CPU + 4 UVA cuts offloaded layer latency 1.5-2.1x across B1, B4, and DSpark K=5!).
         """
-        if self.has_vram or k <= 1 or T > 4:
+        if self.has_vram or k <= 1 or T > 8:
             return 0
-        raw = os.environ.get("KAILLM_OFFLOAD_HYBRID_UVA_SLOTS", "0").strip().lower()
+        from . import blackwell
+        default_raw = "auto" if blackwell.is_turing(self.device) else "0"
+        raw = os.environ.get("KAILLM_OFFLOAD_HYBRID_UVA_SLOTS", default_raw).strip().lower()
         if raw != "auto":
             try:
                 return max(0, min(k - 1, int(raw)))
             except ValueError:
                 return 0
-        # ITQ stages: v2 AVX2 CPU ~2.53 ms (8 exp), UVA ~1.0 ms/exp -> 6 CPU + 2 UVA = ~2.42 ms!
+        fast_pcie = self._pcie_gbps >= 6.0
+        # ITQ stages: on fast PCIe (>=6 GB/s) 4 CPU + 4 UVA hits 0.62-1.08ms/layer (2.1x faster!);
+        # on slow PCIe x4 (<6 GB/s, e.g. RTX 3050 2.7 GB/s), stay conservative at 2 UVA slots.
         if self.experts.itq_gate_up is not None and self.experts.itq_down is not None:
-            return min(2, k - 1)
-        # Compact 1-2.5 bit GGUF stages (Q1_0=41, Q2_0=42, IQ1_S=19, IQ1_M=29, IQ2_*=16,17,22):
-        # CPU ~2.6 ms (8 exp), UVA ~10.5 ms (8 exp) -> 7 CPU + 1 UVA = ~2.3 ms!
+            return min(4 if fast_pcie else 2, k - 1)
         gu, dn = self.experts.gate_up, self.experts.down
-        compact_types = {16, 17, 19, 22, 29, 41, 42}
-        if gu is not None and dn is not None and gu._gguf_moe_cuda and dn._gguf_moe_cuda \
-                and gu.type in compact_types and dn.type in compact_types:
-            return min(1, k - 1)
+        if gu is not None and dn is not None and gu._gguf_moe_cuda and dn._gguf_moe_cuda:
+            if fast_pcie:
+                return min(4, k - 1)
+            compact_types = {16, 17, 19, 22, 29, 41, 42}
+            if gu.type in compact_types and dn.type in compact_types:
+                return min(1, k - 1)
         return 0
 
     def forward(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
@@ -1943,11 +2042,15 @@ class OffloadedLayerController:
         cpu_max_t = int(os.environ.get("KAILLM_OFFLOAD_CPU_MAX_T", "16"))
         if self.mode == "cpu" and T <= cpu_max_t and self._c_desc is not None and x.is_cuda:
             lib = get_cpu_lib()
-            xin = x if (x.dtype == torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
+            is_f16 = (x.dtype == torch.float16)
+            if is_f16:
+                xin = x if x.is_contiguous() else x.contiguous()
+            else:
+                xin = x if (x.dtype == torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
             ids32 = ids if (ids.dtype == torch.int32 and ids.is_contiguous()) else ids.to(torch.int32).contiguous()
             w32 = weights if (weights.dtype == torch.float32 and weights.is_contiguous()) else weights.float().contiguous()
             pidx = -1 if pass_index is None else int(pass_index)
-            job = self._get_host_job(T, k, pidx)
+            job = self._get_host_job(T, k, pidx, is_f16)
             out_cpu = torch.empty((T, self.D), dtype=torch.float32, device=dev)
 
             if not self.has_vram:
@@ -1959,7 +2062,7 @@ class OffloadedLayerController:
                     w_cpu = w32[:, :k_cpu].contiguous()
                     ids_uva = ids32[:, k_cpu:].contiguous()
                     w_uva = w32[:, k_cpu:].contiguous()
-                    job_cpu = self._get_host_job(T, k_cpu, pidx)
+                    job_cpu = self._get_host_job(T, k_cpu, pidx, is_f16)
                     main_s = torch.cuda.current_stream(dev)
                     off_s = _get_offload_stream(dev)
                     ev_start = torch.cuda.Event()
@@ -2175,6 +2278,8 @@ class OffloadedLayerController:
                 dst_dn.copy_(dn_st._cpu_data[e0:e1], non_blocking=True)
                 evs[slot].record(copy_s)
 
+        # Ensure prior stages/layers on main_s finished reading the shared staging pair before DMA overwrites it.
+        copy_s.wait_stream(main_s)
         _launch_dma(0)
 
         for ci, (e0, e1, r0, r1) in enumerate(chunks):
@@ -2188,7 +2293,8 @@ class OffloadedLayerController:
             perm_sub_l = perm_sub.long()
             ids_sub = ids32[perm_sub_l]
             offs_local = (offs[e0:e1] - r0).contiguous()
-            bm = 64 if R_sub >= 1024 else 32
+            from . import blackwell
+            bm = 64 if (R_sub >= 1024 or (not blackwell.has_tensor_cores(dev) and R_sub >= 512)) else 32
             t0, t1, te = build_expert_tiles_chunk_gpu(offs_local, R_sub, 0, ec, bm)
 
             main_s.wait_event(evs[slot])
@@ -2204,7 +2310,7 @@ class OffloadedLayerController:
             gu_sub = grouped_moe_triton(
                 xin_fp16, w_gu_c, perm_sub, t0, t1, te,
                 top_k=k, shared_x=True, x_is_sorted=False, scatter_y=False,
-                scalar_scale=1.0, bm=bm,
+                scalar_scale=1.0, bm=bm, offs=offs_local, e_start=0,
             )
 
             # 2. SITU epilogue -> compact sorted [R_sub, F] FP16
@@ -2221,7 +2327,7 @@ class OffloadedLayerController:
             y_sub = grouped_moe_triton(
                 h_sub_fp16, w_dn_c, perm_sub, t0, t1, te,
                 top_k=1, shared_x=False, x_is_sorted=True, scatter_y=False,
-                scalar_scale=1.0, bm=bm,
+                scalar_scale=1.0, bm=bm, offs=offs_local, e_start=0,
             )
             del h_sub_fp16
 
@@ -2242,18 +2348,21 @@ class OffloadedLayerController:
         from . import glue as G, itq_moe_fast
         from .iq_cuda import run_iq_moe_cuda, sort_tokens_by_expert
         from .iq_moe_cuda import get_shared_moe_workspace
-        from .itq_moe import _check, _lib
-        from .itq_moe_prefill import moe_dense_bf16_fast
+        from .itq_moe import _check, _default_prefill_mode, _itq_x_dtype, _lib
+        from .itq_moe_prefill import moe_dense_bf16_fast, moe_dense_fp16_fast
 
         gu = self.experts.itq_gate_up
         dn = self.experts.itq_down
-        # Fallback if gate_up has per-expert pis (not used in Inkling-2-Mini) or non-bf16 prefill mode requested
+        # Fallback if gate_up has per-expert pis (not used in Inkling-2-Mini) or non-bf16/fp16 prefill mode requested
         if gu.pis is not None and gu.pis.dim() == 2:
             return None
-        if os.getenv("KAILLM_ITQ_PREFILL_MODE", "bf16").strip().lower() != "bf16":
-            return None
-
         dev = x.device
+        pf_mode = _default_prefill_mode(dev)
+        if pf_mode not in ("bf16", "fp16"):
+            return None
+        use_fp16 = (pf_mode == "fp16")
+        moe_dense_fn = moe_dense_fp16_fast if use_fp16 else moe_dense_bf16_fast
+
         main_s = torch.cuda.current_stream(dev)
         copy_s = _get_offload_stream(dev)
         lib = _lib(dev)
@@ -2268,23 +2377,35 @@ class OffloadedLayerController:
         if not offs_cpu or offs_cpu[-1] == 0:
             return out if target_dtype == torch.float32 else out.to(target_dtype)
 
-        # Prep rotated BF16 input for gate_up ONCE across all T tokens (only ~9 MiB at T=2048!)
-        xin_gu = x.contiguous()
-        bf16_gu = 1 if xin_gu.dtype == torch.bfloat16 else 0
-        if xin_gu.dtype not in (torch.bfloat16, torch.float32):
-            xin_gu, bf16_gu = xin_gu.float(), 0
+        # Prep rotated BF16/FP16 input for gate_up ONCE across all T tokens (only ~9 MiB at T=2048!)
+        xin_gu, x_code_gu = _itq_x_dtype(x.contiguous())
         pis_gu_ptr = None if gu.pis is None else gu.pis.data_ptr()
-        xr_gu = torch.empty((T, gu.n), dtype=torch.bfloat16, device=dev)
-        if gu.block_in in (128, 256):
-            _check(lib.itq_prep_fast_bf16(
-                xin_gu.data_ptr(), bf16_gu, pis_gu_ptr, gu.su.data_ptr(),
-                xr_gu.data_ptr(), T, gu.n, xin_gu.stride(0), gu.block_in, main_s.cuda_stream,
-            ), "offload_fused_itq_prep_gu")
+        if use_fp16:
+            if gu.block_in in (128, 256):
+                xr_gu = torch.empty((T, gu.n), dtype=torch.float16, device=dev)
+                _check(lib.itq_prep_fast_f16(
+                    xin_gu.data_ptr(), x_code_gu, pis_gu_ptr, gu.su.data_ptr(),
+                    xr_gu.data_ptr(), T, gu.n, xin_gu.stride(0), gu.block_in, main_s.cuda_stream,
+                ), "offload_fused_itq_prep_gu_f16")
+            else:
+                xr_bf = torch.empty((T, gu.n), dtype=torch.bfloat16, device=dev)
+                _check(lib.itq_prep(
+                    xin_gu.data_ptr(), x_code_gu, pis_gu_ptr, gu.su.data_ptr(), None, None,
+                    xr_bf.data_ptr(), T, gu.n, xin_gu.stride(0), gu.block_in, 0, None, 0, main_s.cuda_stream,
+                ), "offload_fused_itq_prep_gu_gen")
+                xr_gu = xr_bf.to(torch.float16)
         else:
-            _check(lib.itq_prep(
-                xin_gu.data_ptr(), bf16_gu, pis_gu_ptr, gu.su.data_ptr(), None, None,
-                xr_gu.data_ptr(), T, gu.n, xin_gu.stride(0), gu.block_in, 0, None, 0, main_s.cuda_stream,
-            ), "offload_fused_itq_prep_gu_gen")
+            xr_gu = torch.empty((T, gu.n), dtype=torch.bfloat16, device=dev)
+            if gu.block_in in (128, 256):
+                _check(lib.itq_prep_fast_bf16(
+                    xin_gu.data_ptr(), x_code_gu, pis_gu_ptr, gu.su.data_ptr(),
+                    xr_gu.data_ptr(), T, gu.n, xin_gu.stride(0), gu.block_in, main_s.cuda_stream,
+                ), "offload_fused_itq_prep_gu")
+            else:
+                _check(lib.itq_prep(
+                    xin_gu.data_ptr(), x_code_gu, pis_gu_ptr, gu.su.data_ptr(), None, None,
+                    xr_gu.data_ptr(), T, gu.n, xin_gu.stride(0), gu.block_in, 0, None, 0, main_s.cuda_stream,
+                ), "offload_fused_itq_prep_gu_gen")
 
         e_chunk = int(os.environ.get("KAILLM_OFFLOAD_ITQ_PREFILL_E_CHUNK", "8"))
         chunks = []
@@ -2324,6 +2445,8 @@ class OffloadedLayerController:
                     stgs[slot][gn * 4 : (gn + dn_n) * 4].view(torch.int32).copy_(dn._cpu_words[dw0:dw1], non_blocking=True)
                 evs[slot].record(copy_s)
 
+        # Ensure prior stages/layers on main_s finished reading the shared staging pair before DMA overwrites it.
+        copy_s.wait_stream(main_s)
         _launch_dma(0)
 
         t4_gu, t2_gu = gu.tables.get(4), gu.tables.get(2)
@@ -2342,7 +2465,8 @@ class OffloadedLayerController:
             ids_sub = ids32[perm_sub_l]
             tok_sub = (perm_sub // k).long()
             local_ids = (ids_sub - e0).to(torch.int32)
-            bm = 64 if R_sub >= 1024 else 32
+            from . import blackwell
+            bm = 64 if (R_sub >= 1024 or (not blackwell.has_tensor_cores(dev) and R_sub >= 512)) else 32
 
             nv_gu_e = [e for e in range(e0, e1) if gu.codes_host[e] == 0] if gu.nv_experts else []
             nv_dn_e = [e for e in range(e0, e1) if dn.codes_host[e] == 0] if dn.nv_experts else []
@@ -2378,7 +2502,7 @@ class OffloadedLayerController:
             ), "offload_fused_itq_dec_gu")
             xr_sub = xr_gu[tok_sub]
             gu_sub = torch.zeros((R_sub, gu.m), dtype=torch.float32, device=dev) if nv_gu_e else None
-            gu_sub = moe_dense_bf16_fast(
+            gu_sub = moe_dense_fn(
                 xr_sub, w8_gu, gu.wscale[e0:e1], s_ids_gu, e_ids_gu, gu.m, 1, R_sub, block_m=bm, out=gu_sub,
             )
             del xr_sub
@@ -2412,20 +2536,33 @@ class OffloadedLayerController:
 
             # 3. Prep down input & decode down ITQ weights (reuses shared int8 workspace!)
             hin_dn, pis_dn_ptr = dn._prepared_input(h_sub, ids_sub.view(-1, 1), False)
-            bf16_dn = 1 if hin_dn.dtype == torch.bfloat16 else 0
-            if hin_dn.dtype not in (torch.bfloat16, torch.float32):
-                hin_dn, bf16_dn = hin_dn.float(), 0
-            xr_dn = torch.empty((R_sub, dn.n), dtype=torch.bfloat16, device=dev)
-            if dn.block_in in (128, 256):
-                _check(lib.itq_prep_fast_bf16(
-                    hin_dn.data_ptr(), bf16_dn, pis_dn_ptr, dn.su.data_ptr(),
-                    xr_dn.data_ptr(), R_sub, dn.n, hin_dn.stride(0), dn.block_in, c_stream,
-                ), "offload_fused_itq_prep_dn")
+            hin_dn, h_code_dn = _itq_x_dtype(hin_dn)
+            if use_fp16:
+                if dn.block_in in (128, 256):
+                    xr_dn = torch.empty((R_sub, dn.n), dtype=torch.float16, device=dev)
+                    _check(lib.itq_prep_fast_f16(
+                        hin_dn.data_ptr(), h_code_dn, pis_dn_ptr, dn.su.data_ptr(),
+                        xr_dn.data_ptr(), R_sub, dn.n, hin_dn.stride(0), dn.block_in, c_stream,
+                    ), "offload_fused_itq_prep_dn_f16")
+                else:
+                    xr_bf = torch.empty((R_sub, dn.n), dtype=torch.bfloat16, device=dev)
+                    _check(lib.itq_prep(
+                        hin_dn.data_ptr(), h_code_dn, pis_dn_ptr, dn.su.data_ptr(), None, None,
+                        xr_bf.data_ptr(), R_sub, dn.n, hin_dn.stride(0), dn.block_in, 0, None, 0, c_stream,
+                    ), "offload_fused_itq_prep_dn_gen")
+                    xr_dn = xr_bf.to(torch.float16)
             else:
-                _check(lib.itq_prep(
-                    hin_dn.data_ptr(), bf16_dn, pis_dn_ptr, dn.su.data_ptr(), None, None,
-                    xr_dn.data_ptr(), R_sub, dn.n, hin_dn.stride(0), dn.block_in, 0, None, 0, c_stream,
-                ), "offload_fused_itq_prep_dn_gen")
+                xr_dn = torch.empty((R_sub, dn.n), dtype=torch.bfloat16, device=dev)
+                if dn.block_in in (128, 256):
+                    _check(lib.itq_prep_fast_bf16(
+                        hin_dn.data_ptr(), h_code_dn, pis_dn_ptr, dn.su.data_ptr(),
+                        xr_dn.data_ptr(), R_sub, dn.n, hin_dn.stride(0), dn.block_in, c_stream,
+                    ), "offload_fused_itq_prep_dn")
+                else:
+                    _check(lib.itq_prep(
+                        hin_dn.data_ptr(), h_code_dn, pis_dn_ptr, dn.su.data_ptr(), None, None,
+                        xr_dn.data_ptr(), R_sub, dn.n, hin_dn.stride(0), dn.block_in, 0, None, 0, c_stream,
+                    ), "offload_fused_itq_prep_dn_gen")
 
             woff_dn_c = woff_dn_bufs[slot][:ec]
             woff_dn_c.copy_(dn.woff[e0:e1] - dw0)
@@ -2438,7 +2575,7 @@ class OffloadedLayerController:
             comp_evs[slot].record(main_s)
 
             y_sub = torch.zeros((R_sub, dn.m), dtype=torch.float32, device=dev) if nv_dn_e else None
-            y_sub = moe_dense_bf16_fast(
+            y_sub = moe_dense_fn(
                 xr_dn, w8_dn, dn.wscale[e0:e1], s_ids_dn, e_ids_dn, dn.m, 1, R_sub, block_m=bm, out=y_sub,
             )
             del xr_dn

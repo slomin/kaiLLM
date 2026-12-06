@@ -227,20 +227,35 @@ def quantize_weight_to_humming(
 
 @torch.no_grad()
 def optimize_dspark_model(model) -> None:
-    """Fold Markov head into vocab space and quantize DSpark draft weights via Humming."""
+    """Fold Markov head into vocab space and quantize DSpark draft weights via Humming (when Tensor Cores exist)."""
     if os.environ.get("KAILLM_DSPARK_QUANT", "1") == "0":
-        return
-    if not humming_available():
         return
     c = model.config
     first_param = next(model.parameters())
     if not first_param.is_cuda:
         return
-    dtype = torch.bfloat16
+    from . import blackwell
+    dev = first_param.device
+    # Note: model.model.embed_norm may be shared FP32 from target, so inspect lm_head / 16-bit params first!
+    lm_qm_dt = getattr(getattr(getattr(model, "lm_head", None), "quant_method", None), "params_dtype", None)
+    lp_dt = getattr(getattr(model, "logits_processor", None), "head_dtype", None)
+    if lm_qm_dt in (torch.bfloat16, torch.float16):
+        dtype = lm_qm_dt
+    elif lp_dt in (torch.bfloat16, torch.float16):
+        dtype = lp_dt
+    else:
+        dtype = next(
+            (p.dtype for p in model.parameters() if p.dtype in (torch.bfloat16, torch.float16)),
+            torch.bfloat16,
+        )
+    use_humming = (
+        humming_available()
+        and blackwell.has_tensor_cores(dev)
+        and (not blackwell.is_turing(dev) or os.environ.get("KAILLM_TURING_HUMMING", "0") == "1")
+    )
     use_i8 = os.environ.get("KAILLM_DSPARK_INT8", "1") != "0"
     a_quant = "int8" if use_i8 else None
 
-    from . import blackwell
     tmb_level = blackwell.trust_me_bro_level()
     # 1. Exact GPU folding of unfolded Markov head (Q4 Humming matches Q8 acceptance while halving VRAM & bandwidth)
     default_markov_bits = "4"
@@ -248,14 +263,25 @@ def optimize_dspark_model(model) -> None:
     markov_topk = int(os.environ.get("KAILLM_DSPARK_MARKOV_TOPK", "0"))
 
     def _pack_markov_q4_rowmajor(w_f: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Pack [V, 256] into row-major symmetric INT4 [V, 128] uint8 + [V, 8] bf16 scale (28.9 MB)."""
+        """Pack [V, 256] into row-major symmetric INT4 [V, 128] uint8 + [V, 8] 16-bit scale (28.9 MB)."""
         V_rows, R_cols = w_f.shape
         wg = w_f.float().reshape(V_rows, R_cols // 32, 32)
         amax = wg.abs().amax(dim=-1).clamp_min(1e-8)
-        sc = (amax / 7.0).to(torch.bfloat16)
+        sc = (amax / 7.0).to(dtype)
         q = (wg / sc.float().unsqueeze(-1)).round().clamp(-7, 7).to(torch.int16) + 8
         q_u8 = (q[..., 0::2] | (q[..., 1::2] << 4)).to(torch.uint8).reshape(V_rows, R_cols // 2).contiguous()
         return q_u8, sc.contiguous()
+
+    def _try_humming(weight, *, bits, return_tuple=False, bias=None):
+        if not use_humming:
+            return None
+        try:
+            return quantize_weight_to_humming(
+                weight, bits=bits, group_size=32, dtype=dtype,
+                return_tuple=return_tuple, bias=bias, a_quant=a_quant,
+            )
+        except ValueError:
+            return None
 
     if not model.markov.folded and model.lm_head is not None and os.environ.get("KAILLM_DSPARK_FOLD", "1") != "0":
         V = int(c.unpadded_vocab_size)
@@ -280,9 +306,10 @@ def optimize_dspark_model(model) -> None:
             model.markov.register_buffer("folded_w_s", ws)
             model.markov.topk_cand = markov_topk
         else:
-            folded_lin = quantize_weight_to_humming(
-                w_folded, bits=markov_bits, group_size=32, dtype=dtype, return_tuple=False, a_quant=a_quant,
-            )
+            folded_lin = _try_humming(w_folded, bits=markov_bits, return_tuple=False)
+            if folded_lin is None:
+                folded_lin = nn.Linear(rank, V, bias=False, device=dev, dtype=dtype)
+                folded_lin.weight.copy_(w_folded)
             del w_folded
             model.markov.output = folded_lin
         model.markov.register_buffer("folded_bias", b_folded)
@@ -304,29 +331,30 @@ def optimize_dspark_model(model) -> None:
             model.markov.register_buffer("folded_w_q4", wq4)
             model.markov.register_buffer("folded_w_s", ws)
             model.markov.topk_cand = markov_topk
-        else:
-            folded_lin = quantize_weight_to_humming(
-                w_folded, bits=markov_bits, group_size=32, dtype=dtype, return_tuple=False, a_quant=a_quant,
-            )
-            model.markov.output = folded_lin
-        if b_folded is not None:
-            model.markov.register_buffer("folded_bias", b_folded)
+            if b_folded is not None:
+                model.markov.register_buffer("folded_bias", b_folded)
+        elif use_humming:
+            folded_lin = _try_humming(w_folded, bits=markov_bits, return_tuple=False)
+            if folded_lin is not None:
+                model.markov.output = folded_lin
+                if b_folded is not None:
+                    model.markov.register_buffer("folded_bias", b_folded)
 
     # 1b. Exact algebraic split of Markov joint_proj (7x smaller L2-resident GEMV in sequential loop)
     if hasattr(model.markov, "split_joint_exact") and os.environ.get("KAILLM_DSPARK_SPLIT_JOINT", "1") != "0":
         model.markov.split_joint_exact()
 
-    # 2. Quantize all 3 DraftLayer linears from BF16 (524 MB) to Humming (uint5+int8 exact; uint4+int8 at L3/GB10)
+    # 2. Quantize all 3 DraftLayer linears from 16-bit (524 MB) to Humming (when Tensor Cores exist)
     default_draft_bits = "4" if tmb_level >= 3 else "5"
     draft_bits = int(os.environ.get("KAILLM_DSPARK_BITS", default_draft_bits))
-    if draft_bits in (4, 5, 8):
+    if use_humming and draft_bits in (4, 5, 8):
         for layer in model.model.layers:
             # context_kv: nn.Linear -> Tensor
             if isinstance(layer.context_kv, nn.Linear):
-                layer.context_kv = quantize_weight_to_humming(
-                    layer.context_kv.weight, bits=draft_bits, group_size=32, dtype=dtype,
-                    return_tuple=False, bias=layer.context_kv.bias, a_quant=a_quant,
-                )
+                repl = _try_humming(layer.context_kv.weight, bits=draft_bits,
+                                    return_tuple=False, bias=layer.context_kv.bias)
+                if repl is not None:
+                    layer.context_kv = repl
             # vLLM attention & MLP linears -> (Tensor, None)
             for parent, attr in (
                 (layer.self_attn, "qkv_proj"),
@@ -337,9 +365,7 @@ def optimize_dspark_model(model) -> None:
                 mod = getattr(parent, attr)
                 if hasattr(mod, "weight") and mod.weight is not None and not isinstance(mod, HummingLinearAdapter):
                     b = getattr(mod, "bias", None)
-                    setattr(
-                        parent, attr,
-                        quantize_weight_to_humming(mod.weight, bits=draft_bits, group_size=32,
-                                                   dtype=dtype, return_tuple=True, bias=b, a_quant=a_quant),
-                    )
+                    repl = _try_humming(mod.weight, bits=draft_bits, return_tuple=True, bias=b)
+                    if repl is not None:
+                        setattr(parent, attr, repl)
     torch.cuda.empty_cache()

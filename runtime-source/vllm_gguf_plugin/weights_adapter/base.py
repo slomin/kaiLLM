@@ -30,6 +30,10 @@ class GGUFLoadSpec:
     compact_gguf: bool | None = None
     # Fused GGUF matrix -> ordered (logical tensor name, output rows) slices.
     gguf_row_splits: dict[str, tuple[tuple[str, int], ...]] | None = None
+    # Logical concatenated GGUF matrix -> ordered source GGUF tensor names (row axis).
+    gguf_row_concats: dict[str, tuple[str, ...]] | None = None
+    # Fused GGUF matrix -> ordered (logical tensor name, input cols) slices.
+    gguf_col_splits: dict[str, tuple[tuple[str, int], ...]] | None = None
 
 
 class BaseGGUFWeightsAdapter(ABC):

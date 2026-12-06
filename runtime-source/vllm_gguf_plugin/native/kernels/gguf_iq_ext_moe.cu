@@ -58,6 +58,27 @@ __device__ __forceinline__ void load_bf16x8(const __nv_bfloat16* p, float (&x)[8
   }
 }
 
+__device__ __forceinline__ void load_actx4(const __nv_bfloat16* p, float (&x)[4]) { load_bf16x4(p, x); }
+__device__ __forceinline__ void load_actx4(const __half* p, float (&x)[4]) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(p);
+  const __half2* h = reinterpret_cast<const __half2*>(&raw);
+  float2 f0 = __half22float2(h[0]);
+  float2 f1 = __half22float2(h[1]);
+  x[0] = f0.x; x[1] = f0.y; x[2] = f1.x; x[3] = f1.y;
+}
+
+__device__ __forceinline__ void load_actx8(const __nv_bfloat16* p, float (&x)[8]) { load_bf16x8(p, x); }
+__device__ __forceinline__ void load_actx8(const __half* p, float (&x)[8]) {
+  const uint4 raw = *reinterpret_cast<const uint4*>(p);
+  const __half2* h = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float2 f = __half22float2(h[i]);
+    x[2 * i] = f.x;
+    x[2 * i + 1] = f.y;
+  }
+}
+
 __device__ __forceinline__ void store_fp16x8(__half* dst, const float (&w)[8]) {
   __half2 h[4];
 #pragma unroll
@@ -71,6 +92,16 @@ __device__ __forceinline__ void store_fp8x8(__nv_fp8_e4m3* dst, const float (&w)
   for (int i = 0; i < 8; ++i) {
     float v = fminf(fmaxf(w[i], -448.f), 448.f);
     b[i] = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+  }
+  *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(b);
+}
+
+__device__ __forceinline__ void store_i8x8(int8_t* dst, const float (&w)[8]) {
+  int8_t b[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int q = __float2int_rn(fminf(fmaxf(w[i], -127.f), 127.f));
+    b[i] = static_cast<int8_t>(q);
   }
   *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(b);
 }
@@ -231,9 +262,9 @@ __device__ __forceinline__ void decode_iq256_lane(
   }
 }
 
-template <int KIND, int WARPS>
+template <int KIND, int WARPS, typename ActT = __nv_bfloat16>
 __global__ void __launch_bounds__(WARPS * 32)
-iq256_moe_gemv_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w,
+iq256_moe_gemv_kernel(const ActT* __restrict__ x, const uint8_t* __restrict__ w,
                       const int* __restrict__ ids, const uint8_t* __restrict__ grid,
                       const uint8_t* __restrict__ ksigns, float* __restrict__ y,
                       int R, int act_div, int rows, int K) {
@@ -248,13 +279,13 @@ iq256_moe_gemv_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __rest
   constexpr int BB = iq_block_bytes<KIND>();
   const int n_sb = K >> 8;
   const uint8_t* wrow = w + (size_t(e) * rows + r) * (size_t(n_sb) * BB);
-  const __nv_bfloat16* xrow = x + size_t(route / act_div) * K;
+  const ActT* xrow = x + size_t(route / act_div) * K;
 
   float acc = 0.f;
   for (int sb = 0; sb < n_sb; ++sb) {
     float wv[8], xv[8], scale;
     decode_iq256_lane<KIND>(wrow + size_t(sb) * BB, lane, grid, ksigns, wv, scale);
-    load_bf16x8(xrow + sb * 256 + lane * 8, xv);
+    load_actx8(xrow + sb * 256 + lane * 8, xv);
     float sub = 0.f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) sub = fmaf(wv[i], xv[i], sub);
@@ -264,9 +295,9 @@ iq256_moe_gemv_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __rest
   if (lane == 0) y[size_t(route) * rows + r] = acc;
 }
 
-template <int KIND, int WARPS, int BM>
+template <int KIND, int WARPS, int BM, typename ActT = __nv_bfloat16>
 __global__ void __launch_bounds__(WARPS * 32)
-iq256_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w,
+iq256_moe_gemv_grouped_kernel(const ActT* __restrict__ x, const uint8_t* __restrict__ w,
                               const int* __restrict__ perm, const int* __restrict__ tile_row0,
                               const int* __restrict__ tile_row_end, const int* __restrict__ tile_expert,
                               const uint8_t* __restrict__ grid, const uint8_t* __restrict__ ksigns,
@@ -283,7 +314,7 @@ iq256_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t
   const int row0 = __ldg(tile_row0 + tile);
   const int cnt = __ldg(tile_row_end + tile) - row0;
   int ridx[BM];
-  const __nv_bfloat16* xptr[BM];
+  const ActT* xptr[BM];
 #pragma unroll
   for (int g = 0; g < BM; ++g) {
     if (g < cnt) {
@@ -308,7 +339,7 @@ iq256_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t
     for (int g = 0; g < BM; ++g) {
       if (g < cnt) {
         float xv[8];
-        load_bf16x8(xptr[g] + sb * 256 + lane * 8, xv);
+        load_actx8(xptr[g] + sb * 256 + lane * 8, xv);
         float sub = 0.f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) sub = fmaf(wv[i], xv[i], sub);
@@ -325,10 +356,11 @@ iq256_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t
   }
 }
 
-template <int KIND, bool TO_FP8>
+template <int KIND, int OUT_MODE>
 __global__ void __launch_bounds__(256)
 iq256_decode_chunk_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ grid,
                           const uint8_t* __restrict__ ksigns, const int* __restrict__ expert_offs,
+                          const float* __restrict__ row_inv_scale,
                           void* __restrict__ out, int e_start, int e_count, int rows, int K, float pre_scale) {
   const int le = blockIdx.y;
   if (le >= e_count) return;
@@ -341,6 +373,9 @@ iq256_decode_chunk_kernel(const uint8_t* __restrict__ w, const uint8_t* __restri
   const int lane = threadIdx.x & 31;
   const int r = blockIdx.x * 8 + warp;
   if (r >= rows) return;
+  const float eff_scale = (OUT_MODE == 2 && row_inv_scale != nullptr)
+      ? __ldg(row_inv_scale + size_t(e) * rows + r)
+      : pre_scale;
 
   constexpr int BB = iq_block_bytes<KIND>();
   const int n_sb = K >> 8;
@@ -349,19 +384,20 @@ iq256_decode_chunk_kernel(const uint8_t* __restrict__ w, const uint8_t* __restri
   for (int sb = 0; sb < n_sb; ++sb) {
     float wv[8], scale;
     decode_iq256_lane<KIND>(wrow + size_t(sb) * BB, lane, grid, ksigns, wv, scale);
-    const float sc = scale * pre_scale;
+    const float sc = scale * eff_scale;
 #pragma unroll
     for (int i = 0; i < 8; ++i) wv[i] *= sc;
     const int col = sb * 256 + lane * 8;
-    if constexpr (TO_FP8) store_fp8x8(reinterpret_cast<__nv_fp8_e4m3*>(out) + out_off + col, wv);
+    if constexpr (OUT_MODE == 2) store_i8x8(reinterpret_cast<int8_t*>(out) + out_off + col, wv);
+    else if constexpr (OUT_MODE == 1) store_fp8x8(reinterpret_cast<__nv_fp8_e4m3*>(out) + out_off + col, wv);
     else store_fp16x8(reinterpret_cast<__half*>(out) + out_off + col, wv);
   }
 }
 
 // ---------------- IQ4_XS (type 23, 136B / 256 elems) ----------------
-template <int WARPS>
+template <int WARPS, typename ActT = __nv_bfloat16>
 __global__ void __launch_bounds__(WARPS * 32)
-iq4_xs_moe_gemv_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w,
+iq4_xs_moe_gemv_kernel(const ActT* __restrict__ x, const uint8_t* __restrict__ w,
                        const int* __restrict__ ids, float* __restrict__ y,
                        int R, int act_div, int rows, int K) {
   const int warp = threadIdx.x >> 5;
@@ -374,7 +410,7 @@ iq4_xs_moe_gemv_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __res
 
   const int n_sb = K >> 8;
   const uint8_t* wrow = w + (size_t(e) * rows + r) * (size_t(n_sb) * 136);
-  const __nv_bfloat16* xrow = x + size_t(route / act_div) * K;
+  const ActT* xrow = x + size_t(route / act_div) * K;
   const int ib = lane >> 2;  // 0..7
   const int q4 = lane & 3;   // 0..3 (4 bytes -> 4 lo + 4 hi)
 
@@ -389,8 +425,8 @@ iq4_xs_moe_gemv_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __res
     const uint32_t qw = load_u32_unaligned(bp + 8 + 16 * ib + 4 * q4);
     const int k_lo = sb * 256 + 32 * ib + 4 * q4;
     float xl[4], xh[4];
-    load_bf16x4(xrow + k_lo, xl);
-    load_bf16x4(xrow + k_lo + 16, xh);
+    load_actx4(xrow + k_lo, xl);
+    load_actx4(xrow + k_lo + 16, xh);
     float dot = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -404,9 +440,9 @@ iq4_xs_moe_gemv_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __res
   if (lane == 0) y[size_t(route) * rows + r] = acc;
 }
 
-template <int WARPS, int BM>
+template <int WARPS, int BM, typename ActT = __nv_bfloat16>
 __global__ void __launch_bounds__(WARPS * 32)
-iq4_xs_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w,
+iq4_xs_moe_gemv_grouped_kernel(const ActT* __restrict__ x, const uint8_t* __restrict__ w,
                                const int* __restrict__ perm, const int* __restrict__ tile_row0,
                                const int* __restrict__ tile_row_end, const int* __restrict__ tile_expert,
                                float* __restrict__ y, int max_tiles, int act_div, int rows, int K) {
@@ -422,7 +458,7 @@ iq4_xs_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_
   const int row0 = __ldg(tile_row0 + tile);
   const int cnt = __ldg(tile_row_end + tile) - row0;
   int ridx[BM];
-  const __nv_bfloat16* xptr[BM];
+  const ActT* xptr[BM];
 #pragma unroll
   for (int g = 0; g < BM; ++g) {
     if (g < cnt) {
@@ -461,8 +497,8 @@ iq4_xs_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_
     for (int g = 0; g < BM; ++g) {
       if (g < cnt) {
         float xl[4], xh[4];
-        load_bf16x4(xptr[g] + k_lo, xl);
-        load_bf16x4(xptr[g] + k_lo + 16, xh);
+        load_actx4(xptr[g] + k_lo, xl);
+        load_actx4(xptr[g] + k_lo + 16, xh);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           acc[g] = fmaf(wl[j], xl[j], acc[g]);
@@ -480,9 +516,10 @@ iq4_xs_moe_gemv_grouped_kernel(const __nv_bfloat16* __restrict__ x, const uint8_
   }
 }
 
-template <bool TO_FP8>
+template <int OUT_MODE>
 __global__ void __launch_bounds__(256)
 iq4_xs_decode_chunk_kernel(const uint8_t* __restrict__ w, const int* __restrict__ expert_offs,
+                           const float* __restrict__ row_inv_scale,
                            void* __restrict__ out, int e_start, int e_count, int rows, int K, float pre_scale) {
   const int le = blockIdx.y;
   if (le >= e_count) return;
@@ -495,6 +532,9 @@ iq4_xs_decode_chunk_kernel(const uint8_t* __restrict__ w, const int* __restrict_
   const int lane = threadIdx.x & 31;
   const int r = blockIdx.x * 8 + warp;
   if (r >= rows) return;
+  const float eff_scale = (OUT_MODE == 2 && row_inv_scale != nullptr)
+      ? __ldg(row_inv_scale + size_t(e) * rows + r)
+      : pre_scale;
 
   const int n_sb = K >> 8;
   const uint8_t* wrow = w + (size_t(e) * rows + r) * (size_t(n_sb) * 136);
@@ -512,7 +552,7 @@ iq4_xs_decode_chunk_kernel(const uint8_t* __restrict__ w, const int* __restrict_
       const uint16_t scales_h = load_u16_unaligned(bp + 2);
       const uint8_t sc_l = bp[4 + (ib >> 1)];
       const int ls = int((sc_l >> (4 * (ib & 1))) & 0xfu) | (int((scales_h >> (2 * ib)) & 3u) << 4);
-      const float sc = d * float(ls - 32) * pre_scale;
+      const float sc = d * float(ls - 32) * eff_scale;
       const uint32_t q0 = load_u32_unaligned(bp + 8 + 16 * ib + 8 * h);
       const uint32_t q1 = load_u32_unaligned(bp + 8 + 16 * ib + 8 * h + 4);
       float vlo[8], vhi[8];
@@ -526,7 +566,11 @@ iq4_xs_decode_chunk_kernel(const uint8_t* __restrict__ w, const int* __restrict_
         vhi[j + 4] = float(c_iq4nl_vals[by1 >> 4])  * sc;
       }
       const int col = sb * 256 + ib * 32 + 8 * h;
-      if constexpr (TO_FP8) {
+      if constexpr (OUT_MODE == 2) {
+        int8_t* dst = reinterpret_cast<int8_t*>(out) + out_off + col;
+        store_i8x8(dst, vlo);
+        store_i8x8(dst + 16, vhi);
+      } else if constexpr (OUT_MODE == 1) {
         __nv_fp8_e4m3* dst = reinterpret_cast<__nv_fp8_e4m3*>(out) + out_off + col;
         store_fp8x8(dst, vlo);
         store_fp8x8(dst + 16, vhi);
@@ -540,9 +584,10 @@ iq4_xs_decode_chunk_kernel(const uint8_t* __restrict__ w, const int* __restrict_
 }
 
 // ---------------- Chunked IQ4_NL (type 20, 18B / 32 elems) decoder ----------------
-template <bool TO_FP8>
+template <int OUT_MODE>
 __global__ void __launch_bounds__(256)
 iq4_nl_decode_chunk_kernel(const uint8_t* __restrict__ w, const int* __restrict__ expert_offs,
+                           const float* __restrict__ row_inv_scale,
                            void* __restrict__ out, int e_start, int e_count, int rows, int K, float pre_scale) {
   const int le = blockIdx.y;
   if (le >= e_count) return;
@@ -555,6 +600,9 @@ iq4_nl_decode_chunk_kernel(const uint8_t* __restrict__ w, const int* __restrict_
   const int lane = threadIdx.x & 31;
   const int r = blockIdx.x * 8 + warp;
   if (r >= rows) return;
+  const float eff_scale = (OUT_MODE == 2 && row_inv_scale != nullptr)
+      ? __ldg(row_inv_scale + size_t(e) * rows + r)
+      : pre_scale;
 
   const int n_blk = K >> 5;
   const uint8_t* wrow = w + (size_t(e) * rows + r) * (size_t(n_blk) * 18);
@@ -566,7 +614,7 @@ iq4_nl_decode_chunk_kernel(const uint8_t* __restrict__ w, const int* __restrict_
     const int b = b0 + b_off;
     if (b < n_blk) {
       const uint8_t* bp = wrow + size_t(b) * 18;
-      const float sc = load_f16_unaligned(bp) * pre_scale;
+      const float sc = load_f16_unaligned(bp) * eff_scale;
       const uint32_t q0 = load_u32_unaligned(bp + 2 + 8 * h);
       const uint32_t q1 = load_u32_unaligned(bp + 6 + 8 * h);
       float vlo[8], vhi[8];
@@ -580,7 +628,11 @@ iq4_nl_decode_chunk_kernel(const uint8_t* __restrict__ w, const int* __restrict_
         vhi[j + 4] = float(c_iq4nl_vals[by1 >> 4])  * sc;
       }
       const int col = b * 32 + 8 * h;
-      if constexpr (TO_FP8) {
+      if constexpr (OUT_MODE == 2) {
+        int8_t* dst = reinterpret_cast<int8_t*>(out) + out_off + col;
+        store_i8x8(dst, vlo);
+        store_i8x8(dst + 16, vhi);
+      } else if constexpr (OUT_MODE == 1) {
         __nv_fp8_e4m3* dst = reinterpret_cast<__nv_fp8_e4m3*>(out) + out_off + col;
         store_fp8x8(dst, vlo);
         store_fp8x8(dst + 16, vhi);
@@ -602,8 +654,20 @@ extern "C" int NAME##_moe_gemv(const void* x, const void* w, const void* ids, \
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr); \
   constexpr int WARPS = 4; \
   dim3 g((rows + WARPS - 1) / WARPS, R); \
-  iq256_moe_gemv_kernel<KIND, WARPS><<<g, WARPS * 32, 0, stream>>>( \
+  iq256_moe_gemv_kernel<KIND, WARPS, __nv_bfloat16><<<g, WARPS * 32, 0, stream>>>( \
       reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const uint8_t*>(w), \
+      reinterpret_cast<const int*>(ids), reinterpret_cast<const uint8_t*>(grid), \
+      reinterpret_cast<const uint8_t*>(ksigns), reinterpret_cast<float*>(y), R, act_div, rows, K); \
+  return int(cudaGetLastError()); \
+} \
+extern "C" int NAME##_moe_gemv_f16(const void* x, const void* w, const void* ids, \
+                                   const void* grid, const void* ksigns, void* y, \
+                                   int R, int act_div, int rows, int K, void* stream_ptr) { \
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr); \
+  constexpr int WARPS = 4; \
+  dim3 g((rows + WARPS - 1) / WARPS, R); \
+  iq256_moe_gemv_kernel<KIND, WARPS, __half><<<g, WARPS * 32, 0, stream>>>( \
+      reinterpret_cast<const __half*>(x), reinterpret_cast<const uint8_t*>(w), \
       reinterpret_cast<const int*>(ids), reinterpret_cast<const uint8_t*>(grid), \
       reinterpret_cast<const uint8_t*>(ksigns), reinterpret_cast<float*>(y), R, act_div, rows, K); \
   return int(cudaGetLastError()); \
@@ -615,8 +679,23 @@ extern "C" int NAME##_moe_gemv_grouped(const void* x, const void* w, const void*
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr); \
   constexpr int WARPS = 4; \
   dim3 g((rows + WARPS - 1) / WARPS, max_tiles); \
-  iq256_moe_gemv_grouped_kernel<KIND, WARPS, 4><<<g, WARPS * 32, 0, stream>>>( \
+  iq256_moe_gemv_grouped_kernel<KIND, WARPS, 4, __nv_bfloat16><<<g, WARPS * 32, 0, stream>>>( \
       reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const uint8_t*>(w), \
+      reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0), \
+      reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert), \
+      reinterpret_cast<const uint8_t*>(grid), reinterpret_cast<const uint8_t*>(ksigns), \
+      reinterpret_cast<float*>(y), max_tiles, act_div, rows, K); \
+  return int(cudaGetLastError()); \
+} \
+extern "C" int NAME##_moe_gemv_grouped_f16(const void* x, const void* w, const void* perm, \
+                                           const void* tile_row0, const void* tile_row_end, \
+                                           const void* tile_expert, const void* grid, const void* ksigns, \
+                                           void* y, int max_tiles, int act_div, int rows, int K, void* stream_ptr) { \
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr); \
+  constexpr int WARPS = 4; \
+  dim3 g((rows + WARPS - 1) / WARPS, max_tiles); \
+  iq256_moe_gemv_grouped_kernel<KIND, WARPS, 4, __half><<<g, WARPS * 32, 0, stream>>>( \
+      reinterpret_cast<const __half*>(x), reinterpret_cast<const uint8_t*>(w), \
       reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0), \
       reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert), \
       reinterpret_cast<const uint8_t*>(grid), reinterpret_cast<const uint8_t*>(ksigns), \
@@ -630,8 +709,23 @@ extern "C" int NAME##_moe_gemv_grouped_bm8(const void* x, const void* w, const v
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr); \
   constexpr int WARPS = 4; \
   dim3 g((rows + WARPS - 1) / WARPS, max_tiles); \
-  iq256_moe_gemv_grouped_kernel<KIND, WARPS, 8><<<g, WARPS * 32, 0, stream>>>( \
+  iq256_moe_gemv_grouped_kernel<KIND, WARPS, 8, __nv_bfloat16><<<g, WARPS * 32, 0, stream>>>( \
       reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const uint8_t*>(w), \
+      reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0), \
+      reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert), \
+      reinterpret_cast<const uint8_t*>(grid), reinterpret_cast<const uint8_t*>(ksigns), \
+      reinterpret_cast<float*>(y), max_tiles, act_div, rows, K); \
+  return int(cudaGetLastError()); \
+} \
+extern "C" int NAME##_moe_gemv_grouped_bm8_f16(const void* x, const void* w, const void* perm, \
+                                               const void* tile_row0, const void* tile_row_end, \
+                                               const void* tile_expert, const void* grid, const void* ksigns, \
+                                               void* y, int max_tiles, int act_div, int rows, int K, void* stream_ptr) { \
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr); \
+  constexpr int WARPS = 4; \
+  dim3 g((rows + WARPS - 1) / WARPS, max_tiles); \
+  iq256_moe_gemv_grouped_kernel<KIND, WARPS, 8, __half><<<g, WARPS * 32, 0, stream>>>( \
+      reinterpret_cast<const __half*>(x), reinterpret_cast<const uint8_t*>(w), \
       reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0), \
       reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert), \
       reinterpret_cast<const uint8_t*>(grid), reinterpret_cast<const uint8_t*>(ksigns), \
@@ -643,10 +737,10 @@ extern "C" int NAME##_decode_fp16_chunk(const void* w, const void* grid, const v
                                         int rows, int K, float pre_scale, void* stream_ptr) { \
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr); \
   dim3 g((rows + 7) / 8, e_count); \
-  iq256_decode_chunk_kernel<KIND, false><<<g, 256, 0, stream>>>( \
+  iq256_decode_chunk_kernel<KIND, 0><<<g, 256, 0, stream>>>( \
       reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const uint8_t*>(grid), \
       reinterpret_cast<const uint8_t*>(ksigns), reinterpret_cast<const int*>(expert_offs), \
-      out, e_start, e_count, rows, K, pre_scale); \
+      nullptr, out, e_start, e_count, rows, K, pre_scale); \
   return int(cudaGetLastError()); \
 } \
 extern "C" int NAME##_decode_fp8_chunk(const void* w, const void* grid, const void* ksigns, \
@@ -654,10 +748,22 @@ extern "C" int NAME##_decode_fp8_chunk(const void* w, const void* grid, const vo
                                        int rows, int K, float pre_scale, void* stream_ptr) { \
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr); \
   dim3 g((rows + 7) / 8, e_count); \
-  iq256_decode_chunk_kernel<KIND, true><<<g, 256, 0, stream>>>( \
+  iq256_decode_chunk_kernel<KIND, 1><<<g, 256, 0, stream>>>( \
       reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const uint8_t*>(grid), \
       reinterpret_cast<const uint8_t*>(ksigns), reinterpret_cast<const int*>(expert_offs), \
-      out, e_start, e_count, rows, K, pre_scale); \
+      nullptr, out, e_start, e_count, rows, K, pre_scale); \
+  return int(cudaGetLastError()); \
+} \
+extern "C" int NAME##_decode_i8_chunk(const void* w, const void* grid, const void* ksigns, \
+                                      const void* expert_offs, const void* row_inv_scale, void* out, \
+                                      int e_start, int e_count, int rows, int K, float pre_scale, \
+                                      void* stream_ptr) { \
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr); \
+  dim3 g((rows + 7) / 8, e_count); \
+  iq256_decode_chunk_kernel<KIND, 2><<<g, 256, 0, stream>>>( \
+      reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const uint8_t*>(grid), \
+      reinterpret_cast<const uint8_t*>(ksigns), reinterpret_cast<const int*>(expert_offs), \
+      reinterpret_cast<const float*>(row_inv_scale), out, e_start, e_count, rows, K, pre_scale); \
   return int(cudaGetLastError()); \
 }
 
@@ -674,8 +780,19 @@ extern "C" int iq4_xs_moe_gemv(const void* x, const void* w, const void* ids, vo
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
   constexpr int WARPS = 4;
   dim3 g((rows + WARPS - 1) / WARPS, R);
-  iq4_xs_moe_gemv_kernel<WARPS><<<g, WARPS * 32, 0, stream>>>(
+  iq4_xs_moe_gemv_kernel<WARPS, __nv_bfloat16><<<g, WARPS * 32, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const uint8_t*>(w),
+      reinterpret_cast<const int*>(ids), reinterpret_cast<float*>(y), R, act_div, rows, K);
+  return int(cudaGetLastError());
+}
+
+extern "C" int iq4_xs_moe_gemv_f16(const void* x, const void* w, const void* ids, void* y,
+                                   int R, int act_div, int rows, int K, void* stream_ptr) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  constexpr int WARPS = 4;
+  dim3 g((rows + WARPS - 1) / WARPS, R);
+  iq4_xs_moe_gemv_kernel<WARPS, __half><<<g, WARPS * 32, 0, stream>>>(
+      reinterpret_cast<const __half*>(x), reinterpret_cast<const uint8_t*>(w),
       reinterpret_cast<const int*>(ids), reinterpret_cast<float*>(y), R, act_div, rows, K);
   return int(cudaGetLastError());
 }
@@ -687,8 +804,23 @@ extern "C" int iq4_xs_moe_gemv_grouped(const void* x, const void* w, const void*
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
   constexpr int WARPS = 4;
   dim3 g((rows + WARPS - 1) / WARPS, max_tiles);
-  iq4_xs_moe_gemv_grouped_kernel<WARPS, 4><<<g, WARPS * 32, 0, stream>>>(
+  iq4_xs_moe_gemv_grouped_kernel<WARPS, 4, __nv_bfloat16><<<g, WARPS * 32, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const uint8_t*>(w),
+      reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0),
+      reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert),
+      reinterpret_cast<float*>(y), max_tiles, act_div, rows, K);
+  return int(cudaGetLastError());
+}
+
+extern "C" int iq4_xs_moe_gemv_grouped_f16(const void* x, const void* w, const void* perm,
+                                           const void* tile_row0, const void* tile_row_end,
+                                           const void* tile_expert, void* y, int max_tiles,
+                                           int act_div, int rows, int K, void* stream_ptr) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  constexpr int WARPS = 4;
+  dim3 g((rows + WARPS - 1) / WARPS, max_tiles);
+  iq4_xs_moe_gemv_grouped_kernel<WARPS, 4, __half><<<g, WARPS * 32, 0, stream>>>(
+      reinterpret_cast<const __half*>(x), reinterpret_cast<const uint8_t*>(w),
       reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0),
       reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert),
       reinterpret_cast<float*>(y), max_tiles, act_div, rows, K);
@@ -702,8 +834,23 @@ extern "C" int iq4_xs_moe_gemv_grouped_bm8(const void* x, const void* w, const v
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
   constexpr int WARPS = 4;
   dim3 g((rows + WARPS - 1) / WARPS, max_tiles);
-  iq4_xs_moe_gemv_grouped_kernel<WARPS, 8><<<g, WARPS * 32, 0, stream>>>(
+  iq4_xs_moe_gemv_grouped_kernel<WARPS, 8, __nv_bfloat16><<<g, WARPS * 32, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const uint8_t*>(w),
+      reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0),
+      reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert),
+      reinterpret_cast<float*>(y), max_tiles, act_div, rows, K);
+  return int(cudaGetLastError());
+}
+
+extern "C" int iq4_xs_moe_gemv_grouped_bm8_f16(const void* x, const void* w, const void* perm,
+                                               const void* tile_row0, const void* tile_row_end,
+                                               const void* tile_expert, void* y, int max_tiles,
+                                               int act_div, int rows, int K, void* stream_ptr) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  constexpr int WARPS = 4;
+  dim3 g((rows + WARPS - 1) / WARPS, max_tiles);
+  iq4_xs_moe_gemv_grouped_kernel<WARPS, 8, __half><<<g, WARPS * 32, 0, stream>>>(
+      reinterpret_cast<const __half*>(x), reinterpret_cast<const uint8_t*>(w),
       reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0),
       reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert),
       reinterpret_cast<float*>(y), max_tiles, act_div, rows, K);
@@ -715,9 +862,9 @@ extern "C" int iq4_xs_decode_fp16_chunk(const void* w, const void* expert_offs, 
                                         float pre_scale, void* stream_ptr) {
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
   dim3 g((rows + 7) / 8, e_count);
-  iq4_xs_decode_chunk_kernel<false><<<g, 256, 0, stream>>>(
+  iq4_xs_decode_chunk_kernel<0><<<g, 256, 0, stream>>>(
       reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const int*>(expert_offs),
-      out, e_start, e_count, rows, K, pre_scale);
+      nullptr, out, e_start, e_count, rows, K, pre_scale);
   return int(cudaGetLastError());
 }
 
@@ -726,9 +873,21 @@ extern "C" int iq4_xs_decode_fp8_chunk(const void* w, const void* expert_offs, v
                                        float pre_scale, void* stream_ptr) {
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
   dim3 g((rows + 7) / 8, e_count);
-  iq4_xs_decode_chunk_kernel<true><<<g, 256, 0, stream>>>(
+  iq4_xs_decode_chunk_kernel<1><<<g, 256, 0, stream>>>(
       reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const int*>(expert_offs),
-      out, e_start, e_count, rows, K, pre_scale);
+      nullptr, out, e_start, e_count, rows, K, pre_scale);
+  return int(cudaGetLastError());
+}
+
+extern "C" int iq4_xs_decode_i8_chunk(const void* w, const void* expert_offs,
+                                      const void* row_inv_scale, void* out,
+                                      int e_start, int e_count, int rows, int K,
+                                      float pre_scale, void* stream_ptr) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  dim3 g((rows + 7) / 8, e_count);
+  iq4_xs_decode_chunk_kernel<2><<<g, 256, 0, stream>>>(
+      reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const int*>(expert_offs),
+      reinterpret_cast<const float*>(row_inv_scale), out, e_start, e_count, rows, K, pre_scale);
   return int(cudaGetLastError());
 }
 
@@ -737,9 +896,9 @@ extern "C" int iq4_nl_decode_fp16_chunk(const void* w, const void* expert_offs, 
                                         float pre_scale, void* stream_ptr) {
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
   dim3 g((rows + 7) / 8, e_count);
-  iq4_nl_decode_chunk_kernel<false><<<g, 256, 0, stream>>>(
+  iq4_nl_decode_chunk_kernel<0><<<g, 256, 0, stream>>>(
       reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const int*>(expert_offs),
-      out, e_start, e_count, rows, K, pre_scale);
+      nullptr, out, e_start, e_count, rows, K, pre_scale);
   return int(cudaGetLastError());
 }
 
@@ -748,8 +907,20 @@ extern "C" int iq4_nl_decode_fp8_chunk(const void* w, const void* expert_offs, v
                                        float pre_scale, void* stream_ptr) {
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
   dim3 g((rows + 7) / 8, e_count);
-  iq4_nl_decode_chunk_kernel<true><<<g, 256, 0, stream>>>(
+  iq4_nl_decode_chunk_kernel<1><<<g, 256, 0, stream>>>(
       reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const int*>(expert_offs),
-      out, e_start, e_count, rows, K, pre_scale);
+      nullptr, out, e_start, e_count, rows, K, pre_scale);
+  return int(cudaGetLastError());
+}
+
+extern "C" int iq4_nl_decode_i8_chunk(const void* w, const void* expert_offs,
+                                      const void* row_inv_scale, void* out,
+                                      int e_start, int e_count, int rows, int K,
+                                      float pre_scale, void* stream_ptr) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  dim3 g((rows + 7) / 8, e_count);
+  iq4_nl_decode_chunk_kernel<2><<<g, 256, 0, stream>>>(
+      reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const int*>(expert_offs),
+      reinterpret_cast<const float*>(row_inv_scale), out, e_start, e_count, rows, K, pre_scale);
   return int(cudaGetLastError());
 }

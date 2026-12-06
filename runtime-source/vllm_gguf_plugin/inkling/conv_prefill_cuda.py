@@ -14,7 +14,7 @@ from ..native.cuda_architecture import bind_library_architecture, device_archite
 from ..quantization.yaqa_cuda import build_cuda_library
 
 SOURCE = Path(__file__).parents[1] / "native/kernels/inkling_conv_prefill.cu"
-BUILD_CONTRACT = "sm86-inkling-conv-prefill-v1"
+BUILD_CONTRACT = "sm86-inkling-conv-prefill-v2"
 
 _LIBRARIES: dict[str, ctypes.CDLL] = {}
 
@@ -48,6 +48,14 @@ def library(device: torch.device) -> ctypes.CDLL:
     return _LIBRARIES[key]
 
 
+def _dt_code(dt: torch.dtype) -> int:
+    if dt == torch.bfloat16:
+        return 1
+    if dt == torch.float16:
+        return 2
+    return 0
+
+
 def conv_prefill_cuda(
     st: torch.Tensor,
     x: torch.Tensor,
@@ -65,10 +73,10 @@ def conv_prefill_cuda(
     odt = out_dtype or x.dtype
     if T == 0:
         return torch.zeros_like(x, dtype=odt)
-    xin = x[:T] if (x.dtype in (torch.bfloat16, torch.float32) and x.stride(-1) == 1) else x[:T].float().contiguous()
+    xin = x[:T] if (x.dtype in (torch.bfloat16, torch.float16, torch.float32) and x.stride(-1) == 1) else x[:T].float().contiguous()
     wc = weight if (weight.dtype == torch.float32 and weight.is_contiguous()) else weight.float().contiguous()
     if dynamic is not None:
-        dyn = dynamic[:T] if (dynamic.dtype in (torch.bfloat16, torch.float32) and dynamic.stride(-1) == 1) else dynamic[:T].float().contiguous()
+        dyn = dynamic[:T] if (dynamic.dtype in (torch.bfloat16, torch.float16, torch.float32) and dynamic.stride(-1) == 1) else dynamic[:T].float().contiguous()
     else:
         dyn = None
     sidx = plan["sidx"]
@@ -91,12 +99,12 @@ def conv_prefill_cuda(
     lib = library(dev)
     stream = torch.cuda.current_stream(dev).cuda_stream
     code = lib.inkling_conv_prefill_fused(
-        xin.data_ptr(), 1 if xin.dtype == torch.bfloat16 else 0, int(xin.stride(0)),
+        xin.data_ptr(), _dt_code(xin.dtype), int(xin.stride(0)),
         wc.data_ptr(),
         dyn.data_ptr() if dyn is not None else None,
-        (1 if dyn.dtype == torch.bfloat16 else 0) if dyn is not None else 0,
+        _dt_code(dyn.dtype) if dyn is not None else 0,
         int(dyn.stride(0)) if dyn is not None else 0,
-        st.data_ptr(), 1 if st.dtype == torch.bfloat16 else 0,
+        st.data_ptr(), _dt_code(st.dtype),
         int(st.stride(0)), int(st.stride(1)), int(st.stride(2)),
         sidx.data_ptr(), init.data_ptr(), win.data_ptr(), new_idx.data_ptr(),
         out_f32.data_ptr(), int(T), int(C), int(plan["R"]), int(offset), max(C // max(n_heads, 1), 1), stream,

@@ -22,7 +22,7 @@ static int moe_vec_rows_per_block() {
       int major = 0, minor = 0;
       cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-      if (major == 8 && minor == 6) r = 4;
+      if ((major == 8 && minor == 6) || (major == 7 && minor == 5)) r = 4;
     }
     rows[dev] = r;
   }
@@ -141,7 +141,7 @@ static int moe_vec_multi_rows() {
       int major = 0, minor = 0;
       cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-      if (major == 8 && minor == 6) r = 4;
+      if ((major == 8 && minor == 6) || (major == 7 && minor == 5)) r = 4;
     }
     rows[dev] = r;
   }

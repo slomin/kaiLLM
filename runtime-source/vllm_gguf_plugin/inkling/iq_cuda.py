@@ -27,7 +27,13 @@ from ..native.cuda_architecture import bind_library_architecture, device_archite
 from ..quantization.yaqa_cuda import build_cuda_library
 from ..triton.gemm.iq_quant.iq_tables import get_iq_table_tensors
 from . import blackwell
-from .moe_triton import grouped_moe_triton, grouped_moe_triton_fp8, quantize_fp8_rowwise
+from .moe_triton import (
+    grouped_moe_triton,
+    grouped_moe_triton_fp8,
+    grouped_moe_triton_i8,
+    quantize_fp8_rowwise,
+    quantize_i8_rowwise,
+)
 
 _KERN_DIR = Path(__file__).parents[1] / "native/kernels"
 SOURCE = _KERN_DIR / "gguf_iq_core_moe.cu"
@@ -35,10 +41,10 @@ SOURCE_NEW = _KERN_DIR / "gguf_new_moe.cu"
 SOURCE_IQ_EXT = _KERN_DIR / "gguf_iq_ext_moe.cu"
 SOURCE_KQUANT = _KERN_DIR / "gguf_kquant_moe.cu"
 
-BUILD_CONTRACT = "sm86-gguf-iq-core-moe-v3"
-BUILD_CONTRACT_NEW = "sm86-gguf-new-moe-v5"
-BUILD_CONTRACT_IQ_EXT = "sm86-gguf-iq-ext-moe-v3"
-BUILD_CONTRACT_KQUANT = "sm86-gguf-kquant-moe-v2"
+BUILD_CONTRACT = "sm86-gguf-iq-core-moe-v4"
+BUILD_CONTRACT_NEW = "sm86-gguf-new-moe-v7"
+BUILD_CONTRACT_IQ_EXT = "sm86-gguf-iq-ext-moe-v5"
+BUILD_CONTRACT_KQUANT = "sm86-gguf-kquant-moe-v4"
 
 NEW_TYPES = frozenset((30, 39, 40, 41, 42))
 IQ_CORE_TYPES = frozenset((18, 19, 20, 22))
@@ -46,6 +52,7 @@ IQ_EXT_TYPES = frozenset((16, 17, 21, 23, 29))
 IQ_ALL_TYPES = IQ_CORE_TYPES | IQ_EXT_TYPES
 KQUANT_TYPES = frozenset((2, 6, 8, 10, 11, 12, 13, 14))
 SUPPORTED_TYPES = NEW_TYPES | IQ_ALL_TYPES | KQUANT_TYPES
+_SUPPORTS_SM75 = True
 
 # Minimum K divisibility (GGML block size) per quant type
 _BLOCK_SIZE = {
@@ -97,6 +104,81 @@ _AMPERE_GROUPED_MIN_R_BY_TYPE = {
     30: 48,   # BF16
 }
 
+# Measured Zipfian BM=4/BM=8 crossover on RTX 3090 (sm_86, 82 SMs, 6 MiB L2, 936 GB/s):
+#   - Q4_K (12): ungrouped beats BM=4 by 22% at R=64 and 6.5% at R=48 (DSpark verify) -> R>=128
+#   - IQ4_NL (20): ungrouped beats BM=4 by 11% at R=128 -> R>=256
+#   - Q1_0 (41): ungrouped wins through R=256 -> R>=384
+#   - IQ1_S/M, Q6_K, Q8_0, BF16: BM=4 already wins +7-9% at B=4 (R>=32)
+#   - Q2_0 (42), NVFP4 (40): grouped wins at R>=64 (NVFP4 uses BM=8 at R>=64, +9-12% over BM=4!)
+_AMPERE_3090_GROUPED_MIN_R_BY_TYPE = {
+    41: 384,  # Q1_0
+    20: 256,  # IQ4_NL
+    12: 128,  # Q4_K
+    42: 64,   # Q2_0
+    40: 64,   # NVFP4
+    22: 48,   # IQ2_S
+    19: 32,   # IQ1_S
+    29: 32,   # IQ1_M
+    14: 32,   # Q6_K
+    8: 32,    # Q8_0
+    30: 32,   # BF16
+}
+
+# On RTX 3090 (sm_86, 82 SMs), native _C_gguf.ggml_moe_a8_vec (INT8 dp4a MMVQ) beats BF16-FMA decode GEMV
+# by 1.25-2.0x on IQ/K-quant formats (while v2 iq_cuda crushes on NVFP4/MXFP4/Q1_0/Q2_0/Q8_0 and all prefill).
+# Value = max routed rows R for which dp4a wins over v2 grouped decode (skipped if pruning emits id < 0).
+_AMPERE_3090_DP4A_MAX_R = {
+    2: 512,   # Q4_0   (1.23-1.45x)
+    6: 512,   # Q5_0   (1.23-1.55x)
+    10: 512,  # Q2_K   (1.25-1.55x)
+    12: 512,  # Q4_K   (1.30-1.64x)
+    13: 512,  # Q5_K   (1.28-1.98x)
+    16: 512,  # IQ2_XXS (1.26-1.63x)
+    17: 512,  # IQ2_XS (1.19-1.64x)
+    19: 512,  # IQ1_S  (1.34-1.88x)
+    20: 512,  # IQ4_NL (1.30-1.64x)
+    29: 512,  # IQ1_M  (1.35-1.92x)
+    11: 96,   # Q3_K   (1.34-1.54x for T<=12; v2 grouped wins T>=16)
+    14: 96,   # Q6_K   (1.28-1.44x for T<=12; v2 grouped wins T>=16)
+    18: 96,   # IQ3_XXS (Qwen4 UD-IQ2_XXS ffn_down_exps)
+    22: 96,   # IQ2_S  (1.15-1.19x for T<=12; v2 grouped wins T>=16)
+    23: 96,   # IQ4_XS (1.18-1.27x for T<=12; v2 grouped wins T>=16)
+}
+
+
+# Turing sm_75 (RTX 2060 30 SMs / GTX 1660 Super 22 SMs, 336 GB/s GDDR6, 1.5-3 MiB L2):
+# Empirically tuned across all 21 GGUF formats on RTX 2060 & GTX 1660 Super:
+#   - dp4a wins by 1.2-2.0x on Q4_0/Q5_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/IQ1_S/IQ4_NL/IQ1_M (up to 280 GB/s!)
+#   - native FP16 beats dp4a by 16-26% on IQ4_XS (23) across all R, and beats dp4a on IQ2_S (22) for R > 32
+_TURING_DP4A_MAX_R = {
+    2: 512,   # Q4_0
+    6: 512,   # Q5_0
+    10: 512,  # Q2_K
+    11: 96,   # Q3_K
+    12: 512,  # Q4_K
+    13: 512,  # Q5_K
+    14: 96,   # Q6_K
+    16: 512,  # IQ2_XXS
+    17: 512,  # IQ2_XS
+    19: 512,  # IQ1_S
+    20: 512,  # IQ4_NL
+    22: 32,   # IQ2_S (dp4a wins R<=32; FP16 wins R>=48)
+    29: 512,  # IQ1_M
+}
+
+_TURING_GROUPED_MIN_R_BY_TYPE = {
+    41: 128,  # Q1_0
+    42: 64,   # Q2_0
+    40: 48,   # NVFP4
+    39: 48,   # MXFP4
+    20: 64,   # IQ4_NL
+    19: 32,   # IQ1_S
+    29: 32,   # IQ1_M
+    14: 32,   # Q6_K
+    8: 32,    # Q8_0
+    30: 32,   # BF16
+}
+
 
 def _default_grouped_min_r(quant_type: int, device: torch.device | None = None) -> int:
     env = os.environ.get("KAILLM_GGUF_GROUPED_MIN_R")
@@ -104,9 +186,13 @@ def _default_grouped_min_r(quant_type: int, device: torch.device | None = None) 
         return int(env)
     from . import blackwell
     qt = int(quant_type)
+    if device is not None and blackwell.is_turing(device):
+        return _TURING_GROUPED_MIN_R_BY_TYPE.get(qt, 48)
     if device is not None and blackwell.is_gb10(device):
         return _GB10_GROUPED_MIN_R_BY_TYPE.get(qt, 64)
     if device is not None and blackwell.is_ampere(device):
+        if blackwell.sm_count(device) >= 80:
+            return _AMPERE_3090_GROUPED_MIN_R_BY_TYPE.get(qt, 64)
         return _AMPERE_GROUPED_MIN_R_BY_TYPE.get(qt, 64)
     return _GROUPED_MIN_R_BY_TYPE.get(qt, 96)
 
@@ -152,92 +238,104 @@ def _bind_core(lib):
     lib.sort_and_build_tiles_small.restype = i
     lib.sort_and_build_tiles_small_lut.argtypes = [p, p, p, p, p, p, i, i, i, i, p]
     lib.sort_and_build_tiles_small_lut.restype = i
-    lib.iq1_s_moe_gemv.argtypes = [p, p, p, p, p, i, i, i, i, p]
-    lib.iq1_s_moe_gemv.restype = i
+    for sfx in ("", "_f16"):
+        getattr(lib, f"iq1_s_moe_gemv{sfx}").argtypes = [p, p, p, p, p, i, i, i, i, p]
+        getattr(lib, f"iq1_s_moe_gemv{sfx}").restype = i
+        getattr(lib, f"iq2_s_moe_gemv{sfx}").argtypes = [p, p, p, p, p, i, i, i, i, p]
+        getattr(lib, f"iq2_s_moe_gemv{sfx}").restype = i
+        getattr(lib, f"iq3_xxs_moe_gemv{sfx}").argtypes = [p, p, p, p, p, p, i, i, i, i, p]
+        getattr(lib, f"iq3_xxs_moe_gemv{sfx}").restype = i
+        getattr(lib, f"iq4_nl_moe_gemv{sfx}").argtypes = [p, p, p, p, i, i, i, i, p]
+        getattr(lib, f"iq4_nl_moe_gemv{sfx}").restype = i
+        getattr(lib, f"iq1_s_moe_gemv_grouped{sfx}").argtypes = [p, p, p, p, p, p, p, p, i, i, i, i, p]
+        getattr(lib, f"iq1_s_moe_gemv_grouped{sfx}").restype = i
+        getattr(lib, f"iq2_s_moe_gemv_grouped{sfx}").argtypes = [p, p, p, p, p, p, p, p, i, i, i, i, p]
+        getattr(lib, f"iq2_s_moe_gemv_grouped{sfx}").restype = i
+        getattr(lib, f"iq3_xxs_moe_gemv_grouped{sfx}").argtypes = [p, p, p, p, p, p, p, p, p, i, i, i, i, p]
+        getattr(lib, f"iq3_xxs_moe_gemv_grouped{sfx}").restype = i
+        getattr(lib, f"iq4_nl_moe_gemv_grouped{sfx}").argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
+        getattr(lib, f"iq4_nl_moe_gemv_grouped{sfx}").restype = i
+        getattr(lib, f"iq4_nl_moe_gemv_grouped_bm8{sfx}").argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
+        getattr(lib, f"iq4_nl_moe_gemv_grouped_bm8{sfx}").restype = i
     lib.iq1_s_decode_bf16_all.argtypes = [p, p, p, p, i, i, i, p]
     lib.iq1_s_decode_bf16_all.restype = i
     lib.iq1_s_decode_fp16_all.argtypes = [p, p, p, p, i, i, i, f, p]
     lib.iq1_s_decode_fp16_all.restype = i
-    lib.iq2_s_moe_gemv.argtypes = [p, p, p, p, p, i, i, i, i, p]
-    lib.iq2_s_moe_gemv.restype = i
     lib.iq2_s_decode_bf16_all.argtypes = [p, p, p, p, i, i, i, p]
     lib.iq2_s_decode_bf16_all.restype = i
     lib.iq2_s_decode_fp16_all.argtypes = [p, p, p, p, i, i, i, f, p]
     lib.iq2_s_decode_fp16_all.restype = i
-    lib.iq3_xxs_moe_gemv.argtypes = [p, p, p, p, p, p, i, i, i, i, p]
-    lib.iq3_xxs_moe_gemv.restype = i
     lib.iq3_xxs_decode_bf16_all.argtypes = [p, p, p, p, p, i, i, i, p]
     lib.iq3_xxs_decode_bf16_all.restype = i
     lib.iq3_xxs_decode_fp16_all.argtypes = [p, p, p, p, p, i, i, i, f, p]
     lib.iq3_xxs_decode_fp16_all.restype = i
-    lib.iq4_nl_moe_gemv.argtypes = [p, p, p, p, i, i, i, i, p]
-    lib.iq4_nl_moe_gemv.restype = i
     lib.iq4_nl_decode_bf16_all.argtypes = [p, p, p, i, i, i, p]
     lib.iq4_nl_decode_bf16_all.restype = i
     lib.iq4_nl_decode_fp16_all.argtypes = [p, p, p, i, i, i, f, p]
     lib.iq4_nl_decode_fp16_all.restype = i
-    lib.iq1_s_moe_gemv_grouped.argtypes = [p, p, p, p, p, p, p, p, i, i, i, i, p]
-    lib.iq1_s_moe_gemv_grouped.restype = i
-    lib.iq2_s_moe_gemv_grouped.argtypes = [p, p, p, p, p, p, p, p, i, i, i, i, p]
-    lib.iq2_s_moe_gemv_grouped.restype = i
-    lib.iq3_xxs_moe_gemv_grouped.argtypes = [p, p, p, p, p, p, p, p, p, i, i, i, i, p]
-    lib.iq3_xxs_moe_gemv_grouped.restype = i
-    lib.iq4_nl_moe_gemv_grouped.argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
-    lib.iq4_nl_moe_gemv_grouped.restype = i
-    lib.iq4_nl_moe_gemv_grouped_bm8.argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
-    lib.iq4_nl_moe_gemv_grouped_bm8.restype = i
 
 
 def _bind_simple_family(lib, names):
     p, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     for nm in names:
-        getattr(lib, f"{nm}_moe_gemv").argtypes = [p, p, p, p, i, i, i, i, p]
-        getattr(lib, f"{nm}_moe_gemv").restype = i
-        getattr(lib, f"{nm}_moe_gemv_grouped").argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
-        getattr(lib, f"{nm}_moe_gemv_grouped").restype = i
+        for sfx in ("", "_f16"):
+            getattr(lib, f"{nm}_moe_gemv{sfx}").argtypes = [p, p, p, p, i, i, i, i, p]
+            getattr(lib, f"{nm}_moe_gemv{sfx}").restype = i
+            getattr(lib, f"{nm}_moe_gemv_grouped{sfx}").argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
+            getattr(lib, f"{nm}_moe_gemv_grouped{sfx}").restype = i
         getattr(lib, f"{nm}_decode_fp16_chunk").argtypes = [p, p, p, i, i, i, i, f, p]
         getattr(lib, f"{nm}_decode_fp16_chunk").restype = i
         getattr(lib, f"{nm}_decode_fp8_chunk").argtypes = [p, p, p, i, i, i, i, f, p]
         getattr(lib, f"{nm}_decode_fp8_chunk").restype = i
+        getattr(lib, f"{nm}_decode_i8_chunk").argtypes = [p, p, p, p, i, i, i, i, f, p]
+        getattr(lib, f"{nm}_decode_i8_chunk").restype = i
 
 
 def _bind_new(lib):
     _bind_simple_family(lib, ("nvfp4", "mxfp4", "q2_0", "q1_0", "bf16"))
     p, i = ctypes.c_void_p, ctypes.c_int
-    lib.nvfp4_moe_gemv_lut.argtypes = [p, p, p, p, p, i, i, i, i, p]
-    lib.nvfp4_moe_gemv_lut.restype = i
-    for nm in ("nvfp4", "mxfp4", "q2_0", "q1_0", "bf16"):
-        getattr(lib, f"{nm}_moe_gemv_grouped_bm8").argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
-        getattr(lib, f"{nm}_moe_gemv_grouped_bm8").restype = i
+    for sfx in ("", "_f16"):
+        getattr(lib, f"nvfp4_moe_gemv_lut{sfx}").argtypes = [p, p, p, p, p, i, i, i, i, p]
+        getattr(lib, f"nvfp4_moe_gemv_lut{sfx}").restype = i
+        for nm in ("nvfp4", "mxfp4", "q2_0", "q1_0", "bf16"):
+            getattr(lib, f"{nm}_moe_gemv_grouped_bm8{sfx}").argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
+            getattr(lib, f"{nm}_moe_gemv_grouped_bm8{sfx}").restype = i
 
 
 def _bind_kquant(lib):
     _bind_simple_family(lib, ("q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "q8_0", "q4_0", "q5_0"))
     p, i = ctypes.c_void_p, ctypes.c_int
-    for nm in ("q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "q8_0", "q4_0", "q5_0"):
-        getattr(lib, f"{nm}_moe_gemv_grouped_bm8").argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
-        getattr(lib, f"{nm}_moe_gemv_grouped_bm8").restype = i
+    for sfx in ("", "_f16"):
+        for nm in ("q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "q8_0", "q4_0", "q5_0"):
+            getattr(lib, f"{nm}_moe_gemv_grouped_bm8{sfx}").argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
+            getattr(lib, f"{nm}_moe_gemv_grouped_bm8{sfx}").restype = i
 
 
 def _bind_iq_ext(lib):
     p, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     for nm in ("iq2_xxs", "iq2_xs", "iq1_m", "iq3_s", "iq1_s", "iq2_s", "iq3_xxs"):
-        getattr(lib, f"{nm}_moe_gemv").argtypes = [p, p, p, p, p, p, i, i, i, i, p]
-        getattr(lib, f"{nm}_moe_gemv").restype = i
-        getattr(lib, f"{nm}_moe_gemv_grouped").argtypes = [p, p, p, p, p, p, p, p, p, i, i, i, i, p]
-        getattr(lib, f"{nm}_moe_gemv_grouped").restype = i
-        getattr(lib, f"{nm}_moe_gemv_grouped_bm8").argtypes = [p, p, p, p, p, p, p, p, p, i, i, i, i, p]
-        getattr(lib, f"{nm}_moe_gemv_grouped_bm8").restype = i
+        for sfx in ("", "_f16"):
+            getattr(lib, f"{nm}_moe_gemv{sfx}").argtypes = [p, p, p, p, p, p, i, i, i, i, p]
+            getattr(lib, f"{nm}_moe_gemv{sfx}").restype = i
+            getattr(lib, f"{nm}_moe_gemv_grouped{sfx}").argtypes = [p, p, p, p, p, p, p, p, p, i, i, i, i, p]
+            getattr(lib, f"{nm}_moe_gemv_grouped{sfx}").restype = i
+            getattr(lib, f"{nm}_moe_gemv_grouped_bm8{sfx}").argtypes = [p, p, p, p, p, p, p, p, p, i, i, i, i, p]
+            getattr(lib, f"{nm}_moe_gemv_grouped_bm8{sfx}").restype = i
         getattr(lib, f"{nm}_decode_fp16_chunk").argtypes = [p, p, p, p, p, i, i, i, i, f, p]
         getattr(lib, f"{nm}_decode_fp16_chunk").restype = i
         getattr(lib, f"{nm}_decode_fp8_chunk").argtypes = [p, p, p, p, p, i, i, i, i, f, p]
         getattr(lib, f"{nm}_decode_fp8_chunk").restype = i
+        getattr(lib, f"{nm}_decode_i8_chunk").argtypes = [p, p, p, p, p, p, i, i, i, i, f, p]
+        getattr(lib, f"{nm}_decode_i8_chunk").restype = i
     _bind_simple_family(lib, ("iq4_xs",))
-    lib.iq4_xs_moe_gemv_grouped_bm8.argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
-    lib.iq4_xs_moe_gemv_grouped_bm8.restype = i
+    for sfx in ("", "_f16"):
+        getattr(lib, f"iq4_xs_moe_gemv_grouped_bm8{sfx}").argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
+        getattr(lib, f"iq4_xs_moe_gemv_grouped_bm8{sfx}").restype = i
     for fn in ("iq4_nl_decode_fp16_chunk", "iq4_nl_decode_fp8_chunk"):
         getattr(lib, fn).argtypes = [p, p, p, i, i, i, i, f, p]
         getattr(lib, fn).restype = i
+    lib.iq4_nl_decode_i8_chunk.argtypes = [p, p, p, p, i, i, i, i, f, p]
+    lib.iq4_nl_decode_i8_chunk.restype = i
 
 
 def library(device):
@@ -294,14 +392,20 @@ def default_expert_chunk(device: torch.device, E: int, *, rows: int = 2304, cols
             return min(E, 32)
         return min(E, 2 if (rows * cols * 2 > (8 << 20)) else 4)
     if blackwell.is_ampere(device) and total_gb > 7.5:
-        # RTX 3080 (10 GB, 5 MiB L2): 1 FP16 expert (10.1 MiB) already exceeds L2, so ec=4 gets zero L2 reuse
-        # while paying 32x grid-launch overhead. Budget 85 MiB shared workspace -> ec=8 (2304) / ec=16 (1152, 2.66x!).
+        # RTX 3080 (10 GB, 5 MiB L2): 85 MiB shared workspace -> ec=8 FP16 (2304) / ec=16 (1152).
+        # RTX 3090 (24 GB, 6 MiB L2): 170 MiB shared workspace -> ec=16 FP16 / ec=32 INT8 (2304),
+        # ec=32 FP16 / ec=64 INT8 (1152), snapped to power-of-2 divisors of 128.
         budget = (170 << 20) if total_gb >= 20.0 else (85 << 20)
         e_bytes = max(rows * cols * (1 if use_fp8 else 2), 1)
-        return min(E, max(4, min(32, budget // e_bytes)))
+        max_ec = 64 if (use_fp8 and total_gb >= 20.0) else 32
+        raw_ec = max(4, min(max_ec, budget // e_bytes))
+        return min(E, 1 << (raw_ec.bit_length() - 1))
+    if blackwell.is_turing(device):
+        # Measured optimal on RTX 2060 & GTX 1660 Super (ec=8 fits 85 MiB FP16 workspace, avoids ec=16 stall)
+        return min(E, 8)
     if 0 < l2_mb <= 32.0:
         return min(E, 4)
-    return min(E, 16 if (total_gb >= 24.0 and (l2_mb == 0 or l2_mb >= 72.0)) else 8)
+    return min(E, 16 if (total_gb >= 22.0 and (l2_mb == 0 or l2_mb >= 72.0)) else 8)
 
 
 def sort_tokens_by_expert(ids_flat: torch.Tensor, E: int):
@@ -447,21 +551,65 @@ def compute_fp8_prescale(w: torch.Tensor, quant_type: int, rows: int, cols: int)
     return float(max(1e-4, min(1024.0, 384.0 / amax)))
 
 
+def compute_i8_row_scales(w: torch.Tensor, quant_type: int, rows: int, cols: int) -> torch.Tensor:
+    """Measure exact per-(expert, row) INT8 inverse scales (127.0 / row_amax) -> [E, rows] float32 (~0.5 ms, 1.1 MiB)."""
+    E = w.shape[0]
+    dev = w.device
+    qt = int(quant_type)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    e_scan = default_expert_chunk(dev, E, rows=rows, cols=cols, use_fp8=False)
+    w_buf = get_fp16_workspace(dev, e_scan, rows, cols)
+    offs_all = torch.arange(1, E + 1, dtype=torch.int32, device=dev)
+    tables = get_iq_table_tensors(dev) if qt in _IQ256_INFO else None
+    row_inv_scale = torch.empty((E, rows), dtype=torch.float32, device=dev)
+    for e_start in range(0, E, e_scan):
+        e_count = min(e_scan, E - e_start)
+        w_chunk = w_buf[:e_count]
+        if qt in _SIMPLE_NAMES:
+            fn = getattr(_simple_lib(dev, qt), f"{_SIMPLE_NAMES[qt]}_decode_fp16_chunk")
+            rc = fn(w.data_ptr(), offs_all.data_ptr(), w_chunk.data_ptr(),
+                    e_start, e_count, rows, cols, 1.0, stream)
+        elif qt == 20:
+            rc = library_iq_ext(dev).iq4_nl_decode_fp16_chunk(
+                w.data_ptr(), offs_all.data_ptr(), w_chunk.data_ptr(),
+                e_start, e_count, rows, cols, 1.0, stream)
+        elif qt in _IQ256_INFO:
+            nm, gkey, skey = _IQ256_INFO[qt]
+            sptr = tables[skey].data_ptr() if skey else 0
+            fn = getattr(library_iq_ext(dev), f"{nm}_decode_fp16_chunk")
+            rc = fn(w.data_ptr(), tables[gkey].data_ptr(), sptr, offs_all.data_ptr(), w_chunk.data_ptr(),
+                    e_start, e_count, rows, cols, 1.0, stream)
+        else:
+            row_inv_scale[e_start:e_start + e_count].fill_(1.0)
+            continue
+        if rc != 0:
+            raise RuntimeError(f"compute_i8_row_scales({qt}) failed: cuda error {rc}")
+        amax = torch.nan_to_num(w_chunk.abs().amax(dim=-1).float(), nan=1.0, posinf=65504.0).clamp_min(1e-12)
+        row_inv_scale[e_start:e_start + e_count] = 127.0 / amax
+    return row_inv_scale
+
+
 def run_nvfp4_moe_lut(x: torch.Tensor, w: torch.Tensor, ids32: torch.Tensor, slot_lut: torch.Tensor,
                       rows: int, cols: int, shared: bool, k: int, out: torch.Tensor) -> torch.Tensor:
     """Direct NVFP4 decode GEMV (ungrouped or grouped) with fused slot LUT lookup (zero PyTorch LUT kernels)."""
     dev = x.device
-    xin = x if (x.dtype == torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
+    if x.dtype in (torch.bfloat16, torch.float16):
+        xin = x if x.is_contiguous() else x.contiguous()
+    else:
+        target = torch.float16 if blackwell.is_turing(dev) else torch.bfloat16
+        xin = x.to(target).contiguous()
+    sfx = "_f16" if xin.dtype == torch.float16 else ""
     R = int(ids32.numel())
     E = int(w.shape[0])
     act_div = k if shared else 1
     stream = torch.cuda.current_stream(dev).cuda_stream
     grouped_min_r = _default_grouped_min_r(40, dev)
     if grouped_min_r > 0 and R >= grouped_min_r and E <= 256:
-        use_bm8 = R >= int(os.environ.get("KAILLM_GGUF_GROUPED_BM8_MIN_R", "1024"))
+        default_bm8_r = "64" if (blackwell.is_ampere(dev) and blackwell.sm_count(dev) >= 80) else "1024"
+        use_bm8 = R >= int(os.environ.get("KAILLM_GGUF_GROUPED_BM8_MIN_R", default_bm8_r))
         bm_g = 8 if use_bm8 else 4
         perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, E, bm_g, slot_lut=slot_lut)
-        fn = library_new(dev).nvfp4_moe_gemv_grouped_bm8 if use_bm8 else library_new(dev).nvfp4_moe_gemv_grouped
+        fn = getattr(library_new(dev), f"nvfp4_moe_gemv_grouped{'_bm8' if use_bm8 else ''}{sfx}")
         rc = fn(
             xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
             t1.data_ptr(), te.data_ptr(), out.data_ptr(), int(te.shape[0]),
@@ -470,7 +618,8 @@ def run_nvfp4_moe_lut(x: torch.Tensor, w: torch.Tensor, ids32: torch.Tensor, slo
         if rc != 0:
             raise RuntimeError(f"nvfp4_moe_gemv_grouped(lut) failed: cuda error {rc}")
         return out
-    rc = library_new(dev).nvfp4_moe_gemv_lut(
+    fn_lut = getattr(library_new(dev), f"nvfp4_moe_gemv_lut{sfx}")
+    rc = fn_lut(
         xin.data_ptr(), w.data_ptr(), ids32.data_ptr(), slot_lut.data_ptr(),
         out.data_ptr(), R, act_div, rows, cols, stream,
     )
@@ -479,20 +628,72 @@ def run_nvfp4_moe_lut(x: torch.Tensor, w: torch.Tensor, ids32: torch.Tensor, slo
     return out
 
 
+_MOE_FP8_SCALE_CACHE: dict[tuple[int, int, int, int, int, int], float] = {}
+_MOE_I8_SCALE_CACHE: dict[tuple[int, int, int, int, int, int], torch.Tensor] = {}
+
+
+def _cached_fp8_prescale(w: torch.Tensor, qt: int, rows: int, cols: int) -> float:
+    if not isinstance(w, torch.nn.Parameter):
+        return compute_fp8_prescale(w, qt, rows, cols)
+    key = (w.device.index or 0, w.data_ptr(), int(w.numel()), qt, rows, cols)
+    cached = _MOE_FP8_SCALE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    val = compute_fp8_prescale(w, qt, rows, cols)
+    if len(_MOE_FP8_SCALE_CACHE) < 512 and not torch.cuda.is_current_stream_capturing():
+        _MOE_FP8_SCALE_CACHE[key] = val
+    return val
+
+
+def _cached_i8_row_scales(w: torch.Tensor, qt: int, rows: int, cols: int) -> torch.Tensor:
+    if not isinstance(w, torch.nn.Parameter):
+        return compute_i8_row_scales(w, qt, rows, cols)
+    key = (w.device.index or 0, w.data_ptr(), int(w.numel()), qt, rows, cols)
+    cached = _MOE_I8_SCALE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    val = compute_i8_row_scales(w, qt, rows, cols)
+    if len(_MOE_I8_SCALE_CACHE) < 512 and not torch.cuda.is_current_stream_capturing():
+        _MOE_I8_SCALE_CACHE[key] = val
+    return val
+
+
 def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
                     quant_type: int, rows: int, cols: int, shared: bool,
                     fp8_prescale: float | None = None,
+                    i8_row_inv_scale: torch.Tensor | None = None,
                     out: torch.Tensor | None = None) -> torch.Tensor:
-    """Fast Blackwell CUDA routed MoE for ALL 21 GGML quant types -> [T*k, rows] float32."""
+    """Fast Blackwell/Ampere/Turing CUDA routed MoE for ALL 21 GGML quant types -> [T*k, rows] float32."""
     T, k = ids.shape
     R = T * k
     E = w.shape[0]
     dev = x.device
     stream = torch.cuda.current_stream(dev).cuda_stream
     qt = int(quant_type)
+    is_turing = blackwell.is_turing(dev)
 
     if R <= 512:
-        xin = x if (x.dtype == torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
+        if x.dtype in (torch.bfloat16, torch.float16):
+            xin = x if x.is_contiguous() else x.contiguous()
+        else:
+            xin = x.to(torch.float16 if is_turing else torch.bfloat16).contiguous()
+        sfx = "_f16" if xin.dtype == torch.float16 else ""
+        dp4a_cap = (
+            _TURING_DP4A_MAX_R.get(qt, 0)
+            if is_turing
+            else (_AMPERE_3090_DP4A_MAX_R.get(qt, 0) if (blackwell.is_ampere(dev) and blackwell.sm_count(dev) >= 80) else 0)
+        )
+        if (
+            out is None
+            and dp4a_cap > 0
+            and R <= dp4a_cap
+            and os.environ.get("KAILLM_GGUF_DP4A_DECODE", "1") != "0"
+            and float(os.environ.get("KAILLM_T2_PRUNE_RATIO", "0.0")) <= 0.0
+        ):
+            from .. import ops
+            if ops._cuda_kernel_available("ggml_moe_a8_vec", qt):
+                ids_dp = (ids if shared else ids.reshape(-1, 1)).to(torch.int32).contiguous()
+                return ops.ggml_moe_a8_vec(xin, w, ids_dp, k if shared else 1, qt, rows, T if shared else R)
         ids32 = ids.reshape(-1).to(torch.int32).contiguous()
         y = out if out is not None else torch.empty((R, rows), dtype=torch.float32, device=dev)
         act_div = k if shared else 1
@@ -500,18 +701,19 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
         use_grouped = (grouped_min_r > 0 and R >= grouped_min_r and qt in _GROUPED_TYPES and E <= 256)
 
         if use_grouped:
-            use_bm8 = R >= int(os.environ.get("KAILLM_GGUF_GROUPED_BM8_MIN_R", "1024"))
+            default_bm8_r = "64" if (qt == 40 and blackwell.is_ampere(dev) and blackwell.sm_count(dev) >= 80) else "1024"
+            use_bm8 = R >= int(os.environ.get("KAILLM_GGUF_GROUPED_BM8_MIN_R", default_bm8_r))
             bm_g = 8 if use_bm8 else 4
             perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, E, bm_g)
             max_tiles = te.shape[0]
             if qt in _SIMPLE_NAMES:
                 lib = _simple_lib(dev, qt)
-                fn_name = f"{_SIMPLE_NAMES[qt]}_moe_gemv_grouped_bm8" if use_bm8 else f"{_SIMPLE_NAMES[qt]}_moe_gemv_grouped"
+                fn_name = f"{_SIMPLE_NAMES[qt]}_moe_gemv_grouped{'_bm8' if use_bm8 else ''}{sfx}"
                 fn = getattr(lib, fn_name)
                 rc = fn(xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
                         t1.data_ptr(), te.data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream)
             elif qt == 20:
-                fn_nl = library(dev).iq4_nl_moe_gemv_grouped_bm8 if use_bm8 else library(dev).iq4_nl_moe_gemv_grouped
+                fn_nl = getattr(library(dev), f"iq4_nl_moe_gemv_grouped{'_bm8' if use_bm8 else ''}{sfx}")
                 rc = fn_nl(
                     xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
                     t1.data_ptr(), te.data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream)
@@ -519,7 +721,7 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
                 tables = get_iq_table_tensors(dev)
                 nm, gkey, skey = _IQ256_INFO[qt]
                 sptr = tables[skey].data_ptr() if skey else 0
-                fn_name = f"{nm}_moe_gemv_grouped_bm8" if use_bm8 else f"{nm}_moe_gemv_grouped"
+                fn_name = f"{nm}_moe_gemv_grouped{'_bm8' if use_bm8 else ''}{sfx}"
                 fn = getattr(library_iq_ext(dev), fn_name)
                 rc = fn(xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
                         t1.data_ptr(), te.data_ptr(), tables[gkey].data_ptr(), sptr,
@@ -530,33 +732,33 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
 
         if qt in _SIMPLE_NAMES:
             lib = _simple_lib(dev, qt)
-            fn = getattr(lib, f"{_SIMPLE_NAMES[qt]}_moe_gemv")
+            fn = getattr(lib, f"{_SIMPLE_NAMES[qt]}_moe_gemv{sfx}")
             rc = fn(xin.data_ptr(), w.data_ptr(), ids32.data_ptr(), y.data_ptr(),
                     R, act_div, rows, cols, stream)
         elif qt == 20:
-            rc = library(dev).iq4_nl_moe_gemv(
+            rc = getattr(library(dev), f"iq4_nl_moe_gemv{sfx}")(
                 xin.data_ptr(), w.data_ptr(), ids32.data_ptr(), y.data_ptr(),
                 R, act_div, rows, cols, stream)
         elif qt == 19:
             tables = get_iq_table_tensors(dev)
-            rc = library(dev).iq1_s_moe_gemv(
+            rc = getattr(library(dev), f"iq1_s_moe_gemv{sfx}")(
                 xin.data_ptr(), w.data_ptr(), ids32.data_ptr(), tables["iq1s_grid"].data_ptr(),
                 y.data_ptr(), R, act_div, rows, cols, stream)
         elif qt == 22:
             tables = get_iq_table_tensors(dev)
-            rc = library(dev).iq2_s_moe_gemv(
+            rc = getattr(library(dev), f"iq2_s_moe_gemv{sfx}")(
                 xin.data_ptr(), w.data_ptr(), ids32.data_ptr(), tables["iq2s_grid"].data_ptr(),
                 y.data_ptr(), R, act_div, rows, cols, stream)
         elif qt == 18:
             tables = get_iq_table_tensors(dev)
-            rc = library(dev).iq3_xxs_moe_gemv(
+            rc = getattr(library(dev), f"iq3_xxs_moe_gemv{sfx}")(
                 xin.data_ptr(), w.data_ptr(), ids32.data_ptr(), tables["iq3xxs_grid"].data_ptr(),
                 tables["ksigns_iq2xs"].data_ptr(), y.data_ptr(), R, act_div, rows, cols, stream)
         elif qt in _IQ256_INFO:
             tables = get_iq_table_tensors(dev)
             nm, gkey, skey = _IQ256_INFO[qt]
             sptr = tables[skey].data_ptr() if skey else 0
-            fn = getattr(library_iq_ext(dev), f"{nm}_moe_gemv")
+            fn = getattr(library_iq_ext(dev), f"{nm}_moe_gemv{sfx}")
             rc = fn(xin.data_ptr(), w.data_ptr(), ids32.data_ptr(), tables[gkey].data_ptr(), sptr,
                     y.data_ptr(), R, act_div, rows, cols, stream)
         else:
@@ -565,18 +767,32 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
             raise RuntimeError(f"gguf_moe_gemv({qt}) failed: cuda error {rc}")
         return y
 
-    # Prefill path: L2-resident chunked active-expert decode + Blackwell Triton grouped MoE
+    # Prefill path: L2-resident chunked active-expert decode + Blackwell/Ampere/Turing grouped MoE
     ids32 = ids.reshape(-1).to(torch.int32).contiguous()
     perm, offs = sort_tokens_by_expert(ids32, E)
     perm32 = perm.to(torch.int32)
-    bm = 64 if R >= 8192 else 32
+    is_amp = blackwell.is_ampere(dev)
+    tmb = blackwell.trust_me_bro_level()
     use_fp8 = (
-        blackwell.trust_me_bro_level() >= 1
-        and not blackwell.is_ampere(dev)
+        tmb >= 1
+        and not is_amp
+        and not is_turing
         and os.environ.get("KAILLM_T2_FP8_MOE", "1") != "0"
         and R >= 2048
     )
-    e_chunk = default_expert_chunk(dev, E, rows=rows, cols=cols, use_fp8=use_fp8)
+    use_i8 = (
+        tmb >= 1
+        and is_amp
+        and os.environ.get("KAILLM_T2_I8_MOE", "1") != "0"
+        and R >= 2048
+    )
+    if not use_fp8 and not use_i8 and shared and R >= 16384 and is_amp and blackwell.sm_count(dev) >= 80:
+        bm = 128
+    elif not use_fp8 and not use_i8 and not blackwell.has_tensor_cores(dev) and R >= 2048:
+        bm = 64
+    else:
+        bm = 64 if R >= 8192 else 32
+    e_chunk = default_expert_chunk(dev, E, rows=rows, cols=cols, use_fp8=(use_fp8 or use_i8))
 
     if out is None:
         out = torch.empty((R, rows), dtype=torch.float32, device=dev)
@@ -589,15 +805,21 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
         elif fp8_prescale is not None:
             pre_scale = float(fp8_prescale)
         else:
-            pre_scale = compute_fp8_prescale(w, qt, rows, cols)
+            pre_scale = _cached_fp8_prescale(w, qt, rows, cols)
         x_fp8, x_scale = quantize_fp8_rowwise(x)
         w_buf_full = get_fp8_workspace(dev, e_chunk, rows, cols)
+        suffix = "decode_fp8_chunk"
+    elif use_i8:
+        pre_scale = 1.0
+        row_inv = i8_row_inv_scale if i8_row_inv_scale is not None else _cached_i8_row_scales(w, qt, rows, cols)
+        x_i8, x_scale = quantize_i8_rowwise(x)
+        w_buf_full = get_i8_workspace(dev, e_chunk, rows, cols)
+        suffix = "decode_i8_chunk"
     else:
         pre_scale = 1.0
         xin_fp16 = x.to(torch.float16).contiguous()
         w_buf_full = get_fp16_workspace(dev, e_chunk, rows, cols)
-
-    suffix = "decode_fp8_chunk" if use_fp8 else "decode_fp16_chunk"
+        suffix = "decode_fp16_chunk"
 
     for e_start in range(0, E, e_chunk):
         e_count = min(e_chunk, E - e_start)
@@ -606,18 +828,30 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
         if qt in _SIMPLE_NAMES:
             lib = _simple_lib(dev, qt)
             fn = getattr(lib, f"{_SIMPLE_NAMES[qt]}_{suffix}")
-            rc = fn(w.data_ptr(), offs.data_ptr(), w_chunk.data_ptr(),
-                    e_start, e_count, rows, cols, pre_scale, stream)
+            if use_i8:
+                rc = fn(w.data_ptr(), offs.data_ptr(), row_inv.data_ptr(), w_chunk.data_ptr(),
+                        e_start, e_count, rows, cols, pre_scale, stream)
+            else:
+                rc = fn(w.data_ptr(), offs.data_ptr(), w_chunk.data_ptr(),
+                        e_start, e_count, rows, cols, pre_scale, stream)
         elif qt == 20:
             fn = getattr(library_iq_ext(dev), f"iq4_nl_{suffix}")
-            rc = fn(w.data_ptr(), offs.data_ptr(), w_chunk.data_ptr(),
-                    e_start, e_count, rows, cols, pre_scale, stream)
+            if use_i8:
+                rc = fn(w.data_ptr(), offs.data_ptr(), row_inv.data_ptr(), w_chunk.data_ptr(),
+                        e_start, e_count, rows, cols, pre_scale, stream)
+            else:
+                rc = fn(w.data_ptr(), offs.data_ptr(), w_chunk.data_ptr(),
+                        e_start, e_count, rows, cols, pre_scale, stream)
         elif qt in _IQ256_INFO:
             nm, gkey, skey = _IQ256_INFO[qt]
             sptr = tables[skey].data_ptr() if skey else 0
             fn = getattr(library_iq_ext(dev), f"{nm}_{suffix}")
-            rc = fn(w.data_ptr(), tables[gkey].data_ptr(), sptr, offs.data_ptr(), w_chunk.data_ptr(),
-                    e_start, e_count, rows, cols, pre_scale, stream)
+            if use_i8:
+                rc = fn(w.data_ptr(), tables[gkey].data_ptr(), sptr, offs.data_ptr(), row_inv.data_ptr(),
+                        w_chunk.data_ptr(), e_start, e_count, rows, cols, pre_scale, stream)
+            else:
+                rc = fn(w.data_ptr(), tables[gkey].data_ptr(), sptr, offs.data_ptr(), w_chunk.data_ptr(),
+                        e_start, e_count, rows, cols, pre_scale, stream)
         else:
             raise ValueError(f"Unsupported GGUF MoE quant type {qt}")
         if rc != 0:
@@ -629,10 +863,16 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
                 top_k=k, shared_x=shared, x_is_sorted=False, scatter_y=True,
                 scalar_scale=1.0 / pre_scale, bm=bm, out=out, x_fp8=x_fp8, x_scale=x_scale,
             )
+        elif use_i8:
+            grouped_moe_triton_i8(
+                x, w_chunk, row_inv[e_start:e_start + e_count], perm32, t0, t1, te,
+                top_k=k, shared_x=shared, x_is_sorted=False, scatter_y=True,
+                scalar_scale=1.0, bm=bm, out=out, x_i8=x_i8, x_scale=x_scale,
+            )
         else:
             grouped_moe_triton(
                 xin_fp16, w_chunk, perm32, t0, t1, te,
                 top_k=k, shared_x=shared, x_is_sorted=False, scatter_y=True,
-                scalar_scale=1.0, bm=bm, out=out,
+                scalar_scale=1.0, bm=bm, out=out, offs=offs, e_start=e_start,
             )
     return out

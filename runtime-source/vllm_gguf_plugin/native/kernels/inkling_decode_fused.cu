@@ -11,6 +11,7 @@
 //      2-pass PDL CUDA depth mix (D=2304, S<=8, nq<=4) with full SM parallelism!
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -94,6 +95,23 @@ __device__ __forceinline__ void load4_bf16(const __nv_bfloat16* p, float (&v)[4]
   v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
 }
 
+__device__ __forceinline__ void load4_f16(const __half* p, float (&v)[4]) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(p);
+  const __half2* h = reinterpret_cast<const __half2*>(&raw);
+  const float2 f0 = __half22float2(h[0]);
+  const float2 f1 = __half22float2(h[1]);
+  v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+}
+
+template <typename T>
+__device__ __forceinline__ void load4_16(const T* p, float (&v)[4]) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    load4_bf16(p, v);
+  } else {
+    load4_f16(p, v);
+  }
+}
+
 __device__ __forceinline__ void store4_bf16(__nv_bfloat16* p, const float (&v)[4]) {
   __nv_bfloat162 o[2];
   o[0] = __floats2bfloat162_rn(v[0], v[1]);
@@ -101,13 +119,32 @@ __device__ __forceinline__ void store4_bf16(__nv_bfloat16* p, const float (&v)[4
   *reinterpret_cast<uint2*>(p) = *reinterpret_cast<const uint2*>(o);
 }
 
+__device__ __forceinline__ void store4_f16(__half* p, const float (&v)[4]) {
+  __half2 o[2];
+  o[0] = __floats2half2_rn(v[0], v[1]);
+  o[1] = __floats2half2_rn(v[2], v[3]);
+  *reinterpret_cast<uint2*>(p) = *reinterpret_cast<const uint2*>(o);
+}
+
+template <typename T>
+__device__ __forceinline__ void store4_16(T* p, const float (&v)[4]) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    store4_bf16(p, v);
+  } else {
+    store4_f16(p, v);
+  }
+}
+
 __device__ __forceinline__ float read_elem(const __nv_bfloat16* p) { return __bfloat162float(*p); }
+__device__ __forceinline__ float read_elem(const __half* p) { return __half2float(*p); }
 __device__ __forceinline__ float read_elem(const float* p) { return *p; }
 __device__ __forceinline__ void write_elem(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
+__device__ __forceinline__ void write_elem(__half* p, float v) { *p = __float2half_rn(v); }
 __device__ __forceinline__ void write_elem(float* p, float v) { *p = v; }
 template <typename StT>
 __device__ __forceinline__ float round_st(float v) {
   if constexpr (std::is_same_v<StT, __nv_bfloat16>) return __bfloat162float(__float2bfloat16_rn(v));
+  if constexpr (std::is_same_v<StT, __half>) return __half2float(__float2half_rn(v));
   return v;
 }
 
@@ -117,15 +154,15 @@ __device__ __forceinline__ float round_st(float v) {
 //      blockIdx.y in 0..23  -> Q head h + REL head h
 //      blockIdx.y in 24..31 -> KV head kvh (K conv+clip+write_kv + V conv+rms+write_kv)
 // ============================================================================
-template <typename StT, bool HasDyn, bool Full>
+template <typename ActT, typename StT, bool HasDyn, bool Full>
 __global__ void __launch_bounds__(32)
 decode_pre_attn_fused_kernel(
-    const __nv_bfloat16* __restrict__ Q_in, int stride_qin,
-    const __nv_bfloat16* __restrict__ KP_in, int stride_kp,
-    const __nv_bfloat16* __restrict__ VP_in, int stride_vp,
-    const __nv_bfloat16* __restrict__ REL_in, int stride_relin,
-    const __nv_bfloat16* __restrict__ DK_in, int stride_dk,
-    const __nv_bfloat16* __restrict__ DV_in, int stride_dv,
+    const ActT* __restrict__ Q_in, int stride_qin,
+    const ActT* __restrict__ KP_in, int stride_kp,
+    const ActT* __restrict__ VP_in, int stride_vp,
+    const ActT* __restrict__ REL_in, int stride_relin,
+    const ActT* __restrict__ DK_in, int stride_dk,
+    const ActT* __restrict__ DV_in, int stride_dv,
     const float* __restrict__ K_CONV,
     const float* __restrict__ V_CONV,
     const float* __restrict__ Q_CLIP,
@@ -133,7 +170,7 @@ decode_pre_attn_fused_kernel(
     const float* __restrict__ TAU,
     StT* __restrict__ ST, int64_t stride_sb, int64_t stride_sc, int64_t stride_sk,
     const void* __restrict__ SIDX, int stride_sidx, int sidx_is_i64,
-    __nv_bfloat16* __restrict__ CACHE, int64_t stride_cb, int64_t stride_ch, int64_t stride_cn,
+    ActT* __restrict__ CACHE, int64_t stride_cb, int64_t stride_ch, int64_t stride_cn,
     const int64_t* __restrict__ SLOT_MAP,
     float* __restrict__ Q_out,
     float* __restrict__ REL_out,
@@ -149,7 +186,7 @@ decode_pre_attn_fused_kernel(
     const int h = b;
     const int d0 = lane * 4;
     float qv[4];
-    load4_bf16(Q_in + int64_t(t) * stride_qin + h * 128 + d0, qv);
+    load4_16(Q_in + int64_t(t) * stride_qin + h * 128 + d0, qv);
     const float4 qc = *reinterpret_cast<const float4*>(Q_CLIP + h * 128 + d0);
     qv[0] *= qc.x; qv[1] *= qc.y; qv[2] *= qc.z; qv[3] *= qc.w;
     const float ss_q = warp_sum32(qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3]);
@@ -160,7 +197,7 @@ decode_pre_attn_fused_kernel(
         make_float4(qv[0] * sq, qv[1] * sq, qv[2] * sq, qv[3] * sq);
 
     if (lane < 16) {
-      float rv = __bfloat162float(REL_in[int64_t(t) * stride_relin + h * 16 + lane]);
+      float rv = read_elem(REL_in + int64_t(t) * stride_relin + h * 16 + lane);
       rv *= __ldg(REL_CLIP + h * 16 + lane);
       const float ss_r = halfwarp_sum16_lo(rv * rv);
       float sr = fminf(1.0f, rel_clip_thr / (sqrtf(ss_r) + 1.0e-6f));
@@ -183,13 +220,13 @@ decode_pre_attn_fused_kernel(
   // Dynamic taps for this KV head (4 lags), shared across all 32 lanes
   float dkt[4], dvt[4];
   if constexpr (HasDyn) {
-    load4_bf16(DK_in + int64_t(t) * stride_dk + kvh * 4, dkt);
-    load4_bf16(DV_in + int64_t(t) * stride_dv + kvh * 4, dvt);
+    load4_16(DK_in + int64_t(t) * stride_dk + kvh * 4, dkt);
+    load4_16(DV_in + int64_t(t) * stride_dv + kvh * 4, dvt);
   }
 
-  // --- K: 4-tap conv (offset 0) + clip_rows(qk_clip) + direct BF16 store to KV cache ---
+  // --- K: 4-tap conv (offset 0) + clip_rows(qk_clip) + direct 16-bit store to KV cache ---
   float kxin[4];
-  load4_bf16(KP_in + int64_t(t) * stride_kp + c0, kxin);
+  load4_16(KP_in + int64_t(t) * stride_kp + c0, kxin);
   float kv[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -218,9 +255,9 @@ decode_pre_attn_fused_kernel(
 #pragma unroll
   for (int i = 0; i < 4; ++i) kv[i] *= sk;
 
-  // --- V: 4-tap conv (offset 1024) + rms(eps) + direct BF16 store to KV cache ---
+  // --- V: 4-tap conv (offset 1024) + rms(eps) + direct 16-bit store to KV cache ---
   float vxin[4];
-  load4_bf16(VP_in + int64_t(t) * stride_vp + c0, vxin);
+  load4_16(VP_in + int64_t(t) * stride_vp + c0, vxin);
   float vv[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -252,9 +289,9 @@ decode_pre_attn_fused_kernel(
   if (slot >= 0) {
     const int64_t blk = slot >> 4;
     const int64_t off = slot & 15;
-    __nv_bfloat16* dst = CACHE + blk * stride_cb + int64_t(kvh) * stride_ch + off * stride_cn;
-    store4_bf16(dst + lane * 4, kv);
-    store4_bf16(dst + 128 + lane * 4, vv);
+    ActT* dst = CACHE + blk * stride_cb + int64_t(kvh) * stride_ch + off * stride_cn;
+    store4_16(dst + lane * 4, kv);
+    store4_16(dst + 128 + lane * 4, vv);
   }
   pdl_trigger();
 }
@@ -306,15 +343,15 @@ conv_add_2304_kernel(
 //     Supports ConvGraphMetadata (verify + prefill requests in one CUDA graph!)
 //     Grid: (max(T, num_reqs), 32), Block: 32
 // ============================================================================
-template <typename StT, bool HasDyn, bool Full>
+template <typename ActT, typename StT, bool HasDyn, bool Full>
 __global__ void __launch_bounds__(32)
 verify_pre_attn_fused_kernel(
-    const __nv_bfloat16* __restrict__ Q_in, int stride_qin,
-    const __nv_bfloat16* __restrict__ KP_in, int stride_kp,
-    const __nv_bfloat16* __restrict__ VP_in, int stride_vp,
-    const __nv_bfloat16* __restrict__ REL_in, int stride_relin,
-    const __nv_bfloat16* __restrict__ DK_in, int stride_dk,
-    const __nv_bfloat16* __restrict__ DV_in, int stride_dv,
+    const ActT* __restrict__ Q_in, int stride_qin,
+    const ActT* __restrict__ KP_in, int stride_kp,
+    const ActT* __restrict__ VP_in, int stride_vp,
+    const ActT* __restrict__ REL_in, int stride_relin,
+    const ActT* __restrict__ DK_in, int stride_dk,
+    const ActT* __restrict__ DV_in, int stride_dv,
     const float* __restrict__ K_CONV,
     const float* __restrict__ V_CONV,
     const float* __restrict__ Q_CLIP,
@@ -326,7 +363,7 @@ verify_pre_attn_fused_kernel(
     const int* __restrict__ SEQ,
     const int* __restrict__ ACCEPTED,
     const uint8_t* __restrict__ VERIFY,
-    __nv_bfloat16* __restrict__ CACHE, int64_t stride_cb, int64_t stride_ch, int64_t stride_cn,
+    ActT* __restrict__ CACHE, int64_t stride_cb, int64_t stride_ch, int64_t stride_cn,
     const int64_t* __restrict__ SLOT_MAP,
     float* __restrict__ Q_out,
     float* __restrict__ REL_out,
@@ -347,7 +384,7 @@ verify_pre_attn_fused_kernel(
     const int h = b;
     const int d0 = lane * 4;
     float qv[4];
-    load4_bf16(Q_in + int64_t(t) * stride_qin + h * 128 + d0, qv);
+    load4_16(Q_in + int64_t(t) * stride_qin + h * 128 + d0, qv);
     const float4 qc = *reinterpret_cast<const float4*>(Q_CLIP + h * 128 + d0);
     qv[0] *= qc.x; qv[1] *= qc.y; qv[2] *= qc.z; qv[3] *= qc.w;
     const float ss_q = warp_sum32(qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3]);
@@ -358,7 +395,7 @@ verify_pre_attn_fused_kernel(
         make_float4(qv[0] * sq, qv[1] * sq, qv[2] * sq, qv[3] * sq);
 
     if (lane < 16) {
-      float rv = __bfloat162float(REL_in[int64_t(t) * stride_relin + h * 16 + lane]);
+      float rv = read_elem(REL_in + int64_t(t) * stride_relin + h * 16 + lane);
       rv *= __ldg(REL_CLIP + h * 16 + lane);
       const float ss_r = halfwarp_sum16_lo(rv * rv);
       float sr = fminf(1.0f, rel_clip_thr / (sqrtf(ss_r) + 1.0e-6f));
@@ -430,12 +467,12 @@ verify_pre_attn_fused_kernel(
     if (t >= T) break;
     float dkt[4], dvt[4];
     if constexpr (HasDyn) {
-      load4_bf16(DK_in + int64_t(t) * stride_dk + kvh * 4, dkt);
-      load4_bf16(DV_in + int64_t(t) * stride_dv + kvh * 4, dvt);
+      load4_16(DK_in + int64_t(t) * stride_dk + kvh * 4, dkt);
+      load4_16(DV_in + int64_t(t) * stride_dv + kvh * 4, dvt);
     }
 
     float kxin[4], kv[4];
-    load4_bf16(KP_in + int64_t(t) * stride_kp + c0, kxin);
+    load4_16(KP_in + int64_t(t) * stride_kp + c0, kxin);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const float x = kxin[i];
@@ -463,7 +500,7 @@ verify_pre_attn_fused_kernel(
     for (int i = 0; i < 4; ++i) kv[i] *= sk;
 
     float vxin[4], vv[4];
-    load4_bf16(VP_in + int64_t(t) * stride_vp + c0, vxin);
+    load4_16(VP_in + int64_t(t) * stride_vp + c0, vxin);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const float x = vxin[i];
@@ -494,9 +531,9 @@ verify_pre_attn_fused_kernel(
     if (kv_slot >= 0) {
       const int64_t blk = kv_slot >> 4;
       const int64_t off = kv_slot & 15;
-      __nv_bfloat16* dst = CACHE + blk * stride_cb + int64_t(kvh) * stride_ch + off * stride_cn;
-      store4_bf16(dst + lane * 4, kv);
-      store4_bf16(dst + 128 + lane * 4, vv);
+      ActT* dst = CACHE + blk * stride_cb + int64_t(kvh) * stride_ch + off * stride_cn;
+      store4_16(dst + lane * 4, kv);
+      store4_16(dst + 128 + lane * 4, vv);
     }
   }
 
@@ -632,16 +669,16 @@ verify_conv_add_2304_kernel(
 }
 
 // ============================================================================
-// 3. Fused 1x or 3x Attention RMSNorm -> BF16 (D=2304)
+// 3. Fused 1x or 3x Attention RMSNorm -> BF16 / FP16 (D=2304)
 //    Grid: (T, N_IN), Block: 288 (9 warps, 8 dims/thread via float4)
 // ============================================================================
-template <int N_IN>
+template <typename OutT, int N_IN>
 __global__ void __launch_bounds__(288)
 attn_rms_2304_kernel(
     const float* __restrict__ x0, const float* __restrict__ x1, const float* __restrict__ x2,
     int st0, int st1, int st2,
     const float* __restrict__ w0, const float* __restrict__ w1, const float* __restrict__ w2,
-    __nv_bfloat16* __restrict__ o0, __nv_bfloat16* __restrict__ o1, __nv_bfloat16* __restrict__ o2,
+    OutT* __restrict__ o0, OutT* __restrict__ o1, OutT* __restrict__ o2,
     float eps) {
   __shared__ float sm[9];
   const int t = blockIdx.x;
@@ -654,7 +691,7 @@ attn_rms_2304_kernel(
   const float* xp = (j == 0) ? x0 : (j == 1 ? x1 : x2);
   const int st = (j == 0) ? st0 : (j == 1 ? st1 : st2);
   const float* wp = (j == 0) ? w0 : (j == 1 ? w1 : w2);
-  __nv_bfloat16* op = (j == 0) ? o0 : (j == 1 ? o1 : o2);
+  OutT* op = (j == 0) ? o0 : (j == 1 ? o1 : o2);
 
   pdl_wait();
 
@@ -673,12 +710,21 @@ attn_rms_2304_kernel(
   for (int ww = 0; ww < 9; ++ww) tot += sm[ww];
   const float inv = rsqrtf(tot * (1.0f / 2304.0f) + eps);
 
-  __nv_bfloat162 ob[4];
-  ob[0] = __floats2bfloat162_rn(xa.x * inv * wa.x, xa.y * inv * wa.y);
-  ob[1] = __floats2bfloat162_rn(xa.z * inv * wa.z, xa.w * inv * wa.w);
-  ob[2] = __floats2bfloat162_rn(xb.x * inv * wb.x, xb.y * inv * wb.y);
-  ob[3] = __floats2bfloat162_rn(xb.z * inv * wb.z, xb.w * inv * wb.w);
-  *reinterpret_cast<uint4*>(op + int64_t(t) * 2304 + d0) = *reinterpret_cast<const uint4*>(ob);
+  if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+    __nv_bfloat162 ob[4];
+    ob[0] = __floats2bfloat162_rn(xa.x * inv * wa.x, xa.y * inv * wa.y);
+    ob[1] = __floats2bfloat162_rn(xa.z * inv * wa.z, xa.w * inv * wa.w);
+    ob[2] = __floats2bfloat162_rn(xb.x * inv * wb.x, xb.y * inv * wb.y);
+    ob[3] = __floats2bfloat162_rn(xb.z * inv * wb.z, xb.w * inv * wb.w);
+    *reinterpret_cast<uint4*>(op + int64_t(t) * 2304 + d0) = *reinterpret_cast<const uint4*>(ob);
+  } else {
+    __half2 ob[4];
+    ob[0] = __floats2half2_rn(xa.x * inv * wa.x, xa.y * inv * wa.y);
+    ob[1] = __floats2half2_rn(xa.z * inv * wa.z, xa.w * inv * wa.w);
+    ob[2] = __floats2half2_rn(xb.x * inv * wb.x, xb.y * inv * wb.y);
+    ob[3] = __floats2half2_rn(xb.z * inv * wb.z, xb.w * inv * wb.w);
+    *reinterpret_cast<uint4*>(op + int64_t(t) * 2304 + d0) = *reinterpret_cast<const uint4*>(ob);
+  }
   pdl_trigger();
 }
 
@@ -788,6 +834,161 @@ mix_p2_kernel(MixPtrs sp, int S, const float* __restrict__ INV_RMS, const float*
   pdl_trigger();
 }
 
+template <typename ActT>
+int run_decode_pre_attn_fused(
+    const void* q_in, int stride_qin,
+    const void* kp_in, int stride_kp,
+    const void* vp_in, int stride_vp,
+    const void* rel_in, int stride_relin,
+    const void* dk_in, int stride_dk,
+    const void* dv_in, int stride_dv,
+    const void* k_conv, const void* v_conv,
+    const void* q_clip, const void* rel_clip, const void* tau,
+    void* st, int st_is_16, long long stride_sb, long long stride_sc, long long stride_sk,
+    const void* sidx, int stride_sidx, int sidx_is_i64,
+    void* cache, long long stride_cb, long long stride_ch, long long stride_cn,
+    const void* slot_map,
+    void* q_out, void* rel_out,
+    float qk_clip, float rel_clip_thr, float eps,
+    int has_dyn, int is_full, int T, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1) return int(cudaErrorInvalidValue);
+#define LAUNCH_PA(STT, HD, FL) \
+  return launch_k(decode_pre_attn_fused_kernel<ActT, STT, HD, FL>, dim3(T, 32), dim3(32), 0, stream, \
+                  reinterpret_cast<const ActT*>(q_in), stride_qin, \
+                  reinterpret_cast<const ActT*>(kp_in), stride_kp, \
+                  reinterpret_cast<const ActT*>(vp_in), stride_vp, \
+                  reinterpret_cast<const ActT*>(rel_in), stride_relin, \
+                  reinterpret_cast<const ActT*>(dk_in), stride_dk, \
+                  reinterpret_cast<const ActT*>(dv_in), stride_dv, \
+                  reinterpret_cast<const float*>(k_conv), reinterpret_cast<const float*>(v_conv), \
+                  reinterpret_cast<const float*>(q_clip), reinterpret_cast<const float*>(rel_clip), \
+                  reinterpret_cast<const float*>(tau), \
+                  reinterpret_cast<STT*>(st), int64_t(stride_sb), int64_t(stride_sc), int64_t(stride_sk), \
+                  sidx, stride_sidx, sidx_is_i64, \
+                  reinterpret_cast<ActT*>(cache), int64_t(stride_cb), int64_t(stride_ch), int64_t(stride_cn), \
+                  reinterpret_cast<const int64_t*>(slot_map), \
+                  reinterpret_cast<float*>(q_out), reinterpret_cast<float*>(rel_out), \
+                  qk_clip, rel_clip_thr, eps)
+  if (st_is_16) {
+    if (has_dyn) {
+      if (is_full) { LAUNCH_PA(ActT, true, true); }
+      else { LAUNCH_PA(ActT, true, false); }
+    } else {
+      if (is_full) { LAUNCH_PA(ActT, false, true); }
+      else { LAUNCH_PA(ActT, false, false); }
+    }
+  } else {
+    if (has_dyn) {
+      if (is_full) { LAUNCH_PA(float, true, true); }
+      else { LAUNCH_PA(float, true, false); }
+    } else {
+      if (is_full) { LAUNCH_PA(float, false, true); }
+      else { LAUNCH_PA(float, false, false); }
+    }
+  }
+#undef LAUNCH_PA
+}
+
+template <typename OutT>
+int run_attn_rms_2304(
+    int n_in,
+    const void* x0, const void* x1, const void* x2, int st0, int st1, int st2,
+    const void* w0, const void* w1, const void* w2,
+    void* o0, void* o1, void* o2,
+    float eps, int T, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1 || (n_in != 1 && n_in != 3)) return int(cudaErrorInvalidValue);
+  if (T > 16) {
+    if (n_in == 1) {
+      attn_rms_2304_kernel<OutT, 1><<<dim3(T, 1), dim3(288), 0, stream>>>(
+          reinterpret_cast<const float*>(x0), nullptr, nullptr, st0, 0, 0,
+          reinterpret_cast<const float*>(w0), nullptr, nullptr,
+          reinterpret_cast<OutT*>(o0), nullptr, nullptr, eps);
+      return int(cudaGetLastError());
+    }
+    attn_rms_2304_kernel<OutT, 3><<<dim3(T, 3), dim3(288), 0, stream>>>(
+        reinterpret_cast<const float*>(x0), reinterpret_cast<const float*>(x1), reinterpret_cast<const float*>(x2),
+        st0, st1, st2,
+        reinterpret_cast<const float*>(w0), reinterpret_cast<const float*>(w1), reinterpret_cast<const float*>(w2),
+        reinterpret_cast<OutT*>(o0), reinterpret_cast<OutT*>(o1), reinterpret_cast<OutT*>(o2),
+        eps);
+    return int(cudaGetLastError());
+  }
+  if (n_in == 1) {
+    return launch_k(attn_rms_2304_kernel<OutT, 1>, dim3(T, 1), dim3(288), 0, stream,
+                    reinterpret_cast<const float*>(x0), nullptr, nullptr, st0, 0, 0,
+                    reinterpret_cast<const float*>(w0), nullptr, nullptr,
+                    reinterpret_cast<OutT*>(o0), nullptr, nullptr, eps);
+  }
+  return launch_k(attn_rms_2304_kernel<OutT, 3>, dim3(T, 3), dim3(288), 0, stream,
+                  reinterpret_cast<const float*>(x0), reinterpret_cast<const float*>(x1), reinterpret_cast<const float*>(x2),
+                  st0, st1, st2,
+                  reinterpret_cast<const float*>(w0), reinterpret_cast<const float*>(w1), reinterpret_cast<const float*>(w2),
+                  reinterpret_cast<OutT*>(o0), reinterpret_cast<OutT*>(o1), reinterpret_cast<OutT*>(o2),
+                  eps);
+}
+
+template <typename ActT>
+int run_verify_pre_attn_fused(
+    const void* q_in, int stride_qin,
+    const void* kp_in, int stride_kp,
+    const void* vp_in, int stride_vp,
+    const void* rel_in, int stride_relin,
+    const void* dk_in, int stride_dk,
+    const void* dv_in, int stride_dv,
+    const void* k_conv, const void* v_conv,
+    const void* q_clip, const void* rel_clip, const void* tau,
+    void* st, int st_is_16, long long stride_sb, long long stride_sc, long long stride_sk, int width,
+    const void* slots, int stride_slots, int slots_is_i64,
+    const void* offsets, const void* seq, const void* accepted, const void* verify,
+    void* cache, long long stride_cb, long long stride_ch, long long stride_cn,
+    const void* slot_map,
+    void* q_out, void* rel_out,
+    float qk_clip, float rel_clip_thr, float eps,
+    int has_dyn, int is_full, int T, int num_reqs, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1 || num_reqs < 1 || width < 3) return int(cudaErrorInvalidValue);
+  const int gx = T > num_reqs ? T : num_reqs;
+#define LAUNCH_VPA(STT, HD, FL) \
+  return launch_k(verify_pre_attn_fused_kernel<ActT, STT, HD, FL>, dim3(gx, 32), dim3(32), 0, stream, \
+                  reinterpret_cast<const ActT*>(q_in), stride_qin, \
+                  reinterpret_cast<const ActT*>(kp_in), stride_kp, \
+                  reinterpret_cast<const ActT*>(vp_in), stride_vp, \
+                  reinterpret_cast<const ActT*>(rel_in), stride_relin, \
+                  reinterpret_cast<const ActT*>(dk_in), stride_dk, \
+                  reinterpret_cast<const ActT*>(dv_in), stride_dv, \
+                  reinterpret_cast<const float*>(k_conv), reinterpret_cast<const float*>(v_conv), \
+                  reinterpret_cast<const float*>(q_clip), reinterpret_cast<const float*>(rel_clip), \
+                  reinterpret_cast<const float*>(tau), \
+                  reinterpret_cast<STT*>(st), int64_t(stride_sb), int64_t(stride_sc), int64_t(stride_sk), width, \
+                  slots, stride_slots, slots_is_i64, \
+                  reinterpret_cast<const int*>(offsets), reinterpret_cast<const int*>(seq), \
+                  reinterpret_cast<const int*>(accepted), reinterpret_cast<const uint8_t*>(verify), \
+                  reinterpret_cast<ActT*>(cache), int64_t(stride_cb), int64_t(stride_ch), int64_t(stride_cn), \
+                  reinterpret_cast<const int64_t*>(slot_map), \
+                  reinterpret_cast<float*>(q_out), reinterpret_cast<float*>(rel_out), \
+                  qk_clip, rel_clip_thr, eps, T, num_reqs)
+  if (st_is_16) {
+    if (has_dyn) {
+      if (is_full) { LAUNCH_VPA(ActT, true, true); }
+      else { LAUNCH_VPA(ActT, true, false); }
+    } else {
+      if (is_full) { LAUNCH_VPA(ActT, false, true); }
+      else { LAUNCH_VPA(ActT, false, false); }
+    }
+  } else {
+    if (has_dyn) {
+      if (is_full) { LAUNCH_VPA(float, true, true); }
+      else { LAUNCH_VPA(float, true, false); }
+    } else {
+      if (is_full) { LAUNCH_VPA(float, false, true); }
+      else { LAUNCH_VPA(float, false, false); }
+    }
+  }
+#undef LAUNCH_VPA
+}
+
 }  // namespace
 
 extern "C" int inkling_decode_pre_attn_fused(
@@ -806,43 +1007,36 @@ extern "C" int inkling_decode_pre_attn_fused(
     void* q_out, void* rel_out,
     float qk_clip, float rel_clip_thr, float eps,
     int has_dyn, int is_full, int T, void* stream_pointer) {
-  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (T < 1) return int(cudaErrorInvalidValue);
-#define LAUNCH_PA(STT, HD, FL) \
-  return launch_k(decode_pre_attn_fused_kernel<STT, HD, FL>, dim3(T, 32), dim3(32), 0, stream, \
-                  reinterpret_cast<const __nv_bfloat16*>(q_in), stride_qin, \
-                  reinterpret_cast<const __nv_bfloat16*>(kp_in), stride_kp, \
-                  reinterpret_cast<const __nv_bfloat16*>(vp_in), stride_vp, \
-                  reinterpret_cast<const __nv_bfloat16*>(rel_in), stride_relin, \
-                  reinterpret_cast<const __nv_bfloat16*>(dk_in), stride_dk, \
-                  reinterpret_cast<const __nv_bfloat16*>(dv_in), stride_dv, \
-                  reinterpret_cast<const float*>(k_conv), reinterpret_cast<const float*>(v_conv), \
-                  reinterpret_cast<const float*>(q_clip), reinterpret_cast<const float*>(rel_clip), \
-                  reinterpret_cast<const float*>(tau), \
-                  reinterpret_cast<STT*>(st), int64_t(stride_sb), int64_t(stride_sc), int64_t(stride_sk), \
-                  sidx, stride_sidx, sidx_is_i64, \
-                  reinterpret_cast<__nv_bfloat16*>(cache), int64_t(stride_cb), int64_t(stride_ch), int64_t(stride_cn), \
-                  reinterpret_cast<const int64_t*>(slot_map), \
-                  reinterpret_cast<float*>(q_out), reinterpret_cast<float*>(rel_out), \
-                  qk_clip, rel_clip_thr, eps)
-  if (st_is_bf16) {
-    if (has_dyn) {
-      if (is_full) { LAUNCH_PA(__nv_bfloat16, true, true); }
-      else { LAUNCH_PA(__nv_bfloat16, true, false); }
-    } else {
-      if (is_full) { LAUNCH_PA(__nv_bfloat16, false, true); }
-      else { LAUNCH_PA(__nv_bfloat16, false, false); }
-    }
-  } else {
-    if (has_dyn) {
-      if (is_full) { LAUNCH_PA(float, true, true); }
-      else { LAUNCH_PA(float, true, false); }
-    } else {
-      if (is_full) { LAUNCH_PA(float, false, true); }
-      else { LAUNCH_PA(float, false, false); }
-    }
-  }
-#undef LAUNCH_PA
+  return run_decode_pre_attn_fused<__nv_bfloat16>(
+      q_in, stride_qin, kp_in, stride_kp, vp_in, stride_vp, rel_in, stride_relin,
+      dk_in, stride_dk, dv_in, stride_dv, k_conv, v_conv, q_clip, rel_clip, tau,
+      st, st_is_bf16, stride_sb, stride_sc, stride_sk, sidx, stride_sidx, sidx_is_i64,
+      cache, stride_cb, stride_ch, stride_cn, slot_map, q_out, rel_out,
+      qk_clip, rel_clip_thr, eps, has_dyn, is_full, T, stream_pointer);
+}
+
+extern "C" int inkling_decode_pre_attn_fused_f16(
+    const void* q_in, int stride_qin,
+    const void* kp_in, int stride_kp,
+    const void* vp_in, int stride_vp,
+    const void* rel_in, int stride_relin,
+    const void* dk_in, int stride_dk,
+    const void* dv_in, int stride_dv,
+    const void* k_conv, const void* v_conv,
+    const void* q_clip, const void* rel_clip, const void* tau,
+    void* st, int st_is_f16, long long stride_sb, long long stride_sc, long long stride_sk,
+    const void* sidx, int stride_sidx, int sidx_is_i64,
+    void* cache, long long stride_cb, long long stride_ch, long long stride_cn,
+    const void* slot_map,
+    void* q_out, void* rel_out,
+    float qk_clip, float rel_clip_thr, float eps,
+    int has_dyn, int is_full, int T, void* stream_pointer) {
+  return run_decode_pre_attn_fused<__half>(
+      q_in, stride_qin, kp_in, stride_kp, vp_in, stride_vp, rel_in, stride_relin,
+      dk_in, stride_dk, dv_in, stride_dv, k_conv, v_conv, q_clip, rel_clip, tau,
+      st, st_is_f16, stride_sb, stride_sc, stride_sk, sidx, stride_sidx, sidx_is_i64,
+      cache, stride_cb, stride_ch, stride_cn, slot_map, q_out, rel_out,
+      qk_clip, rel_clip_thr, eps, has_dyn, is_full, T, stream_pointer);
 }
 
 extern "C" int inkling_conv_add_2304(
@@ -863,23 +1057,18 @@ extern "C" int inkling_conv_add_2304(
                   sidx, stride_sidx, sidx_is_i64, \
                   reinterpret_cast<const float*>(res), stride_res, \
                   reinterpret_cast<float*>(out), offset)
-  if (x_is_bf16) {
-    if (st_is_bf16) {
-      if (has_res) { LAUNCH_CA(__nv_bfloat16, __nv_bfloat16, true); }
-      else { LAUNCH_CA(__nv_bfloat16, __nv_bfloat16, false); }
-    } else {
-      if (has_res) { LAUNCH_CA(__nv_bfloat16, float, true); }
-      else { LAUNCH_CA(__nv_bfloat16, float, false); }
-    }
-  } else {
-    if (st_is_bf16) {
-      if (has_res) { LAUNCH_CA(float, __nv_bfloat16, true); }
-      else { LAUNCH_CA(float, __nv_bfloat16, false); }
-    } else {
-      if (has_res) { LAUNCH_CA(float, float, true); }
-      else { LAUNCH_CA(float, float, false); }
-    }
+#define DISPATCH_ST_CA(INT) \
+  if (st_is_bf16 == 1) { \
+    if (has_res) { LAUNCH_CA(INT, __nv_bfloat16, true); } else { LAUNCH_CA(INT, __nv_bfloat16, false); } \
+  } else if (st_is_bf16 == 2) { \
+    if (has_res) { LAUNCH_CA(INT, __half, true); } else { LAUNCH_CA(INT, __half, false); } \
+  } else { \
+    if (has_res) { LAUNCH_CA(INT, float, true); } else { LAUNCH_CA(INT, float, false); } \
   }
+  if (x_is_bf16 == 1) { DISPATCH_ST_CA(__nv_bfloat16); }
+  else if (x_is_bf16 == 2) { DISPATCH_ST_CA(__half); }
+  else { DISPATCH_ST_CA(float); }
+#undef DISPATCH_ST_CA
 #undef LAUNCH_CA
 }
 
@@ -889,36 +1078,18 @@ extern "C" int inkling_attn_rms_2304(
     const void* w0, const void* w1, const void* w2,
     void* o0, void* o1, void* o2,
     float eps, int T, void* stream_pointer) {
-  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (T < 1 || (n_in != 1 && n_in != 3)) return int(cudaErrorInvalidValue);
-  if (T > 16) {
-    if (n_in == 1) {
-      attn_rms_2304_kernel<1><<<dim3(T, 1), dim3(288), 0, stream>>>(
-          reinterpret_cast<const float*>(x0), nullptr, nullptr, st0, 0, 0,
-          reinterpret_cast<const float*>(w0), nullptr, nullptr,
-          reinterpret_cast<__nv_bfloat16*>(o0), nullptr, nullptr, eps);
-      return int(cudaGetLastError());
-    }
-    attn_rms_2304_kernel<3><<<dim3(T, 3), dim3(288), 0, stream>>>(
-        reinterpret_cast<const float*>(x0), reinterpret_cast<const float*>(x1), reinterpret_cast<const float*>(x2),
-        st0, st1, st2,
-        reinterpret_cast<const float*>(w0), reinterpret_cast<const float*>(w1), reinterpret_cast<const float*>(w2),
-        reinterpret_cast<__nv_bfloat16*>(o0), reinterpret_cast<__nv_bfloat16*>(o1), reinterpret_cast<__nv_bfloat16*>(o2),
-        eps);
-    return int(cudaGetLastError());
-  }
-  if (n_in == 1) {
-    return launch_k(attn_rms_2304_kernel<1>, dim3(T, 1), dim3(288), 0, stream,
-                    reinterpret_cast<const float*>(x0), nullptr, nullptr, st0, 0, 0,
-                    reinterpret_cast<const float*>(w0), nullptr, nullptr,
-                    reinterpret_cast<__nv_bfloat16*>(o0), nullptr, nullptr, eps);
-  }
-  return launch_k(attn_rms_2304_kernel<3>, dim3(T, 3), dim3(288), 0, stream,
-                  reinterpret_cast<const float*>(x0), reinterpret_cast<const float*>(x1), reinterpret_cast<const float*>(x2),
-                  st0, st1, st2,
-                  reinterpret_cast<const float*>(w0), reinterpret_cast<const float*>(w1), reinterpret_cast<const float*>(w2),
-                  reinterpret_cast<__nv_bfloat16*>(o0), reinterpret_cast<__nv_bfloat16*>(o1), reinterpret_cast<__nv_bfloat16*>(o2),
-                  eps);
+  return run_attn_rms_2304<__nv_bfloat16>(
+      n_in, x0, x1, x2, st0, st1, st2, w0, w1, w2, o0, o1, o2, eps, T, stream_pointer);
+}
+
+extern "C" int inkling_attn_rms_2304_f16(
+    int n_in,
+    const void* x0, const void* x1, const void* x2, int st0, int st1, int st2,
+    const void* w0, const void* w1, const void* w2,
+    void* o0, void* o1, void* o2,
+    float eps, int T, void* stream_pointer) {
+  return run_attn_rms_2304<__half>(
+      n_in, x0, x1, x2, st0, st1, st2, w0, w1, w2, o0, o1, o2, eps, T, stream_pointer);
 }
 
 extern "C" int inkling_mix_2pass(
@@ -965,46 +1136,39 @@ extern "C" int inkling_verify_pre_attn_fused(
     void* q_out, void* rel_out,
     float qk_clip, float rel_clip_thr, float eps,
     int has_dyn, int is_full, int T, int num_reqs, void* stream_pointer) {
-  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (T < 1 || num_reqs < 1 || width < 3) return int(cudaErrorInvalidValue);
-  const int gx = T > num_reqs ? T : num_reqs;
-#define LAUNCH_VPA(STT, HD, FL) \
-  return launch_k(verify_pre_attn_fused_kernel<STT, HD, FL>, dim3(gx, 32), dim3(32), 0, stream, \
-                  reinterpret_cast<const __nv_bfloat16*>(q_in), stride_qin, \
-                  reinterpret_cast<const __nv_bfloat16*>(kp_in), stride_kp, \
-                  reinterpret_cast<const __nv_bfloat16*>(vp_in), stride_vp, \
-                  reinterpret_cast<const __nv_bfloat16*>(rel_in), stride_relin, \
-                  reinterpret_cast<const __nv_bfloat16*>(dk_in), stride_dk, \
-                  reinterpret_cast<const __nv_bfloat16*>(dv_in), stride_dv, \
-                  reinterpret_cast<const float*>(k_conv), reinterpret_cast<const float*>(v_conv), \
-                  reinterpret_cast<const float*>(q_clip), reinterpret_cast<const float*>(rel_clip), \
-                  reinterpret_cast<const float*>(tau), \
-                  reinterpret_cast<STT*>(st), int64_t(stride_sb), int64_t(stride_sc), int64_t(stride_sk), width, \
-                  slots, stride_slots, slots_is_i64, \
-                  reinterpret_cast<const int*>(offsets), reinterpret_cast<const int*>(seq), \
-                  reinterpret_cast<const int*>(accepted), reinterpret_cast<const uint8_t*>(verify), \
-                  reinterpret_cast<__nv_bfloat16*>(cache), int64_t(stride_cb), int64_t(stride_ch), int64_t(stride_cn), \
-                  reinterpret_cast<const int64_t*>(slot_map), \
-                  reinterpret_cast<float*>(q_out), reinterpret_cast<float*>(rel_out), \
-                  qk_clip, rel_clip_thr, eps, T, num_reqs)
-  if (st_is_bf16) {
-    if (has_dyn) {
-      if (is_full) { LAUNCH_VPA(__nv_bfloat16, true, true); }
-      else { LAUNCH_VPA(__nv_bfloat16, true, false); }
-    } else {
-      if (is_full) { LAUNCH_VPA(__nv_bfloat16, false, true); }
-      else { LAUNCH_VPA(__nv_bfloat16, false, false); }
-    }
-  } else {
-    if (has_dyn) {
-      if (is_full) { LAUNCH_VPA(float, true, true); }
-      else { LAUNCH_VPA(float, true, false); }
-    } else {
-      if (is_full) { LAUNCH_VPA(float, false, true); }
-      else { LAUNCH_VPA(float, false, false); }
-    }
-  }
-#undef LAUNCH_VPA
+  return run_verify_pre_attn_fused<__nv_bfloat16>(
+      q_in, stride_qin, kp_in, stride_kp, vp_in, stride_vp, rel_in, stride_relin,
+      dk_in, stride_dk, dv_in, stride_dv, k_conv, v_conv, q_clip, rel_clip, tau,
+      st, st_is_bf16, stride_sb, stride_sc, stride_sk, width,
+      slots, stride_slots, slots_is_i64, offsets, seq, accepted, verify,
+      cache, stride_cb, stride_ch, stride_cn, slot_map, q_out, rel_out,
+      qk_clip, rel_clip_thr, eps, has_dyn, is_full, T, num_reqs, stream_pointer);
+}
+
+extern "C" int inkling_verify_pre_attn_fused_f16(
+    const void* q_in, int stride_qin,
+    const void* kp_in, int stride_kp,
+    const void* vp_in, int stride_vp,
+    const void* rel_in, int stride_relin,
+    const void* dk_in, int stride_dk,
+    const void* dv_in, int stride_dv,
+    const void* k_conv, const void* v_conv,
+    const void* q_clip, const void* rel_clip, const void* tau,
+    void* st, int st_is_f16, long long stride_sb, long long stride_sc, long long stride_sk, int width,
+    const void* slots, int stride_slots, int slots_is_i64,
+    const void* offsets, const void* seq, const void* accepted, const void* verify,
+    void* cache, long long stride_cb, long long stride_ch, long long stride_cn,
+    const void* slot_map,
+    void* q_out, void* rel_out,
+    float qk_clip, float rel_clip_thr, float eps,
+    int has_dyn, int is_full, int T, int num_reqs, void* stream_pointer) {
+  return run_verify_pre_attn_fused<__half>(
+      q_in, stride_qin, kp_in, stride_kp, vp_in, stride_vp, rel_in, stride_relin,
+      dk_in, stride_dk, dv_in, stride_dv, k_conv, v_conv, q_clip, rel_clip, tau,
+      st, st_is_f16, stride_sb, stride_sc, stride_sk, width,
+      slots, stride_slots, slots_is_i64, offsets, seq, accepted, verify,
+      cache, stride_cb, stride_ch, stride_cn, slot_map, q_out, rel_out,
+      qk_clip, rel_clip_thr, eps, has_dyn, is_full, T, num_reqs, stream_pointer);
 }
 
 extern "C" int inkling_verify_conv_add_2304(
@@ -1028,22 +1192,17 @@ extern "C" int inkling_verify_conv_add_2304(
                   reinterpret_cast<const int*>(accepted), reinterpret_cast<const uint8_t*>(verify), \
                   reinterpret_cast<const float*>(res), stride_res, \
                   reinterpret_cast<float*>(out), offset, T, num_reqs)
-  if (x_is_bf16) {
-    if (st_is_bf16) {
-      if (has_res) { LAUNCH_VCA(__nv_bfloat16, __nv_bfloat16, true); }
-      else { LAUNCH_VCA(__nv_bfloat16, __nv_bfloat16, false); }
-    } else {
-      if (has_res) { LAUNCH_VCA(__nv_bfloat16, float, true); }
-      else { LAUNCH_VCA(__nv_bfloat16, float, false); }
-    }
-  } else {
-    if (st_is_bf16) {
-      if (has_res) { LAUNCH_VCA(float, __nv_bfloat16, true); }
-      else { LAUNCH_VCA(float, __nv_bfloat16, false); }
-    } else {
-      if (has_res) { LAUNCH_VCA(float, float, true); }
-      else { LAUNCH_VCA(float, float, false); }
-    }
+#define DISPATCH_ST_VCA(INT) \
+  if (st_is_bf16 == 1) { \
+    if (has_res) { LAUNCH_VCA(INT, __nv_bfloat16, true); } else { LAUNCH_VCA(INT, __nv_bfloat16, false); } \
+  } else if (st_is_bf16 == 2) { \
+    if (has_res) { LAUNCH_VCA(INT, __half, true); } else { LAUNCH_VCA(INT, __half, false); } \
+  } else { \
+    if (has_res) { LAUNCH_VCA(INT, float, true); } else { LAUNCH_VCA(INT, float, false); } \
   }
+  if (x_is_bf16 == 1) { DISPATCH_ST_VCA(__nv_bfloat16); }
+  else if (x_is_bf16 == 2) { DISPATCH_ST_VCA(__half); }
+  else { DISPATCH_ST_VCA(float); }
+#undef DISPATCH_ST_VCA
 #undef LAUNCH_VCA
 }

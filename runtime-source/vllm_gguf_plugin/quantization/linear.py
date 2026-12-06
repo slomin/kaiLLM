@@ -39,6 +39,20 @@ logger = init_logger("vllm.gguf.linear")
 
 from ..inkling.ggml_types import NEW_TYPES as _NEW_TYPES  # noqa: E402  (MXFP4 / NVFP4 / Q1_0 / Q2_0: dequant path)
 
+_SCALAR_QTYPE_TO_DTYPE = {
+    int(WeightType.F32): torch.float32,
+    int(WeightType.F16): torch.float16,
+    int(WeightType.BF16): torch.bfloat16,
+}
+
+
+def _view_scalar_qweight(data: torch.Tensor, qweight_type: int) -> torch.Tensor:
+    """Reinterpret byte-packed unquantized shard rows back to their scalar dtype."""
+    target = _SCALAR_QTYPE_TO_DTYPE.get(int(qweight_type))
+    if target is not None and data.dtype == torch.uint8:
+        return data.contiguous().view(target)
+    return data
+
 
 def _fused_mul_mat_gguf(
     x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
@@ -50,26 +64,82 @@ def _fused_mul_mat_gguf(
     if x.shape[0] == 0:
         return torch.empty(x.shape[0], qweight.shape[0], dtype=x.dtype, device=x.device)
     if qweight_type in UNQUANTIZED_TYPES:
-        if (x.is_cuda and x.dtype == torch.bfloat16 and qweight.dtype == torch.bfloat16
+        qweight = _view_scalar_qweight(qweight, qweight_type)
+        if qweight.dtype != x.dtype:
+            qweight = qweight.to(x.dtype)
+        if (x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and qweight.dtype == x.dtype
                 and x.ndim == 2 and 1 <= x.shape[0] <= 16 and x.shape[1] == 2304
                 and qweight.shape[0] <= 64):
             from ..inkling import blackwell
-            if blackwell.enabled(x):                     # Inkling's skinny BF16 projections on Blackwell
+            if blackwell.enabled(x):                     # Inkling's skinny BF16/FP16 projections
                 from ..inkling.glue_cuda import skinny_bf16_gemv
                 return skinny_bf16_gemv(x, qweight)
+        # On non-TC Turing (GTX 16xx TU116), cuBLAS FP16 GEMM stalls at 0.49 TF while FP32 SGEMM hits 2.33 TF (4.8x).
+        if x.is_cuda and x.dtype == torch.float16 and x.shape[0] >= 16:
+            from ..inkling import blackwell
+            if not blackwell.has_tensor_cores(x.device):
+                n = qweight.shape[0]
+                xf = x.float()
+                if n >= 16384:
+                    y = torch.empty((x.shape[0], n), dtype=torch.float16, device=x.device)
+                    chunk = 8192
+                    for row0 in range(0, n, chunk):
+                        row1 = min(row0 + chunk, n)
+                        y[:, row0:row1] = torch.mm(xf, qweight[row0:row1].float().T).to(torch.float16)
+                    return y
+                return torch.mm(xf, qweight.float().T).to(torch.float16)
         return x @ qweight.T
     if x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
         y = ops.ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
-    elif qweight_type in MMQ_QUANT_TYPES:
-        y = ops.ggml_mul_mat_a8(qweight, x, qweight_type, qweight.shape[0])
-    elif qweight_type in DEQUANT_TYPES or qweight_type in _NEW_TYPES:
-        block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
-        shape = (qweight.shape[0], qweight.shape[1] // type_size * block_size)
-        weight = ops.ggml_dequantize(qweight, qweight_type, *shape, x.dtype)
-        y = x @ weight.T
     else:
-        qweight_type = WeightType(qweight_type)
-        raise NotImplementedError(f"Unsupported GGUF quantization type: {qweight_type}")
+        skip_mmq_turing = False
+        if x.is_cuda and x.dtype == torch.float16 and qweight_type in MMQ_QUANT_TYPES:
+            from ..inkling import blackwell
+            if blackwell.is_turing(x.device):
+                # On Turing sm_75, dequant + cuBLAS HMMA (1.2-1.6ms @ 19.4 TF on RTX 2060) beats mmq (17-19.6ms)
+                # by 11-15x; on non-TC TU116, dequant(fp32) + SGEMM beats mmq at M>=32 while staying exact!
+                skip_mmq_turing = x.shape[0] >= (16 if blackwell.has_tensor_cores(x.device) else 32)
+        if qweight_type in MMQ_QUANT_TYPES and not skip_mmq_turing:
+            y = ops.ggml_mul_mat_a8(qweight, x, qweight_type, qweight.shape[0])
+        elif qweight_type in DEQUANT_TYPES or qweight_type in _NEW_TYPES:
+            block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
+            k = qweight.shape[1] // type_size * block_size
+            n = qweight.shape[0]
+            use_f32_sgemm = False
+            if x.is_cuda and x.dtype == torch.float16 and x.shape[0] >= 16:
+                from ..inkling import blackwell
+                use_f32_sgemm = not blackwell.has_tensor_cores(x.device)
+            if use_f32_sgemm:
+                # Dequantize directly to FP32 + cuBLAS SGEMM (2.33 TF vs 0.49 TF FP16 on TU116 -> 4.8x faster!).
+                xf = x.float()
+                if n >= 16384:
+                    y = torch.empty((x.shape[0], n), dtype=torch.float16, device=x.device)
+                    chunk = 8192
+                    for row0 in range(0, n, chunk):
+                        row1 = min(row0 + chunk, n)
+                        w_chunk = ops.ggml_dequantize(
+                            qweight[row0:row1].contiguous(), qweight_type, row1 - row0, k, torch.float32
+                        )
+                        y[:, row0:row1] = torch.mm(xf, w_chunk.T).to(torch.float16)
+                else:
+                    weight = ops.ggml_dequantize(qweight, qweight_type, n, k, torch.float32)
+                    y = torch.mm(xf, weight.T).to(torch.float16)
+            elif n >= 32768 and x.is_cuda:
+                # Chunk large vocab/lm_head matrices so transient FP16/BF16 dequant stays ~36 MiB on 6 GB GPUs.
+                y = torch.empty((x.shape[0], n), dtype=x.dtype, device=x.device)
+                chunk = 8192
+                for row0 in range(0, n, chunk):
+                    row1 = min(row0 + chunk, n)
+                    w_chunk = ops.ggml_dequantize(
+                        qweight[row0:row1].contiguous(), qweight_type, row1 - row0, k, x.dtype
+                    )
+                    torch.mm(x, w_chunk.T, out=y[:, row0:row1])
+            else:
+                weight = ops.ggml_dequantize(qweight, qweight_type, n, k, x.dtype)
+                y = x @ weight.T
+        else:
+            qweight_type = WeightType(qweight_type)
+            raise NotImplementedError(f"Unsupported GGUF quantization type: {qweight_type}")
     return y
 
 
@@ -198,7 +268,7 @@ class GGUFLinearMethod(LinearMethodBase):
                 for idx in layer.qweight.shard_id
             ] or [qweight_type]
             for shard_type in shard_types:
-                if shard_type not in (UNQUANTIZED_TYPES | DEQUANT_TYPES):
+                if shard_type not in (UNQUANTIZED_TYPES | DEQUANT_TYPES | _NEW_TYPES):
                     name = WeightType(shard_type).name
                     raise ValueError(
                         f"GGUF type {name} requires the Humming CUDA backend "
@@ -214,8 +284,8 @@ class GGUFLinearMethod(LinearMethodBase):
             parts = []
             for idx in weight.shard_id:
                 start, end, width = weight.shard_offset_map[idx]
-                data = weight[start:end, :width].contiguous()
                 wtype = layer.qweight_type.shard_weight_type.get(idx, fallback)
+                data = _view_scalar_qweight(weight[start:end, :width].contiguous(), wtype)
                 parts.append(
                     PackedGGUFLinear(
                         data,
@@ -230,7 +300,7 @@ class GGUFLinearMethod(LinearMethodBase):
         else:
             parts = [
                 PackedGGUFLinear(
-                    weight,
+                    _view_scalar_qweight(weight, fallback),
                     fallback,
                     self.params_dtype,
                     role=self.operator_role,
@@ -255,7 +325,18 @@ class GGUFLinearMethod(LinearMethodBase):
             prepare_gguf_humming,
         )
 
-        if not humming_available() or not current_platform.has_device_capability(75):
+        import os
+        from ..inkling import blackwell
+
+        # On Turing sm_75 (RTX 2060 / GTX 1660), Humming WNA16 adds +665 MiB VRAM bloat & +110s boot time
+        # and hits NVRTC builtin failures; compact _C_gguf mmvq (0.05ms decode) + dequant+HMMA (1.2ms prefill)
+        # is both faster and saves +4 full-VRAM MoE layers on 6 GB cards.
+        if (
+            not humming_available()
+            or not current_platform.has_device_capability(75)
+            or not blackwell.has_tensor_cores(layer.qweight.device)
+            or (blackwell.is_turing(layer.qweight.device) and os.environ.get("KAILLM_TURING_HUMMING", "0") != "1")
+        ):
             return
 
         qweight = layer.qweight
@@ -279,10 +360,23 @@ class GGUFLinearMethod(LinearMethodBase):
                     parts[-1] = (torch.cat((parts[-1][0], part)), wtype)
                 else:
                     parts.append((part, wtype))
-        layer.gguf_humming = torch.nn.ModuleList(
-            prepare_gguf_humming(data, wtype, self.params_dtype, prefix=getattr(layer, "prefix", ""))
-            for data, wtype in parts
-        )
+        try:
+            humming_parts = [
+                prepare_gguf_humming(
+                    data, wtype, self.params_dtype, prefix=getattr(layer, "prefix", "")
+                )
+                for data, wtype in parts
+            ]
+        except ValueError as err:
+            if self.params_dtype == torch.float16:
+                logger.warning_once(
+                    "Falling back to GGML CUDA kernels for layer %s (%s).",
+                    getattr(layer, "prefix", type(layer).__name__),
+                    err,
+                )
+                return
+            raise
+        layer.gguf_humming = torch.nn.ModuleList(humming_parts)
         logger.info_once(
             "GGUF linear weights use Humming WNA16 kernels with FP32 accumulation."
         )
@@ -305,13 +399,20 @@ class GGUFLinearMethod(LinearMethodBase):
         shard_id_map = qweight.shard_id_map
         shard_id = qweight.shard_id
         if len(data_container := qweight.data_container) > 1:
-            dtype = {data.dtype for data in data_container}
-            assert len(dtype) == 1, ValueError(
-                f"Data container has mixed dtypes: {dtype}"
-            )
-            dtype = next(iter(dtype))
-            padded_side = max(x.size(1) for x in data_container)
-            concat_side = sum(x.size(0) for x in data_container)
+            dtypes = {data.dtype for data in data_container}
+            if len(dtypes) == 1:
+                dtype = next(iter(dtypes))
+                packed_items = data_container
+            else:
+                # Mixed quantized (uint8) + scalar (BF16/F16/F32) shards: pack raw row bytes
+                # into uint8 so each shard retains its exact payload via shard_offset_map.
+                dtype = torch.uint8
+                packed_items = [
+                    item if item.dtype == torch.uint8 else item.contiguous().view(torch.uint8)
+                    for item in data_container
+                ]
+            padded_side = max(x.size(1) for x in packed_items)
+            concat_side = sum(x.size(0) for x in packed_items)
             padded_data = torch.zeros(
                 (concat_side, padded_side), dtype=dtype, device=qweight.device
             )
@@ -321,9 +422,9 @@ class GGUFLinearMethod(LinearMethodBase):
             for idx in ordered_shard_ids:
                 id_in_container = shard_id_map[idx]
                 start = current_offset
-                end = start + data_container[id_in_container].size(0)
-                size = data_container[id_in_container].size(1)
-                padded_data[start:end, :size] = data_container[id_in_container]
+                end = start + packed_items[id_in_container].size(0)
+                size = packed_items[id_in_container].size(1)
+                padded_data[start:end, :size] = packed_items[id_in_container]
                 shard_offset_map[idx] = (start, end, size)
                 current_offset = end
             padded_param = GGUFWeightParameter(

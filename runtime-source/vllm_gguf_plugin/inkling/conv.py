@@ -177,7 +177,7 @@ def conv_step_batched(state: InklingConvState, x: torch.Tensor, weight: torch.Te
     plan = batch_plan(md, T, n_conv, x.device)
     st = state.states()
     if (blackwell.enabled(x) and st.shape[-1] <= H1 and n_conv == 4 and st.is_cuda
-            and st.dtype in (torch.bfloat16, torch.float32)
+            and st.dtype in (torch.bfloat16, torch.float16, torch.float32)
             and os.getenv("KAILLM_INKLING_CUDA_CONV_PREFILL", "1") != "0"):
         from .conv_prefill_cuda import conv_prefill_cuda
         return conv_prefill_cuda(st, x, weight, offset, plan, T, dynamic, n_heads, out_dtype)

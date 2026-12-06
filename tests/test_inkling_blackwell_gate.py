@@ -15,9 +15,11 @@ def cuda(index=0):
 class BlackwellGate(unittest.TestCase):
     def setUp(self):
         blackwell._capability.cache_clear()
+        blackwell._device_name.cache_clear()
 
     def tearDown(self):
         blackwell._capability.cache_clear()
+        blackwell._device_name.cache_clear()
 
     def check(self, capability, env=None):
         blackwell._capability.cache_clear()
@@ -25,16 +27,38 @@ class BlackwellGate(unittest.TestCase):
                 patch.dict("os.environ", env or {}, clear=True):
             return blackwell.enabled(cuda())
 
-    def test_auto_is_compute_capability_8_6_12_0_and_12_1(self):
+    def test_auto_is_compute_capability_7_5_8_6_12_0_and_12_1(self):
+        self.assertTrue(self.check((7, 5)))
         self.assertTrue(self.check((8, 6)))
         self.assertTrue(self.check((12, 0)))
         self.assertTrue(self.check((12, 1)))
-        for capability in ((8, 9), (9, 0), (10, 0)):
+        for capability in ((7, 0), (8, 9), (9, 0), (10, 0)):
             with self.subTest(capability=capability):
                 self.assertFalse(self.check(capability))
+        self.assertTrue(self.check((7, 5), {blackwell.ENV: "auto"}))
         self.assertTrue(self.check((8, 6), {blackwell.ENV: "auto"}))
         self.assertTrue(self.check((12, 0), {blackwell.ENV: "auto"}))
         self.assertTrue(self.check((12, 1), {blackwell.ENV: "auto"}))
+
+    def test_turing_and_tensor_core_detection(self):
+        cases = (
+            ((7, 5), "NVIDIA GeForce RTX 2060", True, True),
+            ((7, 5), "Tesla T4", True, True),
+            ((7, 5), "Quadro RTX 4000", True, True),
+            ((7, 5), "NVIDIA GeForce GTX 1660 SUPER", True, False),
+            ((7, 5), "NVIDIA GeForce GTX 1650 Ti", True, False),
+            ((7, 5), "NVIDIA T1000", True, False),
+            ((8, 6), "NVIDIA GeForce RTX 3090", False, True),
+        )
+        for cap, name, exp_turing, exp_tc in cases:
+            with self.subTest(cap=cap, name=name):
+                blackwell._capability.cache_clear()
+                blackwell._device_name.cache_clear()
+                with patch.object(torch.cuda, "get_device_capability", return_value=cap), \
+                        patch.object(torch.cuda, "get_device_name", return_value=name), \
+                        patch.dict("os.environ", {}, clear=True):
+                    self.assertEqual(blackwell.is_turing(cuda()), exp_turing)
+                    self.assertEqual(blackwell.has_tensor_cores(cuda()), exp_tc)
 
     def test_trust_me_bro_levels(self):
         for raw, expected in (("", 0), ("0", 0), ("1", 1), ("2", 2), ("3", 3), ("9", 3), ("true", 1)):

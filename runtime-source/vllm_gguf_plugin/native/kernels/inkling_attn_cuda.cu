@@ -8,10 +8,12 @@
 //   - Native CUDA Quest page scorer + CUDA Quest sparse decode & verify (exact BF16 KV cache only)
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 namespace {
 
@@ -72,9 +74,28 @@ __device__ __forceinline__ void load4_bf16(const __nv_bfloat16* p, float (&v)[4]
   v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
 }
 
+__device__ __forceinline__ void load4_f16(const __half* p, float (&v)[4]) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(p);
+  const __half2* h = reinterpret_cast<const __half2*>(&raw);
+  const float2 f0 = __half22float2(h[0]);
+  const float2 f1 = __half22float2(h[1]);
+  v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+}
+
 __device__ __forceinline__ void load4_f32(const float* p, float (&v)[4]) {
   const float4 a = *reinterpret_cast<const float4*>(p);
   v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+}
+
+template <typename T>
+__device__ __forceinline__ void load4_t(const T* p, float (&v)[4]) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    load4_bf16(p, v);
+  } else if constexpr (std::is_same_v<T, __half>) {
+    load4_f16(p, v);
+  } else {
+    load4_f32(p, v);
+  }
 }
 
 __device__ __forceinline__ void load8_bf16(const __nv_bfloat16* p, float (&v)[8]) {
@@ -83,6 +104,17 @@ __device__ __forceinline__ void load8_bf16(const __nv_bfloat16* p, float (&v)[8]
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const float2 f = __bfloat1622float2(h[i]);
+    v[2 * i] = f.x;
+    v[2 * i + 1] = f.y;
+  }
+}
+
+__device__ __forceinline__ void load8_f16(const __half* p, float (&v)[8]) {
+  const uint4 raw = *reinterpret_cast<const uint4*>(p);
+  const __half2* h = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f = __half22float2(h[i]);
     v[2 * i] = f.x;
     v[2 * i + 1] = f.y;
   }
@@ -102,6 +134,20 @@ __device__ __forceinline__ void load8_bf16_cs(const __nv_bfloat16* p, float (&v)
   }
 }
 
+__device__ __forceinline__ void load8_f16_cs(const __half* p, float (&v)[8]) {
+  uint4 raw;
+  asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w)
+               : "l"(p));
+  const __half2* h = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f = __half22float2(h[i]);
+    v[2 * i] = f.x;
+    v[2 * i + 1] = f.y;
+  }
+}
+
 __device__ __forceinline__ uint4 load_u4_cs(const void* p) {
   uint4 raw;
   asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -115,6 +161,37 @@ __device__ __forceinline__ void load8_f32(const float* p, float (&v)[8]) {
   const float4 b = reinterpret_cast<const float4*>(p)[1];
   v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
   v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+}
+
+template <typename T>
+__device__ __forceinline__ void load8_t(const T* p, float (&v)[8]) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    load8_bf16(p, v);
+  } else if constexpr (std::is_same_v<T, __half>) {
+    load8_f16(p, v);
+  } else {
+    load8_f32(p, v);
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void load8_cs_t(const T* p, float (&v)[8]) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    load8_bf16_cs(p, v);
+  } else {
+    load8_f16_cs(p, v);
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ float scalar_to_f32(T x) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    return __bfloat162float(x);
+  } else if constexpr (std::is_same_v<T, __half>) {
+    return __half2float(x);
+  } else {
+    return x;
+  }
 }
 
 __device__ __forceinline__ float halfwarp_sum16(float v, unsigned mask) {
@@ -138,11 +215,11 @@ __device__ __forceinline__ float warp_sum32(float v) {
 // 1. Inkling G=3, D=128, n_rel=16 FlashDecoding Kernel (Exact V=1)
 //    Grid: (requests, Hkv=8, S), Block: 128 threads = 8 half-warps (16 lanes/token)
 // ============================================================================
-template <typename QT, typename SinkT, int S, int PAGE>
+template <typename QT, typename SinkT, typename CacheT, int S, int PAGE>
 __global__ void __launch_bounds__(128)
 inkling_flash_decode_g3_kernel(
     const QT* __restrict__ Q,
-    const __nv_bfloat16* __restrict__ CACHE,
+    const CacheT* __restrict__ CACHE,
     const int* __restrict__ BT,
     const int* __restrict__ SEQ,
     const int* __restrict__ QSL,
@@ -225,11 +302,7 @@ inkling_flash_decode_g3_kernel(
   for (int g = 0; g < 3; ++g) {
     const int head = kvh * 3 + g;
     const QT* qp = Q + int64_t(q_start) * stride_qt + int64_t(head) * stride_qh + d0;
-    if constexpr (std::is_same_v<QT, __nv_bfloat16>) {
-      load8_bf16(qp, qv[g]);
-    } else {
-      load8_f32(qp, qv[g]);
-    }
+    load8_t(qp, qv[g]);
 #pragma unroll
     for (int i = 0; i < 8; ++i) qv[g][i] *= scale2;
     rel2[g] = REL[int64_t(q_start) * stride_rel_t + int64_t(head) * stride_rel_h + sub] * LOG2E;
@@ -255,11 +328,11 @@ inkling_flash_decode_g3_kernel(
     if (kpos < far_end) {
       const int blk = __ldg(bt_row + (kpos >> 4));
       const int off = kpos & 15;
-      const __nv_bfloat16* kv_p = CACHE + int64_t(blk) * stride_cb + int64_t(kvh) * stride_ch
-                                + int64_t(off) * stride_cn;
+      const CacheT* kv_p = CACHE + int64_t(blk) * stride_cb + int64_t(kvh) * stride_ch
+                         + int64_t(off) * stride_cn;
       float kv[8], vv[8];
-      load8_bf16_cs(kv_p + d0, kv);
-      load8_bf16_cs(kv_p + 128 + d0, vv);
+      load8_cs_t(kv_p + d0, kv);
+      load8_cs_t(kv_p + 128 + d0, vv);
 #pragma unroll
       for (int g = 0; g < 3; ++g) {
         float dot = 0.0f;
@@ -283,13 +356,13 @@ inkling_flash_decode_g3_kernel(
     if (kpos < s_end) {
       const int blk = __ldg(bt_row + (kpos >> 4));
       const int off = kpos & 15;
-      const __nv_bfloat16* kv_p = CACHE + int64_t(blk) * stride_cb + int64_t(kvh) * stride_ch
-                                + int64_t(off) * stride_cn;
+      const CacheT* kv_p = CACHE + int64_t(blk) * stride_cb + int64_t(kvh) * stride_ch
+                         + int64_t(off) * stride_cn;
       const int d = ctx - kpos;
       const float bv = (d >= 0 && d < E) ? __ldg(BIAS + int64_t(d) * 16 + sub) : 0.0f;
       float kv[8], vv[8];
-      load8_bf16(kv_p + d0, kv);
-      load8_bf16(kv_p + 128 + d0, vv);
+      load8_t(kv_p + d0, kv);
+      load8_t(kv_p + 128 + d0, vv);
 #pragma unroll
       for (int g = 0; g < 3; ++g) {
         float dot = rel2[g] * bv;
@@ -339,12 +412,7 @@ inkling_flash_decode_g3_kernel(
 
     const int head = kvh * 3 + g;
     if constexpr (S == 1) {
-      float sk;
-      if constexpr (std::is_same_v<SinkT, __nv_bfloat16>) {
-        sk = __bfloat162float(SINK[int64_t(q_start) * stride_sink_t + head]) * LOG2E;
-      } else {
-        sk = SINK[int64_t(q_start) * stride_sink_t + head] * LOG2E;
-      }
+      const float sk = scalar_to_f32(SINK[int64_t(q_start) * stride_sink_t + head]) * LOG2E;
       const float big = fmaxf(M, sk);
       const float w_o = (L > 0.0f) ? exp2f(M - big) : 0.0f;
       const float w_s = exp2f(sk - big);
@@ -366,11 +434,11 @@ inkling_flash_decode_g3_kernel(
 // 2. Quest Sparse G=3 FlashDecoding Kernel (V=1 over selected pages)
 //    Grid: (requests, Hkv=8, S), Block: 128 threads = 8 half-warps
 // ============================================================================
-template <typename QT, typename SinkT, int S>
+template <typename QT, typename SinkT, typename CacheT, int S>
 __global__ void __launch_bounds__(128)
 inkling_flash_quest_decode_g3_kernel(
     const QT* __restrict__ Q,
-    const __nv_bfloat16* __restrict__ CACHE,
+    const CacheT* __restrict__ CACHE,
     const int* __restrict__ BT,
     const int* __restrict__ SEL_PAGES,
     const int* __restrict__ SEQ,
@@ -449,11 +517,7 @@ inkling_flash_quest_decode_g3_kernel(
   for (int g = 0; g < 3; ++g) {
     const int head = kvh * 3 + g;
     const QT* qp = Q + int64_t(q_start) * stride_qt + int64_t(head) * stride_qh + d0;
-    if constexpr (std::is_same_v<QT, __nv_bfloat16>) {
-      load8_bf16(qp, qv[g]);
-    } else {
-      load8_f32(qp, qv[g]);
-    }
+    load8_t(qp, qv[g]);
 #pragma unroll
     for (int i = 0; i < 8; ++i) qv[g][i] *= scale2;
     rel2[g] = REL[int64_t(q_start) * stride_rel_t + int64_t(head) * stride_rel_h + sub] * LOG2E;
@@ -476,7 +540,7 @@ inkling_flash_quest_decode_g3_kernel(
     const int page = __ldg(sel_row + pi);
     if (page < 0 || page >= num_pages) continue;
     const int blk = __ldg(bt_row + page);
-    const __nv_bfloat16* page_base = CACHE + int64_t(blk) * stride_cb + int64_t(kvh) * stride_ch;
+    const CacheT* page_base = CACHE + int64_t(blk) * stride_cb + int64_t(kvh) * stride_ch;
     const int p_k0 = page << 4;
     const bool far_page = (p_k0 + 15) <= (ctx - E);
 #pragma unroll
@@ -484,11 +548,11 @@ inkling_flash_quest_decode_g3_kernel(
       const int off = hp * 8 + hw;
       const int kpos = p_k0 + off;
       if (kpos < seq_len) {
-        const __nv_bfloat16* kv_p = page_base + int64_t(off) * stride_cn;
+        const CacheT* kv_p = page_base + int64_t(off) * stride_cn;
         float kv[8], vv[8];
         if (far_page) {
-          load8_bf16_cs(kv_p + d0, kv);
-          load8_bf16_cs(kv_p + 128 + d0, vv);
+          load8_cs_t(kv_p + d0, kv);
+          load8_cs_t(kv_p + 128 + d0, vv);
 #pragma unroll
           for (int g = 0; g < 3; ++g) {
             float dot = 0.0f;
@@ -506,8 +570,8 @@ inkling_flash_quest_decode_g3_kernel(
         } else {
           const int d = ctx - kpos;
           const float bv = (d >= 0 && d < E) ? __ldg(BIAS + int64_t(d) * 16 + sub) : 0.0f;
-          load8_bf16(kv_p + d0, kv);
-          load8_bf16(kv_p + 128 + d0, vv);
+          load8_t(kv_p + d0, kv);
+          load8_t(kv_p + 128 + d0, vv);
 #pragma unroll
           for (int g = 0; g < 3; ++g) {
             float dot = rel2[g] * bv;
@@ -559,12 +623,7 @@ inkling_flash_quest_decode_g3_kernel(
 
     const int head = kvh * 3 + g;
     if constexpr (S == 1) {
-      float sk;
-      if constexpr (std::is_same_v<SinkT, __nv_bfloat16>) {
-        sk = __bfloat162float(SINK[int64_t(q_start) * stride_sink_t + head]) * LOG2E;
-      } else {
-        sk = SINK[int64_t(q_start) * stride_sink_t + head] * LOG2E;
-      }
+      const float sk = scalar_to_f32(SINK[int64_t(q_start) * stride_sink_t + head]) * LOG2E;
       const float big = fmaxf(M, sk);
       const float w_o = (L > 0.0f) ? exp2f(M - big) : 0.0f;
       const float w_s = exp2f(sk - big);
@@ -587,11 +646,11 @@ inkling_flash_quest_decode_g3_kernel(
 //    Grid: (requests, Hkv=8, S), Block: MAX_V * 32 threads (1 warp per verify query!)
 //    Loads each 16-token BF16 KV page (8 KB) ONCE into SMEM -> 18x-24x DRAM reuse!
 // ============================================================================
-template <typename QT, typename SinkT, int S, int MAX_V, bool IS_QUEST>
+template <typename QT, typename SinkT, typename CacheT, int S, int MAX_V, bool IS_QUEST>
 __global__ void __launch_bounds__(MAX_V * 32)
 inkling_flash_verify_g3_kernel(
     const QT* __restrict__ Q,
-    const __nv_bfloat16* __restrict__ CACHE,
+    const CacheT* __restrict__ CACHE,
     const int* __restrict__ BT,
     const int* __restrict__ SEL_PAGES,
     const int* __restrict__ SEQ,
@@ -608,7 +667,7 @@ inkling_flash_verify_g3_kernel(
     int stride_rel_t, int stride_rel_h,
     int stride_sink_t, int stride_ot, int stride_oh,
     float scale, int window, int E, int budget) {
-  __shared__ __nv_bfloat16 sm_kv[16][256];  // 8 KB
+  __shared__ CacheT sm_kv[16][256];  // 8 KB
 
   const int req = blockIdx.x;
   const int kvh = blockIdx.y;
@@ -683,11 +742,7 @@ inkling_flash_verify_g3_kernel(
     for (int g = 0; g < 3; ++g) {
       const int head = kvh * 3 + g;
       const QT* qp = Q + int64_t(q_idx) * stride_qt + int64_t(head) * stride_qh + d0;
-      if constexpr (std::is_same_v<QT, __nv_bfloat16>) {
-        load4_bf16(qp, qv[g]);
-      } else {
-        load4_f32(qp, qv[g]);
-      }
+      load4_t(qp, qv[g]);
 #pragma unroll
       for (int i = 0; i < 4; ++i) qv[g][i] *= scale2;
       if (lane < 16) {
@@ -722,13 +777,13 @@ inkling_flash_verify_g3_kernel(
     const bool all_valid = (p_k15 <= ctx) && (window <= 0 || p_k0 >= (ctx + q_len - window));
     const bool no_bias = (p_k15 <= (ctx - E));
 
-    // Cooperatively load the 16-token BF16 page (512 uint4 = 8 KB) into SMEM
-    const __nv_bfloat16* page_base = CACHE + int64_t(blk) * stride_cb + int64_t(kvh) * stride_ch;
+    // Cooperatively load the 16-token 16-bit page (512 uint4 = 8 KB) into SMEM
+    const CacheT* page_base = CACHE + int64_t(blk) * stride_cb + int64_t(kvh) * stride_ch;
 #pragma unroll
     for (int idx = tid; idx < 512; idx += NTHREADS) {
       const int tok = idx >> 5;   // 0..15
-      const int vec = idx & 31;   // 0..31 (8 BF16 elements per uint4)
-      const __nv_bfloat16* src = page_base + int64_t(tok) * stride_cn + vec * 8;
+      const int vec = idx & 31;   // 0..31 (8 16-bit elements per uint4)
+      const CacheT* src = page_base + int64_t(tok) * stride_cn + vec * 8;
       uint4 val = no_bias ? load_u4_cs(src) : *reinterpret_cast<const uint4*>(src);
       *reinterpret_cast<uint4*>(&sm_kv[tok][vec * 8]) = val;
     }
@@ -740,8 +795,8 @@ inkling_flash_verify_g3_kernel(
 #pragma unroll 4
         for (int t = 0; t < 16; ++t) {
           float kv[4], vv[4];
-          load4_bf16(&sm_kv[t][d0], kv);
-          load4_bf16(&sm_kv[t][128 + d0], vv);
+          load4_t(&sm_kv[t][d0], kv);
+          load4_t(&sm_kv[t][128 + d0], vv);
 #pragma unroll
           for (int g = 0; g < 3; ++g) {
             float dot = qv[g][0] * kv[0];
@@ -766,8 +821,8 @@ inkling_flash_verify_g3_kernel(
           const int d = qpos - kpos;
           const float bv = (lane < 16 && d >= 0 && d < E) ? __ldg(BIAS + int64_t(d) * 16 + lane) : 0.0f;
           float kv[4], vv[4];
-          load4_bf16(&sm_kv[t][d0], kv);
-          load4_bf16(&sm_kv[t][128 + d0], vv);
+          load4_t(&sm_kv[t][d0], kv);
+          load4_t(&sm_kv[t][128 + d0], vv);
 #pragma unroll
           for (int g = 0; g < 3; ++g) {
             float dot = rel2[g] * bv;
@@ -797,12 +852,7 @@ inkling_flash_verify_g3_kernel(
     for (int g = 0; g < 3; ++g) {
       const int head = kvh * 3 + g;
       if constexpr (S == 1) {
-        float sk;
-        if constexpr (std::is_same_v<SinkT, __nv_bfloat16>) {
-          sk = __bfloat162float(SINK[int64_t(q_idx) * stride_sink_t + head]) * LOG2E;
-        } else {
-          sk = SINK[int64_t(q_idx) * stride_sink_t + head] * LOG2E;
-        }
+        const float sk = scalar_to_f32(SINK[int64_t(q_idx) * stride_sink_t + head]) * LOG2E;
         const float big = fmaxf(m_i[g], sk);
         const float w_o = (l_i[g] > 0.0f) ? exp2f(m_i[g] - big) : 0.0f;
         const float w_s = exp2f(sk - big);
@@ -868,12 +918,7 @@ inkling_flash_decode_reduce_kernel(
   }
   __syncthreads();
 
-  float sk;
-  if constexpr (std::is_same_v<SinkT, __nv_bfloat16>) {
-    sk = __bfloat162float(SINK[int64_t(q_start) * stride_sink_t + head]) * LOG2E;
-  } else {
-    sk = SINK[int64_t(q_start) * stride_sink_t + head] * LOG2E;
-  }
+  const float sk = scalar_to_f32(SINK[int64_t(q_start) * stride_sink_t + head]) * LOG2E;
 
   float big = sk;
 #pragma unroll
@@ -934,12 +979,7 @@ inkling_flash_verify_reduce_kernel(
   }
   __syncthreads();
 
-  float sk;
-  if constexpr (std::is_same_v<SinkT, __nv_bfloat16>) {
-    sk = __bfloat162float(SINK[int64_t(q_idx) * stride_sink_t + head]) * LOG2E;
-  } else {
-    sk = SINK[int64_t(q_idx) * stride_sink_t + head] * LOG2E;
-  }
+  const float sk = scalar_to_f32(SINK[int64_t(q_idx) * stride_sink_t + head]) * LOG2E;
 
   float big = sk;
 #pragma unroll
@@ -969,12 +1009,12 @@ inkling_flash_verify_reduce_kernel(
 //    Grid: (requests, Hkv=8, blocks_p), Block: 128 threads = 8 half-warps (16 lanes/page)
 //    Computes exact Quest upper-bound: max_{v,g} sum_d max(q*kmin, q*kmax)
 // ============================================================================
-template <typename QT, int MAX_V>
+template <typename QT, typename CacheT, int MAX_V>
 __global__ void __launch_bounds__(128)
 inkling_quest_score_g3_kernel(
     const QT* __restrict__ Q,
-    const __nv_bfloat16* __restrict__ KMIN,
-    const __nv_bfloat16* __restrict__ KMAX,
+    const CacheT* __restrict__ KMIN,
+    const CacheT* __restrict__ KMAX,
     const int* __restrict__ BT,
     const int* __restrict__ SEQ,
     const int* __restrict__ QSL,
@@ -1010,11 +1050,7 @@ inkling_quest_score_g3_kernel(
       const int head = kvh * 3 + g;
       const QT* qp = Q + int64_t(q_start + v) * stride_qt + int64_t(head) * stride_qh + s8 * 8;
       float tmp[8];
-      if constexpr (std::is_same_v<QT, __nv_bfloat16>) {
-        load8_bf16(qp, tmp);
-      } else {
-        load8_f32(qp, tmp);
-      }
+      load8_t(qp, tmp);
       float4* dst = reinterpret_cast<float4*>(&sm_q[v][g][s8 * 8]);
       dst[0] = make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
       dst[1] = make_float4(tmp[4], tmp[5], tmp[6], tmp[7]);
@@ -1038,8 +1074,8 @@ inkling_quest_score_g3_kernel(
         const int blk = __ldg(bt_row + p);
         const int64_t koff = int64_t(blk) * stride_kb + int64_t(kvh) * stride_kh + d0;
         float kmn[8], kmx[8];
-        load8_bf16_cs(KMIN + koff, kmn);
-        load8_bf16_cs(KMAX + koff, kmx);
+        load8_cs_t(KMIN + koff, kmn);
+        load8_cs_t(KMAX + koff, kmx);
         float best = -1.0e30f;
         for (int v = 0; v < q_len; ++v) {
 #pragma unroll
@@ -1062,13 +1098,12 @@ inkling_quest_score_g3_kernel(
   pdl_trigger();
 }
 
-}  // namespace
-
-extern "C" int inkling_flash_decode_g3(
-    const void* Q, int q_is_bf16,
+template <typename CacheT>
+int run_flash_decode_g3(
+    const void* Q, int q_is_16,
     const void* CACHE,
     const void* BT, const void* SEQ, const void* QSL,
-    const void* REL, const void* SINK, int sink_is_bf16, const void* BIAS,
+    const void* REL, const void* SINK, int sink_is_16, const void* BIAS,
     void* ML, void* ACC, void* OUT,
     int requests, int page_size, int splits,
     int stride_qt, int stride_qh,
@@ -1079,7 +1114,7 @@ extern "C" int inkling_flash_decode_g3(
   auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
   if (requests < 1 || page_size != 16) return int(cudaErrorInvalidValue);
 
-  auto cp = reinterpret_cast<const __nv_bfloat16*>(CACHE);
+  auto cp = reinterpret_cast<const CacheT*>(CACHE);
   auto bt = reinterpret_cast<const int*>(BT);
   auto sq = reinterpret_cast<const int*>(SEQ);
   auto ql = reinterpret_cast<const int*>(QSL);
@@ -1090,7 +1125,7 @@ extern "C" int inkling_flash_decode_g3(
   auto op = reinterpret_cast<float*>(OUT);
 
 #define LAUNCH_FD(QT, ST, SVAL) do { \
-    int err = launch_k(inkling_flash_decode_g3_kernel<QT, ST, SVAL, 16>, \
+    int err = launch_k(inkling_flash_decode_g3_kernel<QT, ST, CacheT, SVAL, 16>, \
                        dim3(requests, 8, SVAL), dim3(128), 0, stream, \
                        reinterpret_cast<const QT*>(Q), cp, bt, sq, ql, rl, \
                        reinterpret_cast<const ST*>(SINK), bs, ml, ac, op, \
@@ -1113,22 +1148,23 @@ extern "C" int inkling_flash_decode_g3(
   if (splits == 64) LAUNCH_FD(QT, ST, 64); \
   return int(cudaErrorInvalidValue);
 
-  if (q_is_bf16) {
-    if (sink_is_bf16) { DISPATCH_S(__nv_bfloat16, __nv_bfloat16); }
-    else { DISPATCH_S(__nv_bfloat16, float); }
+  if (q_is_16) {
+    if (sink_is_16) { DISPATCH_S(CacheT, CacheT); }
+    else { DISPATCH_S(CacheT, float); }
   } else {
-    if (sink_is_bf16) { DISPATCH_S(float, __nv_bfloat16); }
+    if (sink_is_16) { DISPATCH_S(float, CacheT); }
     else { DISPATCH_S(float, float); }
   }
 #undef DISPATCH_S
 #undef LAUNCH_FD
 }
 
-extern "C" int inkling_flash_quest_decode_g3(
-    const void* Q, int q_is_bf16,
+template <typename CacheT>
+int run_flash_quest_decode_g3(
+    const void* Q, int q_is_16,
     const void* CACHE,
     const void* BT, const void* SEL_PAGES, const void* SEQ, const void* QSL,
-    const void* REL, const void* SINK, int sink_is_bf16, const void* BIAS,
+    const void* REL, const void* SINK, int sink_is_16, const void* BIAS,
     void* ML, void* ACC, void* OUT,
     int requests, int page_size, int splits, int budget,
     int stride_qt, int stride_qh,
@@ -1140,7 +1176,7 @@ extern "C" int inkling_flash_quest_decode_g3(
   auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
   if (requests < 1 || page_size != 16 || budget < 1) return int(cudaErrorInvalidValue);
 
-  auto cp = reinterpret_cast<const __nv_bfloat16*>(CACHE);
+  auto cp = reinterpret_cast<const CacheT*>(CACHE);
   auto bt = reinterpret_cast<const int*>(BT);
   auto sp = reinterpret_cast<const int*>(SEL_PAGES);
   auto sq = reinterpret_cast<const int*>(SEQ);
@@ -1152,7 +1188,7 @@ extern "C" int inkling_flash_quest_decode_g3(
   auto op = reinterpret_cast<float*>(OUT);
 
 #define LAUNCH_FQD(QT, ST, SVAL) do { \
-    int err = launch_k(inkling_flash_quest_decode_g3_kernel<QT, ST, SVAL>, \
+    int err = launch_k(inkling_flash_quest_decode_g3_kernel<QT, ST, CacheT, SVAL>, \
                        dim3(requests, 8, SVAL), dim3(128), 0, stream, \
                        reinterpret_cast<const QT*>(Q), cp, bt, sp, sq, ql, rl, \
                        reinterpret_cast<const ST*>(SINK), bs, ml, ac, op, \
@@ -1174,22 +1210,23 @@ extern "C" int inkling_flash_quest_decode_g3(
   if (splits == 32) LAUNCH_FQD(QT, ST, 32); \
   return int(cudaErrorInvalidValue);
 
-  if (q_is_bf16) {
-    if (sink_is_bf16) { DISPATCH_SQ(__nv_bfloat16, __nv_bfloat16); }
-    else { DISPATCH_SQ(__nv_bfloat16, float); }
+  if (q_is_16) {
+    if (sink_is_16) { DISPATCH_SQ(CacheT, CacheT); }
+    else { DISPATCH_SQ(CacheT, float); }
   } else {
-    if (sink_is_bf16) { DISPATCH_SQ(float, __nv_bfloat16); }
+    if (sink_is_16) { DISPATCH_SQ(float, CacheT); }
     else { DISPATCH_SQ(float, float); }
   }
 #undef DISPATCH_SQ
 #undef LAUNCH_FQD
 }
 
-extern "C" int inkling_flash_verify_g3(
-    const void* Q, int q_is_bf16,
+template <typename CacheT>
+int run_flash_verify_g3(
+    const void* Q, int q_is_16,
     const void* CACHE,
     const void* BT, const void* SEL_PAGES, const void* SEQ, const void* QSL,
-    const void* REL, const void* SINK, int sink_is_bf16, const void* BIAS,
+    const void* REL, const void* SINK, int sink_is_16, const void* BIAS,
     void* ML, void* ACC, void* OUT,
     int requests, int max_v, int page_size, int splits, int is_quest, int budget,
     int stride_qt, int stride_qh,
@@ -1201,7 +1238,7 @@ extern "C" int inkling_flash_verify_g3(
   auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
   if (requests < 1 || page_size != 16 || max_v < 1 || max_v > 8) return int(cudaErrorInvalidValue);
 
-  auto cp = reinterpret_cast<const __nv_bfloat16*>(CACHE);
+  auto cp = reinterpret_cast<const CacheT*>(CACHE);
   auto bt = reinterpret_cast<const int*>(BT);
   auto sp = reinterpret_cast<const int*>(SEL_PAGES);
   auto sq = reinterpret_cast<const int*>(SEQ);
@@ -1213,7 +1250,7 @@ extern "C" int inkling_flash_verify_g3(
   auto op = reinterpret_cast<float*>(OUT);
 
 #define LAUNCH_FV(QT, ST, SVAL, MV, IQ) do { \
-    int err = launch_k(inkling_flash_verify_g3_kernel<QT, ST, SVAL, MV, IQ>, \
+    int err = launch_k(inkling_flash_verify_g3_kernel<QT, ST, CacheT, SVAL, MV, IQ>, \
                        dim3(requests, 8, SVAL), dim3(MV * 32), 0, stream, \
                        reinterpret_cast<const QT*>(Q), cp, bt, sp, sq, ql, rl, \
                        reinterpret_cast<const ST*>(SINK), bs, ml, ac, op, \
@@ -1240,25 +1277,211 @@ extern "C" int inkling_flash_verify_g3(
   else { DISPATCH_SV(QT, ST, 8, IQ); }
 
   if (is_quest) {
-    if (q_is_bf16) {
-      if (sink_is_bf16) { DISPATCH_MV(__nv_bfloat16, __nv_bfloat16, true); }
-      else { DISPATCH_MV(__nv_bfloat16, float, true); }
+    if (q_is_16) {
+      if (sink_is_16) { DISPATCH_MV(CacheT, CacheT, true); }
+      else { DISPATCH_MV(CacheT, float, true); }
     } else {
-      if (sink_is_bf16) { DISPATCH_MV(float, __nv_bfloat16, true); }
+      if (sink_is_16) { DISPATCH_MV(float, CacheT, true); }
       else { DISPATCH_MV(float, float, true); }
     }
   } else {
-    if (q_is_bf16) {
-      if (sink_is_bf16) { DISPATCH_MV(__nv_bfloat16, __nv_bfloat16, false); }
-      else { DISPATCH_MV(__nv_bfloat16, float, false); }
+    if (q_is_16) {
+      if (sink_is_16) { DISPATCH_MV(CacheT, CacheT, false); }
+      else { DISPATCH_MV(CacheT, float, false); }
     } else {
-      if (sink_is_bf16) { DISPATCH_MV(float, __nv_bfloat16, false); }
+      if (sink_is_16) { DISPATCH_MV(float, CacheT, false); }
       else { DISPATCH_MV(float, float, false); }
     }
   }
 #undef DISPATCH_MV
 #undef DISPATCH_SV
 #undef LAUNCH_FV
+}
+
+template <typename CacheT>
+int run_quest_score_g3(
+    const void* Q, int q_is_16,
+    const void* KMIN, const void* KMAX,
+    const void* BT, const void* SEQ, const void* QSL,
+    void* SCORES,
+    int requests, int max_v, int max_pages, int sink_p, int local_p,
+    int stride_qt, int stride_qh,
+    long long stride_kb, long long stride_kh,
+    int stride_bt, int stride_sc_r, int stride_sc_h,
+    void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (requests < 1 || max_v < 1 || max_v > 8 || max_pages < 1) return int(cudaErrorInvalidValue);
+  auto kmn = reinterpret_cast<const CacheT*>(KMIN);
+  auto kmx = reinterpret_cast<const CacheT*>(KMAX);
+  auto bt = reinterpret_cast<const int*>(BT);
+  auto sq = reinterpret_cast<const int*>(SEQ);
+  auto ql = reinterpret_cast<const int*>(QSL);
+  auto sc = reinterpret_cast<float*>(SCORES);
+
+  const int blocks_p = min(max(1, (max_pages + 7) / 8), 64);
+  if (q_is_16) {
+    if (max_v <= 1) {
+      return launch_k(inkling_quest_score_g3_kernel<CacheT, CacheT, 1>,
+                      dim3(requests, 8, blocks_p), dim3(128), 0, stream,
+                      reinterpret_cast<const CacheT*>(Q), kmn, kmx, bt, sq, ql, sc,
+                      stride_qt, stride_qh, stride_kb, stride_kh, stride_bt, stride_sc_r, stride_sc_h,
+                      max_pages, sink_p, local_p);
+    }
+    if (max_v <= 4) {
+      return launch_k(inkling_quest_score_g3_kernel<CacheT, CacheT, 4>,
+                      dim3(requests, 8, blocks_p), dim3(128), 0, stream,
+                      reinterpret_cast<const CacheT*>(Q), kmn, kmx, bt, sq, ql, sc,
+                      stride_qt, stride_qh, stride_kb, stride_kh, stride_bt, stride_sc_r, stride_sc_h,
+                      max_pages, sink_p, local_p);
+    }
+    return launch_k(inkling_quest_score_g3_kernel<CacheT, CacheT, 8>,
+                    dim3(requests, 8, blocks_p), dim3(128), 0, stream,
+                    reinterpret_cast<const CacheT*>(Q), kmn, kmx, bt, sq, ql, sc,
+                    stride_qt, stride_qh, stride_kb, stride_kh, stride_bt, stride_sc_r, stride_sc_h,
+                    max_pages, sink_p, local_p);
+  } else {
+    if (max_v <= 1) {
+      return launch_k(inkling_quest_score_g3_kernel<float, CacheT, 1>,
+                      dim3(requests, 8, blocks_p), dim3(128), 0, stream,
+                      reinterpret_cast<const float*>(Q), kmn, kmx, bt, sq, ql, sc,
+                      stride_qt, stride_qh, stride_kb, stride_kh, stride_bt, stride_sc_r, stride_sc_h,
+                      max_pages, sink_p, local_p);
+    }
+    if (max_v <= 4) {
+      return launch_k(inkling_quest_score_g3_kernel<float, CacheT, 4>,
+                      dim3(requests, 8, blocks_p), dim3(128), 0, stream,
+                      reinterpret_cast<const float*>(Q), kmn, kmx, bt, sq, ql, sc,
+                      stride_qt, stride_qh, stride_kb, stride_kh, stride_bt, stride_sc_r, stride_sc_h,
+                      max_pages, sink_p, local_p);
+    }
+    return launch_k(inkling_quest_score_g3_kernel<float, CacheT, 8>,
+                    dim3(requests, 8, blocks_p), dim3(128), 0, stream,
+                    reinterpret_cast<const float*>(Q), kmn, kmx, bt, sq, ql, sc,
+                    stride_qt, stride_qh, stride_kb, stride_kh, stride_bt, stride_sc_r, stride_sc_h,
+                    max_pages, sink_p, local_p);
+  }
+}
+
+}  // namespace
+
+extern "C" int inkling_flash_decode_g3(
+    const void* Q, int q_is_bf16,
+    const void* CACHE,
+    const void* BT, const void* SEQ, const void* QSL,
+    const void* REL, const void* SINK, int sink_is_bf16, const void* BIAS,
+    void* ML, void* ACC, void* OUT,
+    int requests, int page_size, int splits,
+    int stride_qt, int stride_qh,
+    long long stride_cb, long long stride_ch, long long stride_cn,
+    int stride_bt, int stride_rel_t, int stride_rel_h,
+    int stride_sink_t, int stride_ot, int stride_oh,
+    float scale, int window, int E, void* stream_pointer) {
+  return run_flash_decode_g3<__nv_bfloat16>(
+      Q, q_is_bf16, CACHE, BT, SEQ, QSL, REL, SINK, sink_is_bf16, BIAS,
+      ML, ACC, OUT, requests, page_size, splits, stride_qt, stride_qh,
+      stride_cb, stride_ch, stride_cn, stride_bt, stride_rel_t, stride_rel_h,
+      stride_sink_t, stride_ot, stride_oh, scale, window, E, stream_pointer);
+}
+
+extern "C" int inkling_flash_decode_g3_f16(
+    const void* Q, int q_is_f16,
+    const void* CACHE,
+    const void* BT, const void* SEQ, const void* QSL,
+    const void* REL, const void* SINK, int sink_is_f16, const void* BIAS,
+    void* ML, void* ACC, void* OUT,
+    int requests, int page_size, int splits,
+    int stride_qt, int stride_qh,
+    long long stride_cb, long long stride_ch, long long stride_cn,
+    int stride_bt, int stride_rel_t, int stride_rel_h,
+    int stride_sink_t, int stride_ot, int stride_oh,
+    float scale, int window, int E, void* stream_pointer) {
+  return run_flash_decode_g3<__half>(
+      Q, q_is_f16, CACHE, BT, SEQ, QSL, REL, SINK, sink_is_f16, BIAS,
+      ML, ACC, OUT, requests, page_size, splits, stride_qt, stride_qh,
+      stride_cb, stride_ch, stride_cn, stride_bt, stride_rel_t, stride_rel_h,
+      stride_sink_t, stride_ot, stride_oh, scale, window, E, stream_pointer);
+}
+
+extern "C" int inkling_flash_quest_decode_g3(
+    const void* Q, int q_is_bf16,
+    const void* CACHE,
+    const void* BT, const void* SEL_PAGES, const void* SEQ, const void* QSL,
+    const void* REL, const void* SINK, int sink_is_bf16, const void* BIAS,
+    void* ML, void* ACC, void* OUT,
+    int requests, int page_size, int splits, int budget,
+    int stride_qt, int stride_qh,
+    long long stride_cb, long long stride_ch, long long stride_cn,
+    int stride_bt, int stride_sel_r, int stride_sel_h,
+    int stride_rel_t, int stride_rel_h,
+    int stride_sink_t, int stride_ot, int stride_oh,
+    float scale, int E, void* stream_pointer) {
+  return run_flash_quest_decode_g3<__nv_bfloat16>(
+      Q, q_is_bf16, CACHE, BT, SEL_PAGES, SEQ, QSL, REL, SINK, sink_is_bf16, BIAS,
+      ML, ACC, OUT, requests, page_size, splits, budget, stride_qt, stride_qh,
+      stride_cb, stride_ch, stride_cn, stride_bt, stride_sel_r, stride_sel_h,
+      stride_rel_t, stride_rel_h, stride_sink_t, stride_ot, stride_oh, scale, E, stream_pointer);
+}
+
+extern "C" int inkling_flash_quest_decode_g3_f16(
+    const void* Q, int q_is_f16,
+    const void* CACHE,
+    const void* BT, const void* SEL_PAGES, const void* SEQ, const void* QSL,
+    const void* REL, const void* SINK, int sink_is_f16, const void* BIAS,
+    void* ML, void* ACC, void* OUT,
+    int requests, int page_size, int splits, int budget,
+    int stride_qt, int stride_qh,
+    long long stride_cb, long long stride_ch, long long stride_cn,
+    int stride_bt, int stride_sel_r, int stride_sel_h,
+    int stride_rel_t, int stride_rel_h,
+    int stride_sink_t, int stride_ot, int stride_oh,
+    float scale, int E, void* stream_pointer) {
+  return run_flash_quest_decode_g3<__half>(
+      Q, q_is_f16, CACHE, BT, SEL_PAGES, SEQ, QSL, REL, SINK, sink_is_f16, BIAS,
+      ML, ACC, OUT, requests, page_size, splits, budget, stride_qt, stride_qh,
+      stride_cb, stride_ch, stride_cn, stride_bt, stride_sel_r, stride_sel_h,
+      stride_rel_t, stride_rel_h, stride_sink_t, stride_ot, stride_oh, scale, E, stream_pointer);
+}
+
+extern "C" int inkling_flash_verify_g3(
+    const void* Q, int q_is_bf16,
+    const void* CACHE,
+    const void* BT, const void* SEL_PAGES, const void* SEQ, const void* QSL,
+    const void* REL, const void* SINK, int sink_is_bf16, const void* BIAS,
+    void* ML, void* ACC, void* OUT,
+    int requests, int max_v, int page_size, int splits, int is_quest, int budget,
+    int stride_qt, int stride_qh,
+    long long stride_cb, long long stride_ch, long long stride_cn,
+    int stride_bt, int stride_sel_r, int stride_sel_h,
+    int stride_rel_t, int stride_rel_h,
+    int stride_sink_t, int stride_ot, int stride_oh,
+    float scale, int window, int E, void* stream_pointer) {
+  return run_flash_verify_g3<__nv_bfloat16>(
+      Q, q_is_bf16, CACHE, BT, SEL_PAGES, SEQ, QSL, REL, SINK, sink_is_bf16, BIAS,
+      ML, ACC, OUT, requests, max_v, page_size, splits, is_quest, budget,
+      stride_qt, stride_qh, stride_cb, stride_ch, stride_cn,
+      stride_bt, stride_sel_r, stride_sel_h, stride_rel_t, stride_rel_h,
+      stride_sink_t, stride_ot, stride_oh, scale, window, E, stream_pointer);
+}
+
+extern "C" int inkling_flash_verify_g3_f16(
+    const void* Q, int q_is_f16,
+    const void* CACHE,
+    const void* BT, const void* SEL_PAGES, const void* SEQ, const void* QSL,
+    const void* REL, const void* SINK, int sink_is_f16, const void* BIAS,
+    void* ML, void* ACC, void* OUT,
+    int requests, int max_v, int page_size, int splits, int is_quest, int budget,
+    int stride_qt, int stride_qh,
+    long long stride_cb, long long stride_ch, long long stride_cn,
+    int stride_bt, int stride_sel_r, int stride_sel_h,
+    int stride_rel_t, int stride_rel_h,
+    int stride_sink_t, int stride_ot, int stride_oh,
+    float scale, int window, int E, void* stream_pointer) {
+  return run_flash_verify_g3<__half>(
+      Q, q_is_f16, CACHE, BT, SEL_PAGES, SEQ, QSL, REL, SINK, sink_is_f16, BIAS,
+      ML, ACC, OUT, requests, max_v, page_size, splits, is_quest, budget,
+      stride_qt, stride_qh, stride_cb, stride_ch, stride_cn,
+      stride_bt, stride_sel_r, stride_sel_h, stride_rel_t, stride_rel_h,
+      stride_sink_t, stride_ot, stride_oh, scale, window, E, stream_pointer);
 }
 
 extern "C" int inkling_quest_score_g3(
@@ -1271,55 +1494,26 @@ extern "C" int inkling_quest_score_g3(
     long long stride_kb, long long stride_kh,
     int stride_bt, int stride_sc_r, int stride_sc_h,
     void* stream_pointer) {
-  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (requests < 1 || max_v < 1 || max_v > 8 || max_pages < 1) return int(cudaErrorInvalidValue);
-  auto kmn = reinterpret_cast<const __nv_bfloat16*>(KMIN);
-  auto kmx = reinterpret_cast<const __nv_bfloat16*>(KMAX);
-  auto bt = reinterpret_cast<const int*>(BT);
-  auto sq = reinterpret_cast<const int*>(SEQ);
-  auto ql = reinterpret_cast<const int*>(QSL);
-  auto sc = reinterpret_cast<float*>(SCORES);
+  return run_quest_score_g3<__nv_bfloat16>(
+      Q, q_is_bf16, KMIN, KMAX, BT, SEQ, QSL, SCORES,
+      requests, max_v, max_pages, sink_p, local_p,
+      stride_qt, stride_qh, stride_kb, stride_kh,
+      stride_bt, stride_sc_r, stride_sc_h, stream_pointer);
+}
 
-  const int blocks_p = min(max(1, (max_pages + 7) / 8), 64);
-  if (q_is_bf16) {
-    if (max_v <= 1) {
-      return launch_k(inkling_quest_score_g3_kernel<__nv_bfloat16, 1>,
-                      dim3(requests, 8, blocks_p), dim3(128), 0, stream,
-                      reinterpret_cast<const __nv_bfloat16*>(Q), kmn, kmx, bt, sq, ql, sc,
-                      stride_qt, stride_qh, stride_kb, stride_kh, stride_bt, stride_sc_r, stride_sc_h,
-                      max_pages, sink_p, local_p);
-    }
-    if (max_v <= 4) {
-      return launch_k(inkling_quest_score_g3_kernel<__nv_bfloat16, 4>,
-                      dim3(requests, 8, blocks_p), dim3(128), 0, stream,
-                      reinterpret_cast<const __nv_bfloat16*>(Q), kmn, kmx, bt, sq, ql, sc,
-                      stride_qt, stride_qh, stride_kb, stride_kh, stride_bt, stride_sc_r, stride_sc_h,
-                      max_pages, sink_p, local_p);
-    }
-    return launch_k(inkling_quest_score_g3_kernel<__nv_bfloat16, 8>,
-                    dim3(requests, 8, blocks_p), dim3(128), 0, stream,
-                    reinterpret_cast<const __nv_bfloat16*>(Q), kmn, kmx, bt, sq, ql, sc,
-                    stride_qt, stride_qh, stride_kb, stride_kh, stride_bt, stride_sc_r, stride_sc_h,
-                    max_pages, sink_p, local_p);
-  } else {
-    if (max_v <= 1) {
-      return launch_k(inkling_quest_score_g3_kernel<float, 1>,
-                      dim3(requests, 8, blocks_p), dim3(128), 0, stream,
-                      reinterpret_cast<const float*>(Q), kmn, kmx, bt, sq, ql, sc,
-                      stride_qt, stride_qh, stride_kb, stride_kh, stride_bt, stride_sc_r, stride_sc_h,
-                      max_pages, sink_p, local_p);
-    }
-    if (max_v <= 4) {
-      return launch_k(inkling_quest_score_g3_kernel<float, 4>,
-                      dim3(requests, 8, blocks_p), dim3(128), 0, stream,
-                      reinterpret_cast<const float*>(Q), kmn, kmx, bt, sq, ql, sc,
-                      stride_qt, stride_qh, stride_kb, stride_kh, stride_bt, stride_sc_r, stride_sc_h,
-                      max_pages, sink_p, local_p);
-    }
-    return launch_k(inkling_quest_score_g3_kernel<float, 8>,
-                    dim3(requests, 8, blocks_p), dim3(128), 0, stream,
-                    reinterpret_cast<const float*>(Q), kmn, kmx, bt, sq, ql, sc,
-                    stride_qt, stride_qh, stride_kb, stride_kh, stride_bt, stride_sc_r, stride_sc_h,
-                    max_pages, sink_p, local_p);
-  }
+extern "C" int inkling_quest_score_g3_f16(
+    const void* Q, int q_is_f16,
+    const void* KMIN, const void* KMAX,
+    const void* BT, const void* SEQ, const void* QSL,
+    void* SCORES,
+    int requests, int max_v, int max_pages, int sink_p, int local_p,
+    int stride_qt, int stride_qh,
+    long long stride_kb, long long stride_kh,
+    int stride_bt, int stride_sc_r, int stride_sc_h,
+    void* stream_pointer) {
+  return run_quest_score_g3<__half>(
+      Q, q_is_f16, KMIN, KMAX, BT, SEQ, QSL, SCORES,
+      requests, max_v, max_pages, sink_p, local_p,
+      stride_qt, stride_qh, stride_kb, stride_kh,
+      stride_bt, stride_sc_r, stride_sc_h, stream_pointer);
 }

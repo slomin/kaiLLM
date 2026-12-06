@@ -279,16 +279,16 @@ class InklingKVCache(nn.Module):
         if blackwell.trust_me_bro_level() < 1 or os.environ.get("KAILLM_T2_QUEST", "1") == "0":
             return None, None
         c = self.kv_cache
-        if not c.is_cuda or c.numel() == 0 or c.dtype != torch.bfloat16 or c.shape[2] != 16:
+        if not c.is_cuda or c.numel() == 0 or c.dtype not in (torch.bfloat16, torch.float16) or c.shape[2] != 16:
             return None, None
         num_blocks, hkv = c.shape[0], c.shape[1]
         d = self.head_dim
         if (self.quest_kmin is None or self.quest_kmin.shape != (num_blocks, hkv, d)
-                or self.quest_kmin.device != c.device):
+                or self.quest_kmin.device != c.device or self.quest_kmin.dtype != c.dtype):
             if torch.cuda.is_current_stream_capturing():
                 return None, None
-            self.quest_kmin = torch.zeros((num_blocks, hkv, d), dtype=torch.bfloat16, device=c.device)
-            self.quest_kmax = torch.zeros((num_blocks, hkv, d), dtype=torch.bfloat16, device=c.device)
+            self.quest_kmin = torch.zeros((num_blocks, hkv, d), dtype=c.dtype, device=c.device)
+            self.quest_kmax = torch.zeros((num_blocks, hkv, d), dtype=c.dtype, device=c.device)
         return self.quest_kmin, self.quest_kmax
 
 

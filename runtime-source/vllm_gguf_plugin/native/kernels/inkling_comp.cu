@@ -495,6 +495,24 @@ int sm_count() {
   return cached;
 }
 
+int max_smem_optin() {
+  static int cached = 0;
+  if (!cached) {
+    int device = 0;
+    cudaGetDevice(&device);
+    cudaDeviceGetAttribute(&cached, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (cached <= 0) cached = 48 * 1024;
+  }
+  return cached;
+}
+
+inline int pick_tb(int T, int D) {
+  const size_t lim = static_cast<size_t>(max_smem_optin());
+  int tb = T >= 5 ? 8 : T >= 3 ? 4 : T;  // tokens per block: 1, 2, 4, 8
+  while (tb > 1 && sizeof(float) * size_t(tb) * size_t(D) > lim) tb >>= 1;
+  return tb;
+}
+
 template <int TB>
 int launch_fused(const float* h, long long hs, const float* y, long long ys, const __nv_bfloat16* w1,
                  const __nv_bfloat16* w2, int r_all, int r, int rp, int poff, float* z, float* out, long long os, int T,
@@ -502,7 +520,8 @@ int launch_fused(const float* h, long long hs, const float* y, long long ys, con
   const int R = r + rp;
   const size_t smem = sizeof(float) * (TB > 1 ? TB * size_t(D) : size_t(R));
   const int gx = std::max((R + 7) / 8, (D + 127) / 128), gy = (T + TB - 1) / TB;
-  if (smem > 96 * 1024 || gx * gy > std::min(sm_count(), max_blocks)) return -1;
+  const size_t smem_cap = std::min<size_t>(96 * 1024, static_cast<size_t>(max_smem_optin()));
+  if (smem > smem_cap || gx * gy > std::min(sm_count(), max_blocks)) return -1;
   auto kern = comp_fused_kernel<TB>;
   static int configured = 0;
   if (configured < int(smem)) {
@@ -540,7 +559,7 @@ extern "C" int inkling_comp_in(const void* h, long long h_stride, int T, int D, 
   if (T < 1 || D < 8 || D % 8 || D > 4096 || r < 0 || rp < 0 || r + rp < 1 || (h_stride % 4) || !aligned16(h)
       || !aligned16(w1))
     return -1;
-  const int tb = T >= 5 ? 8 : T >= 3 ? 4 : T;             // tokens per block: 1, 2, 4, 8
+  const int tb = pick_tb(T, D);                           // tokens per block: 1, 2, 4, 8 (clamped to SMEM opt-in)
   const int rw = rows_per_warp ? rows_per_warp : 1;
   auto hp = reinterpret_cast<const float*>(h);
   auto wp = reinterpret_cast<const __nv_bfloat16*>(w1);
@@ -590,7 +609,7 @@ extern "C" int inkling_comp_in_early(const void* h, long long h_stride, int T, i
   auto wp = reinterpret_cast<const __nv_bfloat16*>(w1);
   auto zp = reinterpret_cast<float*>(z);
   if (tiling == 1) {
-    const int tb = T >= 5 ? 8 : T >= 3 ? 4 : T;
+    const int tb = pick_tb(T, D);
 #define L(TB) if (tb == TB) return launch_in<TB, 1>(hp, h_stride, T, D, wp, r, rp, poff, zp, 1, stream);
     L(1) L(2) L(4) L(8)
 #undef L
@@ -637,7 +656,7 @@ extern "C" int inkling_comp_fused(const void* h, long long h_stride, const void*
       || r + poff + rp > r_all || r + rp > 1024 || r + rp > D || (h_stride % 4) || !aligned16(h) || !aligned16(w1)
       || !aligned16(w2) || !aligned16(z) || !barrier)
     return -1;
-  const int tb = T >= 5 ? 8 : T >= 3 ? 4 : T;             // tokens per block: 1, 2, 4, 8
+  const int tb = pick_tb(T, D);                           // tokens per block: 1, 2, 4, 8 (clamped to SMEM opt-in)
   const int cap = max_blocks > 0 ? max_blocks : 1 << 30;
 #define L(TB) if (tb == TB) return launch_fused<TB>(reinterpret_cast<const float*>(h), h_stride, \
       reinterpret_cast<const float*>(y), y_stride, reinterpret_cast<const __nv_bfloat16*>(w1), \

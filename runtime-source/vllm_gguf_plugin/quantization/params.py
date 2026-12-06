@@ -182,7 +182,20 @@ def _materialize_gguf_moe_param(
     final_shape[shard_dim] = (
         final_shape[shard_dim] // layer.moe_config.moe_parallel_config.tp_size
     )
-    if is_uninitialized:
+    if getattr(param, "_kaillm_cpu_pin", False) or getattr(param, "_kaillm_cpu_offload", False):
+        pin = bool(getattr(param, "_kaillm_cpu_pin", False)) and torch.cuda.is_available()
+        try:
+            data = torch.empty(
+                tuple(final_shape), dtype=loaded_weight.dtype, device="cpu", pin_memory=pin
+            )
+        except RuntimeError:
+            data = torch.empty(
+                tuple(final_shape), dtype=loaded_weight.dtype, device="cpu", pin_memory=False
+            )
+        if is_uninitialized:
+            param.materialize((0,), device="cpu", dtype=loaded_weight.dtype)
+        param.data = data
+    elif is_uninitialized:
         param.materialize(tuple(final_shape), dtype=loaded_weight.dtype)
     else:
         param.data = torch.empty(

@@ -20,13 +20,19 @@ arithmetic, so singleton decode must keep it.
 from __future__ import annotations
 
 import os
+import re
 from functools import lru_cache
 
 import torch
 
 ENV = "KAILLM_INKLING_BLACKWELL_FAST"
 TARGET = (12, 0)
-TARGETS = frozenset(((8, 6), (12, 0), (12, 1)))
+TARGETS = frozenset(((7, 5), (8, 6), (12, 0), (12, 1)))
+# Turing sm_75 GPUs based on TU116 / TU117 lack Tensor Cores (any mma.sync / wmma PTX traps with illegal instruction).
+_NO_TC_TURING_RE = re.compile(
+    r"\b(?:GTX\s*16\d\d|T[456]00|T550|T1000|T1200|T2000|MX[45]50|30HX)\b",
+    re.IGNORECASE,
+)
 # row-stable DSpark verifier modes (inkling/chima_verifier.py, inkling/spark_verify_router.py, glue.py, inkling2_loop.py,
 # triton_attention.py): any of them set to "1" keeps main's arithmetic everywhere
 VERIFIER_ENVS = (
@@ -85,6 +91,50 @@ def l2_cache_bytes(t) -> int:
 def total_memory_bytes(t) -> int:
     idx = _device_index(t)
     return 0 if idx is None else _device_props(idx)[2]
+
+
+@lru_cache(maxsize=None)
+def _device_name(index: int) -> str:
+    try:
+        return str(torch.cuda.get_device_name(index))
+    except Exception:
+        return ""
+
+
+def is_turing(t) -> bool:
+    """True on Turing sm_75 GPUs (RTX 20xx TU10x with Tensor Cores; GTX 16xx TU11x without Tensor Cores)."""
+    idx = _device_index(t)
+    if idx is None:
+        return False
+    return _capability(idx) == (7, 5)
+
+
+def has_tensor_cores(t) -> bool:
+    """True if the CUDA device executes mma.sync/wmma Tensor Core instructions.
+
+    False on Turing TU116/TU117 GPUs (GTX 1650/1660/1660 Super/1660 Ti, Quadro T400-T2000, MX450/MX550),
+    where sm_75 lacks Tensor Core hardware and any MMA PTX traps with an illegal instruction.
+    Override with KAILLM_HAS_TENSOR_CORES=0|1 for testing.
+    """
+    env = os.environ.get("KAILLM_HAS_TENSOR_CORES")
+    if env is not None:
+        v = env.strip().lower()
+        if v in ("0", "false", "no", "off"):
+            return False
+        if v in ("1", "true", "yes", "on"):
+            return True
+    idx = _device_index(t)
+    if idx is None:
+        return False
+    cap = _capability(idx)
+    if cap is None:
+        return False
+    if cap >= (8, 0):
+        return True
+    if cap == (7, 5):
+        name = _device_name(idx)
+        return not bool(_NO_TC_TURING_RE.search(name))
+    return cap >= (7, 0)
 
 
 def is_ampere(t) -> bool:

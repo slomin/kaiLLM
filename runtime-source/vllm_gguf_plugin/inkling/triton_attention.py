@@ -39,7 +39,8 @@ def _rel_attn_kernel(Q, CACHE, BT, SEQ, QSL, TILES, P, OUT,
                      stride_qt, stride_qh, stride_cb, stride_ch, stride_cn, stride_bt, stride_ot, stride_oh,
                      scale, window, E, first_kv_head,
                      BIAS_HEADS: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
-                     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FP8_SOFT: tl.constexpr = False):
+                     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FP8_SOFT: tl.constexpr = False,
+                     NO_TC: tl.constexpr = False):
     tile = tl.program_id(0)
     local_kvh = tl.program_id(1)
     kvh = first_kv_head + local_kvh
@@ -63,6 +64,8 @@ def _rel_attn_kernel(Q, CACHE, BT, SEQ, QSL, TILES, P, OUT,
     offs_d = tl.arange(0, D)
     q = tl.load(Q + tglob[:, None] * stride_qt + head[:, None] * stride_qh + offs_d[None, :],
                 mask=row_ok[:, None], other=0.0)
+    if NO_TC:
+        q = q.to(tl.float32)
     m_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     l_i = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, D], dtype=tl.float32)
@@ -84,7 +87,10 @@ def _rel_attn_kernel(Q, CACHE, BT, SEQ, QSL, TILES, P, OUT,
         if FP8_SOFT:                                       # uint8 E4M3 bytes: widened in software
             k = _e4m3_soft(k)
             v = _e4m3_soft(v)
-        s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale       # FP8 K widened exactly
+        if NO_TC:
+            s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale
+        else:
+            s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale       # FP8 K widened exactly
         d = qpos[:, None] - kpos[None, :]
         vis = (d >= 0) & k_ok[None, :] & row_ok[:, None]
         if window > 0:
@@ -96,7 +102,10 @@ def _rel_attn_kernel(Q, CACHE, BT, SEQ, QSL, TILES, P, OUT,
         alpha = tl.exp(m_i - m_new)
         p = tl.exp(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
+        if NO_TC:
+            acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
+        else:
+            acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
         m_i = m_new
     out = acc / l_i[:, None]
     tl.store(OUT + tglob[:, None] * stride_ot + head[:, None] * stride_oh + offs_d[None, :], out,
@@ -111,6 +120,7 @@ def _prefill_contig_exp2_kernel(
     scale_log2, window, E, first_kv_head,
     BIAS_HEADS: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    NO_TC: tl.constexpr = False,
 ):
     tile = tl.program_id(0)
     local_kvh = tl.program_id(1)
@@ -133,6 +143,8 @@ def _prefill_contig_exp2_kernel(
     offs_d = tl.arange(0, D)
     q = tl.load(Q + tglob[:, None] * stride_qt + head[:, None] * stride_qh + offs_d[None, :],
                 mask=row_ok[:, None], other=0.0)
+    if NO_TC:
+        q = q.to(tl.float32)
     sink_v = tl.load(SINK + tglob * stride_st + head, mask=row_ok, other=0.0).to(tl.float32) * 1.4426950408889634
     m_i = sink_v
     l_i = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
@@ -155,12 +167,18 @@ def _prefill_contig_exp2_kernel(
         kpos64 = (k0 + offs_n).to(tl.int64)
         k = tl.load(k_req_base + kpos64[:, None] * stride_kt + offs_d[None, :])
         v = tl.load(v_req_base + kpos64[:, None] * stride_vt + offs_d[None, :])
-        s = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * scale_log2
+        if NO_TC:
+            s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
+        else:
+            s = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * scale_log2
         m_new = tl.maximum(m_i, tl.max(s, axis=1))
         alpha = tl.math.exp2(m_i - m_new)
         p = tl.math.exp2(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v, out_dtype=tl.float32)
+        if NO_TC:
+            acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
+        else:
+            acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v, out_dtype=tl.float32)
         m_i = m_new
 
     # Phase 2: keys within relative bias extent and causal diagonal
@@ -170,7 +188,10 @@ def _prefill_contig_exp2_kernel(
         kpos64 = kpos.to(tl.int64)
         k = tl.load(k_req_base + kpos64[:, None] * stride_kt + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(v_req_base + kpos64[:, None] * stride_vt + offs_d[None, :], mask=k_ok[:, None], other=0.0)
-        s = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * scale_log2
+        if NO_TC:
+            s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
+        else:
+            s = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * scale_log2
         d = qpos[:, None] - kpos[None, :]
         vis = (d >= 0) & k_ok[None, :] & row_ok[:, None]
         if window > 0:
@@ -182,7 +203,10 @@ def _prefill_contig_exp2_kernel(
         alpha = tl.math.exp2(m_i - m_new)
         p = tl.math.exp2(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v, out_dtype=tl.float32)
+        if NO_TC:
+            acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
+        else:
+            acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v, out_dtype=tl.float32)
         m_i = m_new
 
     out = acc / l_i[:, None]
@@ -197,6 +221,7 @@ def _prefill_paged_exp2_kernel(
     scale_log2, window, E, first_kv_head,
     BIAS_HEADS: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    NO_TC: tl.constexpr = False,
 ):
     tile = tl.program_id(0)
     local_kvh = tl.program_id(1)
@@ -221,6 +246,8 @@ def _prefill_paged_exp2_kernel(
     offs_d = tl.arange(0, D)
     q = tl.load(Q + tglob[:, None] * stride_qt + head[:, None] * stride_qh + offs_d[None, :],
                 mask=row_ok[:, None], other=0.0)
+    if NO_TC:
+        q = q.to(tl.float32)
     sink_v = tl.load(SINK + tglob * stride_st + head, mask=row_ok, other=0.0).to(tl.float32) * 1.4426950408889634
     m_i = sink_v
     l_i = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
@@ -245,12 +272,18 @@ def _prefill_paged_exp2_kernel(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :])
         v = tl.load(base[:, None] + D + offs_d[None, :])
-        s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale_log2
+        if NO_TC:
+            s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
+        else:
+            s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale_log2
         m_new = tl.maximum(m_i, tl.max(s, axis=1))
         alpha = tl.math.exp2(m_i - m_new)
         p = tl.math.exp2(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
+        if NO_TC:
+            acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
+        else:
+            acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
         m_i = m_new
 
     # Phase 2: keys within d < E and causal diagonal
@@ -261,7 +294,10 @@ def _prefill_paged_exp2_kernel(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
-        s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale_log2
+        if NO_TC:
+            s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
+        else:
+            s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale_log2
         d = qpos[:, None] - kpos[None, :]
         vis = (d >= 0) & k_ok[None, :] & row_ok[:, None]
         if window > 0:
@@ -273,7 +309,10 @@ def _prefill_paged_exp2_kernel(
         alpha = tl.math.exp2(m_i - m_new)
         p = tl.math.exp2(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
+        if NO_TC:
+            acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
+        else:
+            acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
         m_i = m_new
 
     out = acc / l_i[:, None]
@@ -288,6 +327,7 @@ def _decode_exp2_split_kernel(
     scale_log2, window, E,
     H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
     S: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    NO_TC: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -304,6 +344,8 @@ def _decode_exp2_split_kernel(
     tglob = q_start.to(tl.int64)
     offs_d = tl.arange(0, D)
     q = tl.load(Q + tglob * stride_qt + head[:, None] * stride_qh + offs_d[None, :], mask=row_ok[:, None], other=0.0)
+    if NO_TC:
+        q = q.to(tl.float32)
     k_end = seq_len
     k_begin = 0
     if window > 0:
@@ -325,7 +367,10 @@ def _decode_exp2_split_kernel(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
-        s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale_log2
+        if NO_TC:
+            s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
+        else:
+            s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale_log2
         d = ctx - kpos
         vis = (d >= 0) & k_ok
         if window > 0:
@@ -346,7 +391,10 @@ def _decode_exp2_split_kernel(
         alpha = tl.where(l_i > 0.0, tl.math.exp2(m_i - m_new), 0.0)
         p = tl.math.exp2(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
+        if NO_TC:
+            acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
+        else:
+            acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
         m_i = m_new
     slot = (req.to(tl.int64) * H + head) * S + split
     tl.store(ML + 2 * slot, m_i, mask=row_ok)
@@ -386,6 +434,7 @@ def _verify_fused_exp2_split_kernel(
     scale_log2, window, E,
     H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
     S: tl.constexpr, WIDTH: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    NO_TC: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -408,6 +457,8 @@ def _verify_fused_exp2_split_kernel(
     offs_d = tl.arange(0, D)
     q = tl.load(Q + tglob[:, None] * stride_qt + head[:, None] * stride_qh + offs_d[None, :],
                 mask=row_ok[:, None], other=0.0)
+    if NO_TC:
+        q = q.to(tl.float32)
     k_end = seq_len
     k_begin = 0
     if window > 0:
@@ -431,7 +482,10 @@ def _verify_fused_exp2_split_kernel(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
-        s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale_log2
+        if NO_TC:
+            s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
+        else:
+            s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale_log2
         d = qpos[:, None] - kpos[None, :]
         vis = (d >= 0) & k_ok[None, :] & row_ok[:, None]
         if window > 0:
@@ -451,7 +505,10 @@ def _verify_fused_exp2_split_kernel(
         alpha = tl.where(l_i > 0.0, tl.math.exp2(m_i - m_new), 0.0)
         p = tl.math.exp2(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
+        if NO_TC:
+            acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
+        else:
+            acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
         m_i = m_new
 
     slot = (tglob * H + head) * S + split
@@ -531,6 +588,7 @@ def _quest_score_pages_kernel(
     SINK_P: tl.constexpr, LOCAL_P: tl.constexpr,
     G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr, S: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_P: tl.constexpr,
+    NO_TC: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -554,8 +612,12 @@ def _quest_score_pages_kernel(
     q_raw = tl.load(Q + tglob * stride_qt + head[:, None] * stride_qh + offs_d[None, :],
                     mask=row_ok[:, None] & (q_len > 0), other=0.0)
     q_f32 = q_raw.to(tl.float32)
-    q_pos = tl.maximum(q_f32, 0.0).to(q_raw.dtype)
-    q_neg = tl.minimum(q_f32, 0.0).to(q_raw.dtype)
+    if NO_TC:
+        q_pos = tl.maximum(q_f32, 0.0)
+        q_neg = tl.minimum(q_f32, 0.0)
+    else:
+        q_pos = tl.maximum(q_f32, 0.0).to(q_raw.dtype)
+        q_neg = tl.minimum(q_f32, 0.0).to(q_raw.dtype)
 
     bt_row = BT + req.to(tl.int64) * stride_bt
     sc_row = SCORES + req.to(tl.int64) * stride_sr + kvh.to(tl.int64) * stride_sh
@@ -572,8 +634,12 @@ def _quest_score_pages_kernel(
             base_m = blk[:, None] * stride_mb + kvh * stride_mh + offs_d[None, :]
             kmax = tl.load(KMAX + base_m, mask=mid[:, None], other=0.0)
             kmin = tl.load(KMIN + base_m, mask=mid[:, None], other=0.0)
-            ub = (tl.dot(q_pos, tl.trans(kmax.to(q_raw.dtype)), out_dtype=tl.float32)
-                  + tl.dot(q_neg, tl.trans(kmin.to(q_raw.dtype)), out_dtype=tl.float32))
+            if NO_TC:
+                ub = (tl.dot(q_pos, tl.trans(kmax.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32)
+                      + tl.dot(q_neg, tl.trans(kmin.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32))
+            else:
+                ub = (tl.dot(q_pos, tl.trans(kmax.to(q_raw.dtype)), out_dtype=tl.float32)
+                      + tl.dot(q_neg, tl.trans(kmin.to(q_raw.dtype)), out_dtype=tl.float32))
             sc_mid = tl.max(tl.where(row_ok[:, None], ub, -1.0e30), axis=0)
         else:
             sc_mid = tl.zeros([BLOCK_P], dtype=tl.float32)
@@ -590,6 +656,7 @@ def _decode_quest_exp2_split_kernel(
     scale_log2, E, BUDGET,
     H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
     S: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    NO_TC: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -606,6 +673,8 @@ def _decode_quest_exp2_split_kernel(
     tglob = q_start.to(tl.int64)
     offs_d = tl.arange(0, D)
     q = tl.load(Q + tglob * stride_qt + head[:, None] * stride_qh + offs_d[None, :], mask=row_ok[:, None], other=0.0)
+    if NO_TC:
+        q = q.to(tl.float32)
 
     PAGES_PER_TILE: tl.constexpr = BLOCK_N // PAGE
     p_chunk = tl.cdiv(tl.cdiv(BUDGET, S), PAGES_PER_TILE) * PAGES_PER_TILE
@@ -630,7 +699,10 @@ def _decode_quest_exp2_split_kernel(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (offs_n % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
-        s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale_log2
+        if NO_TC:
+            s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
+        else:
+            s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale_log2
         d = ctx - kpos
         vis = (d >= 0) & k_ok
         vis2 = vis[None, :] & row_ok[:, None]
@@ -650,7 +722,10 @@ def _decode_quest_exp2_split_kernel(
         alpha = tl.where(l_i > 0.0, tl.math.exp2(m_i - m_new), 0.0)
         p = tl.math.exp2(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
+        if NO_TC:
+            acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
+        else:
+            acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
         m_i = m_new
 
     slot = (req.to(tl.int64) * H + head) * S + split
@@ -667,6 +742,7 @@ def _quest_score_verify_pages_kernel(
     SINK_P: tl.constexpr, LOCAL_P: tl.constexpr,
     G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr, S: tl.constexpr,
     WIDTH: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_P: tl.constexpr,
+    NO_TC: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -692,8 +768,12 @@ def _quest_score_verify_pages_kernel(
     q_raw = tl.load(Q + tglob[:, None] * stride_qt + head[:, None] * stride_qh + offs_d[None, :],
                     mask=row_ok[:, None], other=0.0)
     q_f32 = q_raw.to(tl.float32)
-    q_pos = tl.maximum(q_f32, 0.0).to(q_raw.dtype)
-    q_neg = tl.minimum(q_f32, 0.0).to(q_raw.dtype)
+    if NO_TC:
+        q_pos = tl.maximum(q_f32, 0.0)
+        q_neg = tl.minimum(q_f32, 0.0)
+    else:
+        q_pos = tl.maximum(q_f32, 0.0).to(q_raw.dtype)
+        q_neg = tl.minimum(q_f32, 0.0).to(q_raw.dtype)
 
     bt_row = BT + req.to(tl.int64) * stride_bt
     sc_row = SCORES + req.to(tl.int64) * stride_sr + kvh.to(tl.int64) * stride_sh
@@ -710,8 +790,12 @@ def _quest_score_verify_pages_kernel(
             base_m = blk[:, None] * stride_mb + kvh * stride_mh + offs_d[None, :]
             kmax = tl.load(KMAX + base_m, mask=mid[:, None], other=0.0)
             kmin = tl.load(KMIN + base_m, mask=mid[:, None], other=0.0)
-            ub = (tl.dot(q_pos, tl.trans(kmax.to(q_raw.dtype)), out_dtype=tl.float32)
-                  + tl.dot(q_neg, tl.trans(kmin.to(q_raw.dtype)), out_dtype=tl.float32))
+            if NO_TC:
+                ub = (tl.dot(q_pos, tl.trans(kmax.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32)
+                      + tl.dot(q_neg, tl.trans(kmin.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32))
+            else:
+                ub = (tl.dot(q_pos, tl.trans(kmax.to(q_raw.dtype)), out_dtype=tl.float32)
+                      + tl.dot(q_neg, tl.trans(kmin.to(q_raw.dtype)), out_dtype=tl.float32))
             sc_mid = tl.max(tl.where(row_ok[:, None], ub, -1.0e30), axis=0)
         else:
             sc_mid = tl.zeros([BLOCK_P], dtype=tl.float32)
@@ -728,6 +812,7 @@ def _verify_quest_exp2_split_kernel(
     scale_log2, E, BUDGET,
     H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
     S: tl.constexpr, WIDTH: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    NO_TC: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -750,6 +835,8 @@ def _verify_quest_exp2_split_kernel(
     offs_d = tl.arange(0, D)
     q = tl.load(Q + tglob[:, None] * stride_qt + head[:, None] * stride_qh + offs_d[None, :],
                 mask=row_ok[:, None], other=0.0)
+    if NO_TC:
+        q = q.to(tl.float32)
 
     PAGES_PER_TILE: tl.constexpr = BLOCK_N // PAGE
     p_chunk = tl.cdiv(tl.cdiv(BUDGET, S), PAGES_PER_TILE) * PAGES_PER_TILE
@@ -774,7 +861,10 @@ def _verify_quest_exp2_split_kernel(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (offs_n % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
-        s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale_log2
+        if NO_TC:
+            s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
+        else:
+            s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale_log2
         d = qpos[:, None] - kpos[None, :]
         vis = (d >= 0) & k_ok[None, :] & row_ok[:, None]
         min_d = tl.min(tl.where(vis, d, E))
@@ -793,7 +883,10 @@ def _verify_quest_exp2_split_kernel(
         alpha = tl.where(l_i > 0.0, tl.math.exp2(m_i - m_new), 0.0)
         p = tl.math.exp2(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
+        if NO_TC:
+            acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
+        else:
+            acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
         m_i = m_new
 
     slot = (tglob * H + head) * S + split
@@ -808,7 +901,7 @@ def _rel_attn_split_kernel(Q, CACHE, BT, SEQ, QSL, P, ML, ACC,
                            scale, window, E,
                            H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr, S: tl.constexpr,
                            BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, WIDTH: tl.constexpr = 1,
-                           FP8_SOFT: tl.constexpr = False):
+                           FP8_SOFT: tl.constexpr = False, NO_TC: tl.constexpr = False):
     """Decode (one query token per request, 0 for padding): keys of request pid0 / KV head pid1 split in S chunks;
     chunk pid2 writes its unnormalised softmax state (m, l, acc) for the G heads; the sink enters in the reduce."""
     req = tl.program_id(0) // WIDTH
@@ -833,6 +926,8 @@ def _rel_attn_split_kernel(Q, CACHE, BT, SEQ, QSL, P, ML, ACC,
     tglob = q_start.to(tl.int64)
     offs_d = tl.arange(0, D)
     q = tl.load(Q + tglob * stride_qt + head[:, None] * stride_qh + offs_d[None, :], mask=row_ok[:, None], other=0.0)
+    if NO_TC:
+        q = q.to(tl.float32)
     k_end = seq_len
     k_begin = 0
     if window > 0:
@@ -857,7 +952,10 @@ def _rel_attn_split_kernel(Q, CACHE, BT, SEQ, QSL, P, ML, ACC,
         if FP8_SOFT:                                       # uint8 E4M3 bytes: widened in software
             k = _e4m3_soft(k)
             v = _e4m3_soft(v)
-        s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale
+        if NO_TC:
+            s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale
+        else:
+            s = tl.dot(q, tl.trans(k.to(q.dtype)), out_dtype=tl.float32) * scale
         d = ctx - kpos
         vis = (d >= 0) & k_ok
         if window > 0:
@@ -870,7 +968,10 @@ def _rel_attn_split_kernel(Q, CACHE, BT, SEQ, QSL, P, ML, ACC,
         alpha = tl.exp(m_i - m_new)
         p = tl.exp(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
+        if NO_TC:
+            acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
+        else:
+            acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v.to(q.dtype), out_dtype=tl.float32)
         m_i = m_new
     slot = (slot_row.to(tl.int64) * H + head) * S + split
     tl.store(ML + 2 * slot, m_i, mask=rows < G)
@@ -918,6 +1019,7 @@ def _rel_attn_fast_prefill(
     scale2, log2e, window, E, first_kv_head,
     BIAS_HEADS: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    NO_TC: tl.constexpr = False,
 ):
     tile = tl.program_id(0)
     local_kvh = tl.program_id(1)
@@ -942,6 +1044,8 @@ def _rel_attn_fast_prefill(
     offs_d = tl.arange(0, D)
     q = tl.load(Q + tglob[:, None] * stride_qt + head[:, None] * stride_qh + offs_d[None, :],
                 mask=row_ok[:, None], other=0.0)
+    if NO_TC:
+        q = q.to(tl.float32)
     sink_v = tl.load(SINK + tglob * stride_st + head, mask=row_ok, other=0.0).to(tl.float32)
     m_i = sink_v * log2e
     l_i = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
@@ -968,12 +1072,18 @@ def _rel_attn_fast_prefill(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :])
         v = tl.load(base[:, None] + D + offs_d[None, :])
-        s = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * scale2
+        if NO_TC:
+            s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale2
+        else:
+            s = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * scale2
         m_new = tl.maximum(m_i, tl.max(s, axis=1))
         alpha = tl.math.exp2(m_i - m_new)
         p = tl.math.exp2(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v, out_dtype=tl.float32)
+        if NO_TC:
+            acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
+        else:
+            acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v, out_dtype=tl.float32)
         m_i = m_new
 
     # Phase 2: Near / causal tiles (d < E possible or causal boundary).
@@ -985,7 +1095,10 @@ def _rel_attn_fast_prefill(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
-        s = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * scale2
+        if NO_TC:
+            s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale2
+        else:
+            s = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * scale2
         d = qpos[:, None] - kpos[None, :]
         vis = (d >= 0) & k_ok[None, :] & row_ok[:, None]
         if window > 0:
@@ -997,7 +1110,10 @@ def _rel_attn_fast_prefill(
         alpha = tl.math.exp2(m_i - m_new)
         p = tl.math.exp2(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v, out_dtype=tl.float32)
+        if NO_TC:
+            acc = acc * alpha[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
+        else:
+            acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v, out_dtype=tl.float32)
         m_i = m_new
 
     out = acc / l_i[:, None]
@@ -1060,18 +1176,19 @@ def _cached_bias_h_log2(bias: torch.Tensor) -> torch.Tensor:
     return t
 
 
-def tiles_for(md, G: int, tokens: int):
+def tiles_for(md, G: int, tokens: int, block_m: int | None = None):
     fixed = getattr(md, "tiles", None)
     if fixed is not None:
         return fixed
+    bm = BLOCK_M if block_m is None else int(block_m)
     cache = {}
     if md.query_start_loc.is_cuda:
         from .conv_graph import forward_plan_cache
         cache = forward_plan_cache()
-    key = ("attention", id(md), G, tokens)
+    key = ("attention", id(md), G, tokens) if bm == BLOCK_M else ("attention", id(md), G, tokens, bm)
     if key in cache:
         return cache[key]
-    width = BLOCK_M // G
+    width = bm // G
     offsets = md.query_start_loc
     requests = offsets.shape[0] - 1
     counts = (offsets[1:] - offsets[:-1] + width - 1) // width
@@ -1101,6 +1218,187 @@ def bias_table(rel, bias, sink):
 
 def verification_bias_table(rel, bias, sink):
     return torch.cat([bias_table(rel[i:i+1], bias, sink[i:i+1]) for i in range(rel.shape[0])], dim=0)
+
+
+@triton.jit
+def _cublas_attn_online_softmax_kernel(
+    S_PTR, P_PTR, M_PTR, L_PTR, ALPHA_PTR,
+    stride_s, stride_p,
+    q0_pos, k0_pos, tk, scale, win_i, extent, TQ,
+    G: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Pure elementwise online softmax + bias + causal/window mask (ZERO tl.dot -> safe on no-TC TU116)."""
+    row = tl.program_id(0)
+    offs_n = tl.arange(0, BLOCK_N)
+    n_ok = offs_n < tk
+    s_row = S_PTR + row.to(tl.int64) * stride_s + offs_n
+    s = tl.load(s_row, mask=n_ok, other=float("-inf")).to(tl.float32) * scale
+    if HAS_MASK:
+        in_kv = row % (TQ * G)
+        qt = in_kv // G
+        qpos = q0_pos + qt
+        kpos = k0_pos + offs_n
+        d = qpos - kpos
+        vis = n_ok & (d >= 0)
+        if win_i > 0:
+            vis = vis & (d < win_i)
+        if HAS_BIAS:
+            in_e = vis & (d < extent)
+            p_row = P_PTR + row.to(tl.int64) * stride_p
+            pb = tl.load(p_row + tl.where(in_e, d, 0), mask=in_e, other=0.0)
+            s = s + pb
+        s = tl.where(vis, s, float("-inf"))
+    else:
+        s = tl.where(n_ok, s, float("-inf"))
+
+    m_old = tl.load(M_PTR + row)
+    l_old = tl.load(L_PTR + row)
+    m_blk = tl.max(s, axis=0)
+    m_new = tl.maximum(m_old, m_blk)
+    alpha = tl.exp(m_old - m_new)
+    p = tl.where(s > float("-inf"), tl.exp(s - m_new), 0.0)
+    l_new = l_old * alpha + tl.sum(p, axis=0)
+    tl.store(M_PTR + row, m_new)
+    tl.store(L_PTR + row, l_new)
+    tl.store(ALPHA_PTR + row, alpha)
+    tl.store(s_row, p.to(S_PTR.dtype.element_ty), mask=n_ok)
+
+
+def _rel_attention_prefill_cublas_fp32(
+    q, rel, sink, bias, cache, md, scale: float, window, extent: int,
+    k_contig, v_contig, out: torch.Tensor, *, use_fp16_tc: bool = False,
+) -> torch.Tensor:
+    """Exact tiled cuBLAS FlashAttention for Turing sm_75 (FP16 HMMA on RTX 20xx, FP32 SGEMM on GTX 16xx).
+
+    Avoids Triton's sm_75 MMA/FP32 register-spill cliffs (10x faster on GTX 1660S, ~50x faster on RTX 2060!).
+    """
+    dev = q.device
+    T, H, D = q.shape
+    Hkv = cache.shape[1]
+    G = H // Hkv
+    page = cache.shape[2]
+    win_i = int(window or 0)
+    n_rel = rel.shape[-1]
+    bt = md.block_table
+    qsl_cpu = getattr(md, "query_start_loc_cpu", None)
+    seq_cpu = getattr(md, "seq_lens_cpu", None)
+    qsl = qsl_cpu.tolist() if isinstance(qsl_cpu, torch.Tensor) else (list(qsl_cpu) if qsl_cpu is not None else md.query_start_loc.cpu().tolist())
+    sls = seq_cpu.tolist() if isinstance(seq_cpu, torch.Tensor) else (list(seq_cpu) if seq_cpu is not None else md.seq_lens.cpu().tolist())
+    num_reqs = len(qsl) - 1
+
+    bias_f = bias.float().contiguous()
+    use_contig_all = (
+        getattr(md, "all_zero_ctx", False) and k_contig is not None and v_contig is not None
+        and k_contig.shape[0] >= T and v_contig.shape[0] >= T
+    )
+    TQ = 128
+    TK = 1024
+    k_scale = 1.0 if use_fp16_tc else float(scale)
+
+    for r in range(num_reqs):
+        q_start = int(qsl[r])
+        q_len = int(qsl[r + 1]) - q_start
+        if q_len <= 0:
+            continue
+        seq_len = int(sls[r])
+        ctx = seq_len - q_len
+        use_contig = use_contig_all and ctx == 0
+
+        for q0 in range(0, q_len, TQ):
+            q1 = min(q0 + TQ, q_len)
+            tq = q1 - q0
+            rows = Hkv * tq * G
+            if use_fp16_tc:
+                # Pre-scale q by 1/sqrt(D) before FP16 HMMA bmm so scores stay in [-20, 20] (zero FP16 overflow).
+                q_blk = (
+                    (q[q_start + q0 : q_start + q1].float() * float(scale)).to(torch.float16)
+                    .view(tq, Hkv, G, D).permute(1, 0, 2, 3)
+                    .reshape(Hkv, tq * G, D).contiguous()
+                )
+            else:
+                q_blk = (
+                    q[q_start + q0 : q_start + q1].float()
+                    .view(tq, Hkv, G, D).permute(1, 0, 2, 3)
+                    .reshape(Hkv, tq * G, D).contiguous()
+                )
+            m_i = (
+                sink[q_start + q0 : q_start + q1].float()
+                .view(tq, Hkv, G).permute(1, 0, 2)
+                .reshape(rows).contiguous()
+            )
+            l_i = torch.ones((rows,), dtype=torch.float32, device=dev)
+            alpha = torch.empty((rows,), dtype=torch.float32, device=dev)
+            acc = torch.zeros((Hkv, tq * G, D), dtype=torch.float32, device=dev)
+
+            k_end = ctx + q1
+            k_begin = max(0, ctx + q0 - win_i + 1) if win_i > 0 else 0
+            P_blk = None
+
+            for k0 in range(k_begin, k_end, TK):
+                k1 = min(k0 + TK, k_end)
+                tk = k1 - k0
+                if use_contig:
+                    if use_fp16_tc:
+                        k_blk = k_contig[q_start + k0 : q_start + k1].to(torch.float16).transpose(0, 1).contiguous()
+                        v_blk = v_contig[q_start + k0 : q_start + k1].to(torch.float16).transpose(0, 1).contiguous()
+                    else:
+                        k_blk = k_contig[q_start + k0 : q_start + k1].float().transpose(0, 1).contiguous()
+                        v_blk = v_contig[q_start + k0 : q_start + k1].float().transpose(0, 1).contiguous()
+                else:
+                    p0 = k0 // page
+                    p1 = (k1 + page - 1) // page
+                    k_pages = bt[r, p0:p1].long()
+                    kv_flat = cache.index_select(0, k_pages).permute(1, 0, 2, 3).reshape(Hkv, (p1 - p0) * page, 2 * D)
+                    off = k0 - p0 * page
+                    kv_slice = kv_flat[:, off : off + tk, :]
+                    if use_fp16_tc:
+                        if kv_slice.dtype != torch.float16:
+                            kv_slice = kv_slice.to(torch.float16)
+                    else:
+                        kv_slice = kv_slice.float()
+                    k_blk = kv_slice[:, :, :D].contiguous()
+                    v_blk = kv_slice[:, :, D:].contiguous()
+
+                # Batched cuBLAS GEMM: 19.4 TF FP16 HMMA (FP32 accum) on RTX 20xx, 2.33 TF FP32 SGEMM on GTX 16xx!
+                s = torch.bmm(q_blk, k_blk.transpose(1, 2))
+
+                d_min = (ctx + q0) - (k1 - 1)
+                d_max = (ctx + q1 - 1) - k0
+                need_bias = (extent > 0) and (d_min < extent)
+                need_mask = need_bias or (d_min < 0) or (win_i > 0 and d_max >= win_i)
+                if need_bias and P_blk is None:
+                    rel_h = (
+                        rel[q_start + q0 : q_start + q1].float()
+                        .view(tq, Hkv, G, n_rel).permute(1, 0, 2, 3)
+                        .reshape(rows, n_rel).contiguous()
+                    )
+                    P_blk = torch.mm(rel_h, bias_f.t())
+
+                bn = triton.next_power_of_2(max(16, tk))
+                s2d = s.view(rows, tk)
+                _cublas_attn_online_softmax_kernel[(rows,)](
+                    s2d,
+                    P_blk if need_bias else s2d,
+                    m_i, l_i, alpha,
+                    s2d.stride(0), P_blk.stride(0) if need_bias else 0,
+                    ctx + q0, k0, tk, k_scale, win_i, int(extent), tq,
+                    G=G, HAS_MASK=need_mask, HAS_BIAS=need_bias, BLOCK_N=bn,
+                    num_warps=4,
+                )
+                acc.mul_(alpha.view(Hkv, tq * G, 1))
+                if use_fp16_tc:
+                    acc.add_(torch.bmm(s, v_blk).float())
+                else:
+                    acc.baddbmm_(s, v_blk)
+
+            out[q_start + q0 : q_start + q1] = (
+                (acc / l_i.view(Hkv, tq * G, 1))
+                .view(Hkv, tq, G, D).permute(1, 0, 2, 3).reshape(tq, H, D)
+            )
+    return out
 
 
 def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float, window, extent: int,
@@ -1141,9 +1439,11 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
     quest_budget_cfg = int(os.environ.get("KAILLM_QUEST_BUDGET", default_q_budget))
     quest_sink_cfg = int(os.environ.get("KAILLM_QUEST_SINK_PAGES", default_q_sink))
     quest_local_cfg = int(os.environ.get("KAILLM_QUEST_LOCAL_PAGES", default_q_local))
+    no_tc = not blackwell.has_tensor_cores(q.device)
+    is_turing = blackwell.is_turing(q.device)
     cuda_g3_ok = (
         blackwell.enabled(q) and H == 24 and Hkv == 8 and D == 128 and extent == 1024
-        and cache.dtype == torch.bfloat16 and cache.shape[2] == 16
+        and cache.dtype in (torch.bfloat16, torch.float16) and cache.shape[2] == 16
         and not getattr(md, "one_pass_decode", False) and not chima_verifier.active()
         and fast_ok
     )
@@ -1157,7 +1457,8 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
             return flash_quest_decode_g3(q, rel, sink, bias, cache, sel_pages, md, float(scale), extent, budget)
         if not (use_quest and bt.shape[1] > quest_budget_cfg):
             return flash_decode_g3(q, rel, sink, bias, cache, md, float(scale), window, extent)
-    if (cuda_g3_ok and not blackwell.is_gb10(q.device)
+    ampere_3090 = blackwell.is_ampere(q.device) and blackwell.sm_count(q.device) >= 80
+    if (cuda_g3_ok and not blackwell.is_gb10(q.device) and not ampere_3090
             and serial_attention and SPLITS > 1 and 2 <= width <= 8 and md.max_query_len <= 8
             and os.getenv("KAILLM_INKLING_CUDA_ATTN_VERIFY", "1") != "0"):
         from .attn_cuda import flash_verify_g3, quest_score_g3
@@ -1171,12 +1472,13 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                                        width, sel_pages=sel_pages, budget=budget)
         elif not (use_quest and bt.shape[1] > quest_budget_cfg):
             # Roofline-optimal dispatch: CUDA G=3 Page-in-SMEM wins 1.75-1.87x on SWA (22/28 layers) & short ctx;
-            # Triton BF16 Tensor Cores win on long full-attention verify (86% of peak GDDR7 BW at 57k).
+            # on Turing sm_75 (both RTX 20xx & GTX 16xx), always prefer pure-SIMT flash_verify_g3 over Triton!
+            # Triton BF16 Tensor Cores win on long full-attention verify on Ampere/Blackwell.
             max_seq = int(getattr(md, "max_seq_len", 0) or 0)
-            if win_i > 0 or (0 < max_seq <= 1536):
+            if no_tc or is_turing or win_i > 0 or (0 < max_seq <= 1536):
                 return flash_verify_g3(q, rel, sink, bias, cache, md, float(scale), window, extent, width)
 
-    qdt = torch.bfloat16 if fp8 and not FP8_QUERIES else (torch.float8_e4m3fn if fp8 else cache.dtype)
+    qdt = (torch.float16 if is_turing else torch.bfloat16) if fp8 and not FP8_QUERIES else (torch.float8_e4m3fn if fp8 else cache.dtype)
     q = q.contiguous()
     if q.dtype != qdt:
         q = q.to(qdt)
@@ -1199,7 +1501,8 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     q.stride(0), q.stride(1), quest_kmin.stride(0), quest_kmin.stride(1),
                     bt.stride(0), scores.stride(0), scores.stride(1), bt.shape[1],
                     SINK_P=sink_p, LOCAL_P=local_p, G=G, D=D, PAGE=16, S=score_s,
-                    BLOCK_M=max(16, triton.next_power_of_2(G)), BLOCK_P=64, num_warps=4, num_stages=2)
+                    BLOCK_M=max(16, triton.next_power_of_2(G)), BLOCK_P=64, NO_TC=no_tc,
+                    num_warps=4, num_stages=1 if no_tc else 2)
                 sel_pages = torch.topk(scores, k=budget, dim=-1, sorted=False).indices.to(torch.int32)
                 S = 16 if requests <= 2 else (8 if requests <= 8 else 4)
                 ml = torch.empty(requests, H, S, 2, dtype=torch.float32, device=q.device)
@@ -1211,7 +1514,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     sel_pages.stride(0), sel_pages.stride(1),
                     float(scale) * LOG2E, int(extent), budget,
                     H=H, G=G, D=D, PAGE=16, S=S, BLOCK_M=max(16, triton.next_power_of_2(G)), BLOCK_N=64,
-                    num_warps=4, num_stages=2)
+                    NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
                 _decode_exp2_reduce[(requests, H)](
                     ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                     H=H, D=D, S=S, num_warps=4)
@@ -1221,7 +1524,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                 bn = 64
             else:
                 S = 32 if requests <= 2 else 16
-                bn = 128 if requests <= 2 else 64
+                bn = 64 if is_turing else (128 if requests <= 2 else 64)
             ml = torch.empty(requests, H, S, 2, dtype=torch.float32, device=q.device)
             acc = torch.empty(requests, H, S, D, dtype=torch.float32, device=q.device)
             _decode_exp2_split_kernel[(requests, Hkv, S)](
@@ -1230,7 +1533,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                 cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
                 float(scale) * LOG2E, win_i, int(extent),
                 H=H, G=G, D=D, PAGE=cache.shape[2], S=S, BLOCK_M=max(16, triton.next_power_of_2(G)), BLOCK_N=bn,
-                num_warps=4, num_stages=2)
+                NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
             _decode_exp2_reduce[(requests, H)](
                 ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                 H=H, D=D, S=S, num_warps=4)
@@ -1253,7 +1556,8 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     q.stride(0), q.stride(1), quest_kmin.stride(0), quest_kmin.stride(1),
                     bt.stride(0), scores.stride(0), scores.stride(1), bt.shape[1],
                     SINK_P=sink_p, LOCAL_P=local_p, G=G, D=D, PAGE=16, S=score_s,
-                    WIDTH=width, BLOCK_M=bm_v, BLOCK_P=64, num_warps=4, num_stages=2)
+                    WIDTH=width, BLOCK_M=bm_v, BLOCK_P=64, NO_TC=no_tc,
+                    num_warps=4, num_stages=1 if no_tc else 2)
                 sel_pages = torch.topk(scores, k=budget, dim=-1, sorted=False).indices.to(torch.int32)
                 S = 16 if requests <= 2 else (8 if requests <= 8 else 4)
                 ml = torch.empty(T, H, S, 2, dtype=torch.float32, device=q.device)
@@ -1265,20 +1569,29 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     sel_pages.stride(0), sel_pages.stride(1),
                     float(scale) * LOG2E, int(extent), budget,
                     H=H, G=G, D=D, PAGE=16, S=S, WIDTH=width, BLOCK_M=bm_v, BLOCK_N=64,
-                    num_warps=4, num_stages=2)
+                    NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
                 _verify_fused_exp2_reduce[(requests * width, H)](
                     ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                     H=H, D=D, S=S, WIDTH=width, num_warps=4)
                 return out
             gb10 = blackwell.is_gb10(q.device)
-            if win_i > 0:
-                S = 16 if requests <= 2 else 8
-            elif gb10:
-                S = 16 if requests <= 2 else 8
+            if ampere_3090:
+                # RTX 3090 (82 SMs): Triton BF16 TC verify beats CUDA flash_verify_g3 1.9-3.9x on SWA and full
+                if win_i > 0:
+                    S = 16 if requests <= 2 else 8
+                    nw_v = 8 if requests == 1 else 4
+                else:
+                    S = 32
+                    nw_v = 4
             else:
-                S = 32 if requests <= 2 else 16
-            nw_v = 8 if (gb10 and win_i == 0) else 4
-            bn_v = 128 if (bm_v == 16 and win_i == 0 and requests <= 2) else 64
+                if win_i > 0:
+                    S = 16 if requests <= 2 else 8
+                elif gb10:
+                    S = 16 if requests <= 2 else 8
+                else:
+                    S = 32 if requests <= 2 else 16
+                nw_v = 8 if (gb10 and win_i == 0) else 4
+            bn_v = 64 if is_turing else (128 if (bm_v == 16 and win_i == 0 and requests <= 2) else 64)
             ml = torch.empty(T, H, S, 2, dtype=torch.float32, device=q.device)
             acc = torch.empty(T, H, S, D, dtype=torch.float32, device=q.device)
             _verify_fused_exp2_split_kernel[(requests, Hkv, S)](
@@ -1287,7 +1600,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                 cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
                 float(scale) * LOG2E, win_i, int(extent),
                 H=H, G=G, D=D, PAGE=cache.shape[2], S=S, WIDTH=width, BLOCK_M=bm_v, BLOCK_N=bn_v,
-                num_warps=nw_v, num_stages=2)
+                NO_TC=no_tc, num_warps=nw_v, num_stages=1 if no_tc else 2)
             _verify_fused_exp2_reduce[(requests * width, H)](
                 ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                 H=H, D=D, S=S, WIDTH=width, num_warps=4)
@@ -1311,22 +1624,36 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
             q.stride(0), q.stride(1), cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
             float(scale), win_i, int(extent),
             H=H, G=G, D=D, PAGE=cache.shape[2], S=S, BLOCK_M=block_m, BLOCK_N=BLOCK_N, WIDTH=width,
-            FP8_SOFT=soft, num_warps=4, num_stages=2)
+            FP8_SOFT=soft, NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
         _rel_attn_split_reduce[(requests * width, H)](ml, acc, md.query_start_loc, out, out.stride(0), out.stride(1),
                                                       H=H, D=D, S=S, WIDTH=width, num_warps=4)
         return out
 
-    # Fast prefill path (Blackwell BF16: contiguous zero-ctx or paged ctx > 0, FP16 P + exp2 + Phase-1 skip bias)
+    if ((no_tc or is_turing) and not decode and not serial_attention and not fp8 and T >= 16
+            and cache.dtype in (torch.bfloat16, torch.float16) and not chima_verifier.active()
+            and not torch.cuda.is_current_stream_capturing()
+            and os.getenv("KAILLM_INKLING_TURING_CUBLAS_ATTN", os.getenv("KAILLM_INKLING_NOTC_CUBLAS_ATTN", "1")) != "0"):
+        return _rel_attention_prefill_cublas_fp32(
+            q, rel, sink, bias, cache, md, float(scale), window, int(extent),
+            k_contig, v_contig, out, use_fp16_tc=(not no_tc),
+        )
+
+    # Fast prefill path (Blackwell/Ampere/Turing: contiguous zero-ctx or paged ctx > 0, FP16 P + exp2 + Phase-1 skip bias)
+    # RTX 3090 (sm_86, 99 KB SMEM) & Turing (sm_75, 64 KB SMEM): BM=32 BN=64 w4 fits SMEM cleanly
+    pf_bm, pf_bn, pf_nw = (32, 64, 4) if (ampere_3090 or is_turing) else (BLOCK_M, 128, 8)
+    pf_stages = 1 if no_tc else 2
     tiles = tiles_for(md, G, T)
-    block_m = max(16, triton.next_power_of_2(G)) if serial_attention else BLOCK_M
+    block_m = max(16, triton.next_power_of_2(G)) if serial_attention else (32 if is_turing else BLOCK_M)
     if (blackwell.enabled(q) and fast_ok and not decode and not serial_attention
-            and cache.dtype == torch.bfloat16
+            and cache.dtype in (torch.bfloat16, torch.float16)
             and os.getenv("KAILLM_INKLING_FAST_PREFILL_ATTN", "1") != "0"):
+        if pf_bm != BLOCK_M:
+            tiles = tiles_for(md, G, T, block_m=pf_bm)
         bias_h_l2 = _cached_bias_h_log2(bias)
         sink_c = sink if sink.stride(-1) == 1 else sink.contiguous()
         bytes_per_kv_head = max(1, T * G * extent * 2)
         total_mem = blackwell.total_memory_bytes(q.device) or torch.cuda.get_device_properties(q.device).total_memory
-        bias_budget = PREFILL_BIAS_BYTES_FP16 if total_mem >= 24 * (1024 ** 3) else ((16 << 20) if total_mem <= 12 * (1024 ** 3) else (32 << 20))
+        bias_budget = PREFILL_BIAS_BYTES_FP16 if total_mem >= 22 * (1024 ** 3) else ((16 << 20) if total_mem <= 12 * (1024 ** 3) else (32 << 20))
         group = min(Hkv, max(1, bias_budget // bytes_per_kv_head))
         use_contig = (getattr(md, "all_zero_ctx", False) and k_contig is not None and v_contig is not None
                       and k_contig.dtype == q.dtype and v_contig.dtype == q.dtype)
@@ -1340,18 +1667,20 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     q.stride(0), q.stride(1), k_contig.stride(0), k_contig.stride(1),
                     v_contig.stride(0), v_contig.stride(1), sink_c.stride(0), out.stride(0), out.stride(1),
                     float(scale) * LOG2E, win_i, int(extent), first,
-                    BIAS_HEADS=count * G, G=G, D=D, BLOCK_M=BLOCK_M, BLOCK_N=128,
-                    num_warps=8, num_stages=2)
+                    BIAS_HEADS=count * G, G=G, D=D, BLOCK_M=pf_bm, BLOCK_N=pf_bn,
+                    NO_TC=no_tc, num_warps=pf_nw, num_stages=pf_stages)
             else:
                 _prefill_paged_exp2_kernel[(tiles.shape[0], count)](
                     q, sink_c, P, cache, bt, md.seq_lens, md.query_start_loc, tiles, out,
                     q.stride(0), q.stride(1), sink_c.stride(0),
                     cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0), out.stride(0), out.stride(1),
                     float(scale) * LOG2E, win_i, int(extent), first,
-                    BIAS_HEADS=count * G, G=G, D=D, PAGE=cache.shape[2], BLOCK_M=BLOCK_M, BLOCK_N=128,
-                    num_warps=8, num_stages=2)
+                    BIAS_HEADS=count * G, G=G, D=D, PAGE=cache.shape[2], BLOCK_M=pf_bm, BLOCK_N=pf_bn,
+                    NO_TC=no_tc, num_warps=pf_nw, num_stages=pf_stages)
             del P
         return out
+    if block_m != BLOCK_M and not serial_attention:
+        tiles = tiles_for(md, G, T, block_m=block_m)
     bytes_per_kv_head = max(1, T * G * (extent + 1) * 4)
     group = Hkv if decode else min(Hkv, max(1, (64 << 20) // bytes_per_kv_head))
     for first in range(0, Hkv, group):
@@ -1363,6 +1692,6 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
             q.stride(0), q.stride(1), cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
             out.stride(0), out.stride(1), float(scale), win_i, int(extent), first,
             BIAS_HEADS=count * G, G=G, D=D, PAGE=cache.shape[2], BLOCK_M=block_m, BLOCK_N=BLOCK_N,
-            FP8_SOFT=soft, num_warps=4, num_stages=2)
+            FP8_SOFT=soft, NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
         del P  # The next GEMM can reuse this group's workspace on the same CUDA stream.
     return out

@@ -325,12 +325,16 @@ def combine_fused(y: torch.Tensor, weights: torch.Tensor, scale: torch.Tensor | 
 def control_prefill_fused(cur: torch.Tensor, message: torch.Tensor, down: torch.Tensor,
                           gain: torch.Tensor, forget: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Fused prefill loop controller (T > 32): FP16 TC down + fused TC gain/forget & tanh epilogue."""
+    from . import blackwell
     from .glue_cuda import rms_concat_f16_cuda
     T, D = cur.shape
     R = down.shape[0]
-    out = torch.empty((T, D), dtype=torch.float32, device=cur.device)
     if T == 0:
-        return out
+        return torch.empty((0, D), dtype=torch.float32, device=cur.device)
+    if not blackwell.has_tensor_cores(cur.device):
+        from . import ref as _ref
+        return _ref.control(cur, message, down, gain, forget, eps)
+    out = torch.empty((T, D), dtype=torch.float32, device=cur.device)
     x_pair = rms_concat_f16_cuda(cur, message, eps)
     down_h = down.half().contiguous()
     g = torch.nn.functional.linear(x_pair, down_h)

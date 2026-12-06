@@ -41,10 +41,15 @@ def parser():
     result.add_argument("--lookup-max", type=positive, default=8)
     result.add_argument("--tokenizer")
     result.add_argument("--hf-config-path")
+    result.add_argument("--ple", metavar="ENGRAM_FILE",
+                        help="External Qwen4 PLE/Engram table (.gguf or .gguf_file; sets KAILLM_QWEN4_PLE)")
     result.add_argument("--tool-call-parser", help="Select the vLLM chat tool call parser")
     result.add_argument("--enable-auto-tool-choice", action=argparse.BooleanOptionalAction,
-                        help="Enable automatic tool choice. Defaults to enabled for the standard LFM3 chat template.")
-    result.add_argument("--reasoning-parser", help="Select the vLLM chat reasoning parser")
+                        help="Enable automatic tool choice. Defaults to enabled for the standard LFM3 and Inkling chat templates.")
+    result.add_argument("--reasoning-parser",
+                        help="Select the vLLM chat reasoning parser (use 'none' to disable family defaults)")
+    result.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=False,
+                        help="Enable vLLM automatic prefix caching (multi-turn KV reuse; vLLM auto-aligns Inkling conv cache)")
     result.add_argument("--served-model-name")
     result.add_argument("--host", default="127.0.0.1")
     result.add_argument("--port", type=positive, default=8000)
@@ -122,20 +127,32 @@ def dspine_speculative_config(args):
 
 
 def chat_options(args, family, forwarded):
-    """Use the XML and thinking parsers with the standard LFM3 chat template."""
+    """Use the built-in tool and reasoning parsers with the standard LFM3 / Inkling chat templates."""
     overrides = {option.split("=", 1)[0] for option in forwarded}
-    lfm3_chat = (family.get("architecture") == "lfm3"
+    arch = family.get("architecture")
+    lfm3_chat = (arch == "lfm3"
                  and args.tokenizer in (None, serving_defaults.LFM3_TOKENIZER)
                  and "--chat-template" not in overrides)
+    inkling_chat = (arch in ("inkling2_loop", "inkling2")
+                    and args.tokenizer is None
+                    and "--chat-template" not in overrides)
+    qwen4_chat = (arch == "qwen4exp"
+                  and args.tokenizer is None
+                  and "--chat-template" not in overrides)
     command = []
 
     auto_tool_choice = getattr(args, "enable_auto_tool_choice", None)
     tool_parser = getattr(args, "tool_call_parser", None)
     reasoning_parser = getattr(args, "reasoning_parser", None)
-    if auto_tool_choice is None and lfm3_chat:
+    if auto_tool_choice is None and (lfm3_chat or inkling_chat or qwen4_chat):
         auto_tool_choice = True
-    if lfm3_chat and reasoning_parser is None:
-        reasoning_parser = "qwen3"
+    if reasoning_parser is None:
+        if lfm3_chat or qwen4_chat:
+            reasoning_parser = "qwen3"
+        elif inkling_chat:
+            reasoning_parser = "inkling"
+    elif reasoning_parser.lower() in ("none", "off"):
+        reasoning_parser = None
 
     # The explicit vLLM escape hatch continues to take precedence.
     tool_switches = {"--enable-auto-tool-choice", "--no-enable-auto-tool-choice"}
@@ -143,8 +160,11 @@ def chat_options(args, family, forwarded):
         command.append("--enable-auto-tool-choice" if auto_tool_choice else "--no-enable-auto-tool-choice")
     tools_enabled = ("--enable-auto-tool-choice" in overrides
                      or auto_tool_choice and "--no-enable-auto-tool-choice" not in overrides)
-    if lfm3_chat and tools_enabled and tool_parser is None:
-        tool_parser = "qwen3_xml"
+    if tools_enabled and tool_parser is None:
+        if lfm3_chat or qwen4_chat:
+            tool_parser = "qwen3_xml"
+        elif inkling_chat:
+            tool_parser = "inkling"
     if tool_parser is not None and "--tool-call-parser" not in overrides:
         command.extend(["--tool-call-parser", tool_parser])
     if reasoning_parser is not None and "--reasoning-parser" not in overrides:
@@ -272,17 +292,37 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         and os.getenv("KAILLM_INKLING_ATTN", "auto") in ("auto", "triton")
     ):
         additional_config["inkling_ordinary_pair_attention"] = True
+    forwarded = [str(x) for x in json.loads(getattr(args, "extra_vllm_args", None) or "[]")]
+    overrides = {option.split("=", 1)[0] for option in forwarded}
+    prefix_caching = bool(getattr(args, "enable_prefix_caching", False))
+    if "--enable-prefix-caching" in overrides:
+        prefix_caching = True
+    elif "--no-enable-prefix-caching" in overrides:
+        prefix_caching = False
+    prefix_flags = []
+    if {"--enable-prefix-caching", "--no-enable-prefix-caching"}.isdisjoint(overrides):
+        prefix_flags.append("--enable-prefix-caching" if prefix_caching else "--no-enable-prefix-caching")
+    is_sm75 = (
+        selected.get("environment", {}).get("VLLM_GGUF_YAQA_CUDA_ARCH") == "sm75"
+        or getattr(args, "compute_capability", None) == "7.5"
+    )
+    default_dtype = "float16" if is_sm75 else "bfloat16"
+    dtype_flags = () if "--dtype" in overrides else ("--dtype", default_dtype)
+    skip_triton_attn = (
+        str(getattr(args, "kv_cache_dtype", "auto")).startswith(("turboquant_", "ultraquant_"))
+        or family.get("architecture") == "qwen4exp"
+    )
     command = [
         executable, "-m", "vllm.entrypoints.cli.main", "serve", args.model,
         "--host", args.host, "--port", str(args.port),
-        "--quantization", "gguf", "--load-format", "gguf", "--dtype", "bfloat16",
-        *(() if str(getattr(args, "kv_cache_dtype", "auto")).startswith(("turboquant_", "ultraquant_"))
+        "--quantization", "gguf", "--load-format", "gguf", *dtype_flags,
+        *(() if skip_triton_attn
           else ("--attention-config", json.dumps({"backend": "TRITON_ATTN"}))),   # packed KV: vLLM picks its backend
         "--kv-cache-dtype", getattr(args, "kv_cache_dtype", "auto") or "auto", "--mamba-cache-dtype", "auto",
         "--max-num-seqs", str(args.max_num_seqs),
         "--max-num-batched-tokens", str(args.max_num_batched_tokens),
         "--async-scheduling", "--long-prefill-token-threshold", "0",
-        "--no-enable-prefix-caching",
+        *prefix_flags,
         *(("--language-model-only",) if os.getenv("KAILLM_BENCHMARK_GRAPH_DIR") else ()),
         "--kv-cache-memory-bytes", str(args.kv_cache_memory_bytes),
         "--gpu-memory-utilization", str(args.gpu_memory_utilization),
@@ -302,7 +342,6 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         command += ["--speculative-config", json.dumps(spec)]
     if getattr(args, "kv_cache_dtype_skip_layers", None):
         command += ["--kv-cache-dtype-skip-layers", *args.kv_cache_dtype_skip_layers.split(",")]
-    forwarded = [str(x) for x in json.loads(getattr(args, "extra_vllm_args", None) or "[]")]
     command += chat_options(args, family, forwarded) + forwarded
     environment = dict(selected["environment"])
     environment.update(family.get("environment", {}))
@@ -321,6 +360,11 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         environment["CUDA_VISIBLE_DEVICES"] = args.device
     if args.cpu_cache_dir is not None:
         environment["VLLM_GGUF_YAQA_PREFILL_CPU_CACHE_DIR"] = args.cpu_cache_dir
+    if getattr(args, "ple", None):
+        ple_path = Path(args.ple).expanduser()
+        environment["KAILLM_QWEN4_PLE"] = (
+            os.path.abspath(ple_path) if ple_path.is_file() else str(args.ple)
+        )
     tmb_raw = getattr(args, "trust_me_bro", 0)
     tmb_level = int(tmb_raw) if isinstance(tmb_raw, (bool, int)) else 0
     if tmb_level >= 1:

@@ -8,10 +8,12 @@
 //   5. gate_attn_cuda: fused att * sigmoid(gate) -> bf16.
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 namespace {
 
@@ -85,6 +87,108 @@ __device__ __forceinline__ void load8_bf16(const __nv_bfloat16* p, float (&v)[8]
   }
 }
 
+__device__ __forceinline__ void load8_f16(const __half* p, float (&v)[8]) {
+  const uint4 raw = *reinterpret_cast<const uint4*>(p);
+  const __half2* h = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f = __half22float2(h[i]);
+    v[2 * i] = f.x;
+    v[2 * i + 1] = f.y;
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void load8_16(const T* p, float (&v)[8]) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    load8_bf16(p, v);
+  } else {
+    load8_f16(p, v);
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ float scalar16_to_f32(T x) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    return __bfloat162float(x);
+  } else if constexpr (std::is_same_v<T, __half>) {
+    return __half2float(x);
+  } else {
+    return x;
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ T f32_to_16(float x) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    return __float2bfloat16_rn(x);
+  } else {
+    return __float2half_rn(x);
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void load4_16_scaled(const T* p, float scale, float (&v)[4]) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(p);
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    const float2 f0 = __bfloat1622float2(h[0]);
+    const float2 f1 = __bfloat1622float2(h[1]);
+    v[0] = f0.x * scale; v[1] = f0.y * scale; v[2] = f1.x * scale; v[3] = f1.y * scale;
+  } else {
+    const __half2* h = reinterpret_cast<const __half2*>(&raw);
+    const float2 f0 = __half22float2(h[0]);
+    const float2 f1 = __half22float2(h[1]);
+    v[0] = f0.x * scale; v[1] = f0.y * scale; v[2] = f1.x * scale; v[3] = f1.y * scale;
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void load4_16(const T* p, float (&v)[4]) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(p);
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    const float2 f0 = __bfloat1622float2(h[0]);
+    const float2 f1 = __bfloat1622float2(h[1]);
+    v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+  } else {
+    const __half2* h = reinterpret_cast<const __half2*>(&raw);
+    const float2 f0 = __half22float2(h[0]);
+    const float2 f1 = __half22float2(h[1]);
+    v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void store4_16(T* p, const float (&v)[4]) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    __nv_bfloat162 o[2];
+    o[0] = __floats2bfloat162_rn(v[0], v[1]);
+    o[1] = __floats2bfloat162_rn(v[2], v[3]);
+    *reinterpret_cast<uint2*>(p) = *reinterpret_cast<const uint2*>(o);
+  } else {
+    __half2 o[2];
+    o[0] = __floats2half2_rn(v[0], v[1]);
+    o[1] = __floats2half2_rn(v[2], v[3]);
+    *reinterpret_cast<uint2*>(p) = *reinterpret_cast<const uint2*>(o);
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void store8_16(T* p, const float (&v)[8]) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    __nv_bfloat162 o[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) o[i] = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
+    *reinterpret_cast<uint4*>(p) = *reinterpret_cast<const uint4*>(o);
+  } else {
+    __half2 o[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) o[i] = __floats2half2_rn(v[2 * i], v[2 * i + 1]);
+    *reinterpret_cast<uint4*>(p) = *reinterpret_cast<const uint4*>(o);
+  }
+}
+
 __device__ __forceinline__ void load8_f32(const float* p, float (&v)[8]) {
   const float4 a = reinterpret_cast<const float4*>(p)[0];
   const float4 b = reinterpret_cast<const float4*>(p)[1];
@@ -93,14 +197,14 @@ __device__ __forceinline__ void load8_f32(const float* p, float (&v)[8]) {
 }
 
 // ============================================================================
-// 1. Skinny BF16 GEMV: y [M, N] bf16 = x [M, K] bf16 @ w [N, K]^T bf16
-//    Optimized for K=2304 (288 threads = 9 warps, 1 uint4=8 bf16/thread -> 0 loops!)
-//    Grid: (N,) — reads weight row ONCE across all M <= 8 tokens!
+// 1. Skinny BF16/FP16 GEMV: y [M, N] = x [M, K] @ w [N, K]^T
+//    Optimized for K=2304 (288 threads = 9 warps, 1 uint4=8 elems/thread -> 0 loops!)
+//    Grid: (N,) — reads weight row ONCE across all M <= 16 tokens!
 // ============================================================================
-template <int MAX_M>
+template <typename T16, int MAX_M>
 __global__ void __launch_bounds__(288)
-skinny_bf16_gemv_2304_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
-                             __nv_bfloat16* __restrict__ y, int M, int N, int x_stride) {
+skinny_bf16_gemv_2304_kernel(const T16* __restrict__ x, const T16* __restrict__ w,
+                             T16* __restrict__ y, int M, int N, int x_stride) {
   __shared__ float sm[9][MAX_M];
   const int n = blockIdx.x;
   const int tid = threadIdx.x;  // 0..287
@@ -110,7 +214,7 @@ skinny_bf16_gemv_2304_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfl
 
   // Load weight row once (128-bit coalesced!)
   float wv[8];
-  load8_bf16(w + size_t(n) * 2304 + k0, wv);
+  load8_16(w + size_t(n) * 2304 + k0, wv);
 
   pdl_wait();
 
@@ -122,7 +226,7 @@ skinny_bf16_gemv_2304_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfl
   for (int m = 0; m < MAX_M; ++m) {
     if (m < M) {
       float xv[8];
-      load8_bf16(x + size_t(m) * x_stride + k0, xv);
+      load8_16(x + size_t(m) * x_stride + k0, xv);
       float s = 0.f;
 #pragma unroll
       for (int i = 0; i < 8; ++i) s = fmaf(xv[i], wv[i], s);
@@ -142,7 +246,7 @@ skinny_bf16_gemv_2304_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfl
     float tot = 0.f;
 #pragma unroll
     for (int ww = 0; ww < 9; ++ww) tot += sm[ww][lane];
-    y[size_t(lane) * N + n] = __float2bfloat16_rn(tot);
+    y[size_t(lane) * N + n] = f32_to_16<T16>(tot);
   }
   pdl_trigger();
 }
@@ -458,9 +562,10 @@ mix_fused_2304_kernel(StatePtrs sp, int S, const float* __restrict__ query,
 // ============================================================================
 // 4. Fused RMS Pair (D=2304) + Fused Router GEMV + Exact TopK-8 (E=128)
 // ============================================================================
+template <typename OutT>
 __global__ void __launch_bounds__(288)
 rms_pair_2304_kernel(const float* __restrict__ x, const float* __restrict__ w,
-                     float* __restrict__ y_f32, __nv_bfloat16* __restrict__ y_bf16,
+                     float* __restrict__ y_f32, OutT* __restrict__ y_out,
                      int x_stride, float eps) {
   __shared__ float sm[9];
   const int t = blockIdx.x;
@@ -497,10 +602,7 @@ rms_pair_2304_kernel(const float* __restrict__ x, const float* __restrict__ w,
   dst_f[0] = make_float4(yf[0], yf[1], yf[2], yf[3]);
   dst_f[1] = make_float4(yf[4], yf[5], yf[6], yf[7]);
 
-  __nv_bfloat162 yb[4];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) yb[i] = __floats2bfloat162_rn(yf[2 * i], yf[2 * i + 1]);
-  *reinterpret_cast<uint4*>(y_bf16 + size_t(t) * 2304 + d0) = *reinterpret_cast<const uint4*>(yb);
+  store8_16(y_out + size_t(t) * 2304 + d0, yf);
   pdl_trigger();
 }
 
@@ -716,36 +818,33 @@ router_topk_pruned_128_kernel(const float* __restrict__ probs, const float* __re
 }
 
 // ============================================================================
-// 5. Fused gate_attn: out [T, 3072] bf16 = att [T, 3072] bf16/f32 * sigmoid(gate [T, 3072] bf16)
+// 5. Fused gate_attn: out [T, 3072] 16-bit = att [T, 3072] 16-bit/f32 * sigmoid(gate [T, 3072] 16-bit)
 // ============================================================================
-template <typename AttT>
+template <typename AttT, typename OutT>
 __global__ void __launch_bounds__(256)
-gate_attn_3072_kernel(const AttT* __restrict__ att, const __nv_bfloat16* __restrict__ gate,
-                      __nv_bfloat16* __restrict__ out, int T) {
+gate_attn_3072_kernel(const AttT* __restrict__ att, const OutT* __restrict__ gate,
+                      OutT* __restrict__ out, int T) {
   const int idx = blockIdx.x * 256 + threadIdx.x;
   const int total_vec = T * (3072 / 4);
   if (idx >= total_vec) return;
   const int elem = idx * 4;
   pdl_wait();
   float a[4], g[4];
-  if constexpr (std::is_same_v<AttT, __nv_bfloat16>) {
-    const uint2 ra = *reinterpret_cast<const uint2*>(att + elem);
-    const __nv_bfloat162* ha = reinterpret_cast<const __nv_bfloat162*>(&ra);
-    float2 f0 = __bfloat1622float2(ha[0]), f1 = __bfloat1622float2(ha[1]);
-    a[0] = f0.x; a[1] = f0.y; a[2] = f1.x; a[3] = f1.y;
-  } else {
+  if constexpr (std::is_same_v<AttT, float>) {
     const float4 fa = *reinterpret_cast<const float4*>(att + elem);
     a[0] = fa.x; a[1] = fa.y; a[2] = fa.z; a[3] = fa.w;
+  } else {
+    load4_16(att + elem, a);
   }
-  const uint2 rg = *reinterpret_cast<const uint2*>(gate + elem);
-  const __nv_bfloat162* hg = reinterpret_cast<const __nv_bfloat162*>(&rg);
-  float2 g0 = __bfloat1622float2(hg[0]), g1 = __bfloat1622float2(hg[1]);
-  g[0] = g0.x; g[1] = g0.y; g[2] = g1.x; g[3] = g1.y;
+  load4_16(gate + elem, g);
 
-  __nv_bfloat162 o2[2];
-  o2[0] = __floats2bfloat162_rn(a[0] / (1.0f + expf(-g[0])), a[1] / (1.0f + expf(-g[1])));
-  o2[1] = __floats2bfloat162_rn(a[2] / (1.0f + expf(-g[2])), a[3] / (1.0f + expf(-g[3])));
-  *reinterpret_cast<uint2*>(out + elem) = *reinterpret_cast<const uint2*>(o2);
+  float ov[4] = {
+      a[0] / (1.0f + expf(-g[0])),
+      a[1] / (1.0f + expf(-g[1])),
+      a[2] / (1.0f + expf(-g[2])),
+      a[3] / (1.0f + expf(-g[3])),
+  };
+  store4_16(out + elem, ov);
   pdl_trigger();
 }
 
@@ -1042,16 +1141,16 @@ __device__ __forceinline__ float halfwarp_sum16_g(float v, unsigned mask) {
   return v;
 }
 
-template <typename IdT>
+template <typename T16, typename IdT>
 __global__ void __launch_bounds__(256)
 markov_gru_step_256_kernel(
     const IdT* __restrict__ prev_ids,
-    const __nv_bfloat16* __restrict__ tok_emb,
+    const T16* __restrict__ tok_emb,
     const float* __restrict__ state_in,
-    const __nv_bfloat16* __restrict__ w_dyn,  // [768, 512]
+    const T16* __restrict__ w_dyn,  // [768, 512]
     const float* __restrict__ static_i,       // [B, 768]
     float* __restrict__ state_out,            // [B, 256]
-    __nv_bfloat16* __restrict__ readout_out,  // [B, 256]
+    T16* __restrict__ readout_out,            // [B, 256]
     int static_stride) {
   __shared__ float sm_dyn[512];
 
@@ -1064,14 +1163,14 @@ markov_gru_step_256_kernel(
   pdl_wait();
 
   const int64_t tok_id = int64_t(prev_ids[b]);
-  sm_dyn[tid] = __bfloat162float(__float2bfloat16_rn(state_in[int64_t(b) * 256 + tid]));
-  sm_dyn[256 + tid] = __bfloat162float(tok_emb[tok_id * 256 + tid]);
+  sm_dyn[tid] = scalar16_to_f32(f32_to_16<T16>(state_in[int64_t(b) * 256 + tid]));
+  sm_dyn[256 + tid] = scalar16_to_f32(tok_emb[tok_id * 256 + tid]);
   __syncthreads();
 
   const int k0 = sub * 32;
-  const __nv_bfloat16* wg = w_dyn + int64_t(r) * 512 + k0;
-  const __nv_bfloat16* wc = w_dyn + int64_t(256 + r) * 512 + k0;
-  const __nv_bfloat16* wr = w_dyn + int64_t(512 + r) * 512 + k0;
+  const T16* wg = w_dyn + int64_t(r) * 512 + k0;
+  const T16* wc = w_dyn + int64_t(256 + r) * 512 + k0;
+  const T16* wr = w_dyn + int64_t(512 + r) * 512 + k0;
 
   float ag = 0.f, ac = 0.f, ar = 0.f;
 #pragma unroll
@@ -1081,9 +1180,9 @@ markov_gru_step_256_kernel(
     const float4 x1 = *reinterpret_cast<const float4*>(&sm_dyn[k0 + c * 8 + 4]);
     xv[0] = x0.x; xv[1] = x0.y; xv[2] = x0.z; xv[3] = x0.w;
     xv[4] = x1.x; xv[5] = x1.y; xv[6] = x1.z; xv[7] = x1.w;
-    load8_bf16(wg + c * 8, gv);
-    load8_bf16(wc + c * 8, cv);
-    load8_bf16(wr + c * 8, rv);
+    load8_16(wg + c * 8, gv);
+    load8_16(wc + c * 8, cv);
+    load8_16(wr + c * 8, rv);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       ag = fmaf(xv[i], gv[i], ag);
@@ -1105,7 +1204,7 @@ markov_gru_step_256_kernel(
     const float s_old = state_in[int64_t(b) * 256 + r];
     const float sig = 1.0f / (1.0f + expf(-gate));
     state_out[int64_t(b) * 256 + r] = cand + sig * (s_old - cand);
-    readout_out[int64_t(b) * 256 + r] = __float2bfloat16_rn(tanhf(read));
+    readout_out[int64_t(b) * 256 + r] = f32_to_16<T16>(tanhf(read));
   }
   pdl_trigger();
 }
@@ -1135,14 +1234,14 @@ fill_rows_neginf_kernel(float* __restrict__ buf, const int* __restrict__ idx_map
   if (tail < V_pad) dst[tail] = ninf;
 }
 
-template <typename BaseT, typename IdxT>
+template <typename T16, typename BaseT, typename IdxT>
 __global__ void __launch_bounds__(512)
 markov_topk_gather_sample_kernel(
-    const __nv_bfloat16* __restrict__ readout,   // [B, 256]
+    const T16* __restrict__ readout,             // [B, 256]
     const BaseT* __restrict__ base_vals,         // [B, K_cand]
     const IdxT* __restrict__ cand_ids,           // [B, K_cand]
     const uint8_t* __restrict__ w_q4,            // [V_unpad, 128] (2 nibbles/byte, offset 8 -> -8..7)
-    const __nv_bfloat16* __restrict__ w_s,       // [V_unpad, 8] (group_size=32)
+    const T16* __restrict__ w_s,                 // [V_unpad, 8] (group_size=32)
     const float* __restrict__ folded_bias,       // [V_unpad] or nullptr
     float* __restrict__ draft_logits,            // [max_reqs, steps, V_pad] or nullptr
     const int* __restrict__ idx_map,             // [B]
@@ -1171,7 +1270,7 @@ markov_topk_gather_sample_kernel(
   }
 
   if (tid < 256) {
-    sm_r[tid] = __bfloat162float(readout[int64_t(b) * 256 + tid]);
+    sm_r[tid] = scalar16_to_f32(readout[int64_t(b) * 256 + tid]);
   }
   __syncthreads();
 
@@ -1197,7 +1296,7 @@ markov_topk_gather_sample_kernel(
   for (int c = warp; c < K_cand; c += 16) {
     const int64_t tok = int64_t(__ldg(id_row + c));
     const uint32_t qw = __ldg(reinterpret_cast<const uint32_t*>(w_q4 + tok * 128) + lane);
-    const float sc = __bfloat162float(__ldg(w_s + tok * 8 + g));
+    const float sc = scalar16_to_f32(__ldg(w_s + tok * 8 + g));
     float part = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -1209,12 +1308,7 @@ markov_topk_gather_sample_kernel(
     }
     float delta = warp_sum(part * sc);
     if (lane == 0) {
-      float bv;
-      if constexpr (std::is_same_v<BaseT, __nv_bfloat16>) {
-        bv = __bfloat162float(__ldg(bv_row + c));
-      } else {
-        bv = __ldg(bv_row + c);
-      }
+      const float bv = scalar16_to_f32(__ldg(bv_row + c));
       float val = bv + delta;
       if (folded_bias) val += __ldg(folded_bias + tok);
       if (softcap > 0.0f) val = softcap * tanhf(val / softcap);
@@ -1285,15 +1379,15 @@ __device__ __forceinline__ void load4_bf16_smem(const __nv_bfloat16* p, float (&
   v[3] = f1.y;
 }
 
-template <typename PosT>
+template <typename T16, typename PosT>
 __global__ void __launch_bounds__(128)
 flash_draft_local_g3_split_kernel(
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k_cur,
-    const __nv_bfloat16* __restrict__ v_cur,
+    const T16* __restrict__ q,
+    const T16* __restrict__ k_cur,
+    const T16* __restrict__ v_cur,
     const PosT* __restrict__ positions,
     const int* __restrict__ block_table,
-    const __nv_bfloat16* __restrict__ cache,
+    const T16* __restrict__ cache,
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     float* __restrict__ part_o,
@@ -1303,8 +1397,8 @@ flash_draft_local_g3_split_kernel(
     int64_t v_s0, int64_t v_s1,
     int64_t pos_s0, int64_t bt_s0,
     int64_t c_s0, int64_t c_s1, int64_t c_s2) {
-  __shared__ __nv_bfloat16 sK[16][128];
-  __shared__ __nv_bfloat16 sV[16][128];
+  __shared__ T16 sK[16][128];
+  __shared__ T16 sV[16][128];
 
   const int split = blockIdx.x;
   const int hkv = blockIdx.y;
@@ -1359,8 +1453,8 @@ flash_draft_local_g3_split_kernel(
       const int qb = row_id / 3;
       const int g = row_id - qb * 3;
       const int h = hkv * 3 + g;
-      const __nv_bfloat16* qp = q + int64_t(req * bl + qb) * q_s0 + int64_t(h) * q_s1 + lane * 4;
-      load4_bf16_scaled(qp, SCALE, q_reg[ri]);
+      const T16* qp = q + int64_t(req * bl + qb) * q_s0 + int64_t(h) * q_s1 + lane * 4;
+      load4_16_scaled(qp, SCALE, q_reg[ri]);
       n_my_rows = ri + 1;
     } else {
       q_reg[ri][0] = q_reg[ri][1] = q_reg[ri][2] = q_reg[ri][3] = 0.0f;
@@ -1371,7 +1465,7 @@ flash_draft_local_g3_split_kernel(
   }
 
   const int t_idx = tid >> 3;   // 0..15 token in tile
-  const int c_grp = tid & 7;    // 0..7 -> 16 bf16 (2 x uint4) per thread
+  const int c_grp = tid & 7;    // 0..7 -> 16 16-bit elems (2 x uint4) per thread
   const int d_off = c_grp * 16;
   const int* bt_row = block_table + int64_t(req) * bt_s0;
 
@@ -1383,8 +1477,8 @@ flash_draft_local_g3_split_kernel(
       const int page_idx = p / page_size;
       const int slot = p - page_idx * page_size;
       const int64_t page = int64_t(__ldg(bt_row + page_idx));
-      const __nv_bfloat16* kp = cache + page * c_s0 + int64_t(hkv) * c_s1 + int64_t(slot) * c_s2 + d_off;
-      const __nv_bfloat16* vp = kp + 128;
+      const T16* kp = cache + page * c_s0 + int64_t(hkv) * c_s1 + int64_t(slot) * c_s2 + d_off;
+      const T16* vp = kp + 128;
       const uint4* kp4 = reinterpret_cast<const uint4*>(kp);
       const uint4* vp4 = reinterpret_cast<const uint4*>(vp);
       uint4* sk4 = reinterpret_cast<uint4*>(&sK[t_idx][d_off]);
@@ -1398,8 +1492,8 @@ flash_draft_local_g3_split_kernel(
 
     for (int t = 0; t < n_valid; ++t) {
       float kv[4], vv[4];
-      load4_bf16_smem(&sK[t][lane * 4], kv);
-      load4_bf16_smem(&sV[t][lane * 4], vv);
+      load4_16(&sK[t][lane * 4], kv);
+      load4_16(&sV[t][lane * 4], vv);
 #pragma unroll
       for (int ri = 0; ri < MAX_R; ++ri) {
         if (ri < n_my_rows) {
@@ -1427,8 +1521,8 @@ flash_draft_local_g3_split_kernel(
   if (do_cur) {
     if (t_idx < bl) {
       const int row_cur = req * bl + t_idx;
-      const __nv_bfloat16* kp = k_cur + int64_t(row_cur) * k_s0 + int64_t(hkv) * k_s1 + d_off;
-      const __nv_bfloat16* vp = v_cur + int64_t(row_cur) * v_s0 + int64_t(hkv) * v_s1 + d_off;
+      const T16* kp = k_cur + int64_t(row_cur) * k_s0 + int64_t(hkv) * k_s1 + d_off;
+      const T16* vp = v_cur + int64_t(row_cur) * v_s0 + int64_t(hkv) * v_s1 + d_off;
       const uint4* kp4 = reinterpret_cast<const uint4*>(kp);
       const uint4* vp4 = reinterpret_cast<const uint4*>(vp);
       uint4* sk4 = reinterpret_cast<uint4*>(&sK[t_idx][d_off]);
@@ -1442,8 +1536,8 @@ flash_draft_local_g3_split_kernel(
 
     for (int t = 0; t < bl; ++t) {
       float kv[4], vv[4];
-      load4_bf16_smem(&sK[t][lane * 4], kv);
-      load4_bf16_smem(&sV[t][lane * 4], vv);
+      load4_16(&sK[t][lane * 4], kv);
+      load4_16(&sV[t][lane * 4], vv);
 #pragma unroll
       for (int ri = 0; ri < MAX_R; ++ri) {
         if (ri < n_my_rows) {
@@ -1482,12 +1576,13 @@ flash_draft_local_g3_split_kernel(
   }
 }
 
+template <typename T16>
 __global__ void __launch_bounds__(128)
 flash_draft_local_g3_reduce_kernel(
     const float* __restrict__ part_m,
     const float* __restrict__ part_l,
     const float* __restrict__ part_o,
-    __nv_bfloat16* __restrict__ out,
+    T16* __restrict__ out,
     int Hkv, int bl, int num_splits) {
   __shared__ float sm_w[DRAFT_ATTN_MAX_SPLITS];
   __shared__ float sm_inv_l;
@@ -1525,22 +1620,232 @@ flash_draft_local_g3_reduce_kernel(
   const int g = row_id - qb * 3;
   const int h = hkv * 3 + g;
   const int64_t out_off = int64_t(req * bl + qb) * (Hkv * 3 * 128) + int64_t(h) * 128 + d;
-  out[out_off] = __float2bfloat16_rn(acc * sm_inv_l);
+  out[out_off] = f32_to_16<T16>(acc * sm_inv_l);
+}
+
+template <typename T16>
+int run_skinny_16_gemv(const void* x, const void* w, void* y,
+                       int M, int N, int K, int x_stride, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (K != 2304 || M < 1 || M > 16 || N < 1) return int(cudaErrorInvalidValue);
+  auto xp = reinterpret_cast<const T16*>(x);
+  auto wp = reinterpret_cast<const T16*>(w);
+  auto yp = reinterpret_cast<T16*>(y);
+  if (M <= 1) return launch_k(skinny_bf16_gemv_2304_kernel<T16, 1>, dim3(N), dim3(288), 0, stream, xp, wp, yp, M, N, x_stride);
+  if (M <= 4) return launch_k(skinny_bf16_gemv_2304_kernel<T16, 4>, dim3(N), dim3(288), 0, stream, xp, wp, yp, M, N, x_stride);
+  if (M <= 8) return launch_k(skinny_bf16_gemv_2304_kernel<T16, 8>, dim3(N), dim3(288), 0, stream, xp, wp, yp, M, N, x_stride);
+  return launch_k(skinny_bf16_gemv_2304_kernel<T16, 16>, dim3(N), dim3(288), 0, stream, xp, wp, yp, M, N, x_stride);
+}
+
+template <typename T16>
+int run_rms_pair_route(const void* x, const void* norm_w, int x_stride, float eps,
+                       const void* router, const void* bias, float w_scale,
+                       void* h_f32, void* h_16, void* tmp_probs, void* tmp_sel,
+                       void* out_ids, void* out_w, int T, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1 || T > 32) return int(cudaErrorInvalidValue);
+  auto hf = reinterpret_cast<float*>(h_f32);
+  auto hb = reinterpret_cast<T16*>(h_16);
+  int err = launch_k(rms_pair_2304_kernel<T16>, dim3(T), dim3(288), 0, stream,
+                     reinterpret_cast<const float*>(x), reinterpret_cast<const float*>(norm_w),
+                     hf, hb, x_stride, eps);
+  if (err) return err;
+  auto rp = reinterpret_cast<const float*>(router);
+  auto bp = reinterpret_cast<const float*>(bias);
+  auto pp = reinterpret_cast<float*>(tmp_probs);
+  auto sp = reinterpret_cast<float*>(tmp_sel);
+  if (T <= 1) err = launch_k(router_gemv_128_kernel<1>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
+  else if (T <= 4) err = launch_k(router_gemv_128_kernel<4>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
+  else if (T <= 8) err = launch_k(router_gemv_128_kernel<8>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
+  else if (T <= 16) err = launch_k(router_gemv_128_kernel<16>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
+  else err = launch_k(router_gemv_128_kernel<32>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
+  if (err) return err;
+  return launch_k(router_topk8_128_kernel, dim3(T), dim3(32), 0, stream,
+                  pp, sp, reinterpret_cast<int*>(out_ids), reinterpret_cast<float*>(out_w), w_scale);
+}
+
+template <typename T16>
+int run_rms_pair_route_pruned(const void* x, const void* norm_w, int x_stride, float eps,
+                              const void* router, const void* bias, float w_scale,
+                              void* h_f32, void* h_16, void* tmp_probs, void* tmp_sel,
+                              void* out_ids, void* out_w, int T,
+                              int k_eff, float prune_ratio, int k_min, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1 || T > 32 || k_eff < 1 || k_eff > 8) return int(cudaErrorInvalidValue);
+  auto hf = reinterpret_cast<float*>(h_f32);
+  auto hb = reinterpret_cast<T16*>(h_16);
+  int err = launch_k(rms_pair_2304_kernel<T16>, dim3(T), dim3(288), 0, stream,
+                     reinterpret_cast<const float*>(x), reinterpret_cast<const float*>(norm_w),
+                     hf, hb, x_stride, eps);
+  if (err) return err;
+  auto rp = reinterpret_cast<const float*>(router);
+  auto bp = reinterpret_cast<const float*>(bias);
+  auto pp = reinterpret_cast<float*>(tmp_probs);
+  auto sp = reinterpret_cast<float*>(tmp_sel);
+  if (T <= 1) err = launch_k(router_gemv_128_kernel<1>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
+  else if (T <= 4) err = launch_k(router_gemv_128_kernel<4>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
+  else if (T <= 8) err = launch_k(router_gemv_128_kernel<8>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
+  else if (T <= 16) err = launch_k(router_gemv_128_kernel<16>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
+  else err = launch_k(router_gemv_128_kernel<32>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
+  if (err) return err;
+  return launch_k(router_topk_pruned_128_kernel, dim3(T), dim3(32), 0, stream,
+                  pp, sp, reinterpret_cast<int*>(out_ids), reinterpret_cast<float*>(out_w),
+                  w_scale, k_eff, prune_ratio, k_min);
+}
+
+template <typename T16>
+int run_gate_attn(const void* att, int att_is_16, const void* gate, void* out,
+                  int T, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1) return int(cudaErrorInvalidValue);
+  const int blocks = (T * (3072 / 4) + 255) / 256;
+  if (T > 16) {
+    if (att_is_16) {
+      return launch_plain(gate_attn_3072_kernel<T16, T16>, dim3(blocks), dim3(256), 0, stream,
+                          reinterpret_cast<const T16*>(att), reinterpret_cast<const T16*>(gate),
+                          reinterpret_cast<T16*>(out), T);
+    }
+    return launch_plain(gate_attn_3072_kernel<float, T16>, dim3(blocks), dim3(256), 0, stream,
+                        reinterpret_cast<const float*>(att), reinterpret_cast<const T16*>(gate),
+                        reinterpret_cast<T16*>(out), T);
+  }
+  if (att_is_16) {
+    return launch_k(gate_attn_3072_kernel<T16, T16>, dim3(blocks), dim3(256), 0, stream,
+                    reinterpret_cast<const T16*>(att), reinterpret_cast<const T16*>(gate),
+                    reinterpret_cast<T16*>(out), T);
+  }
+  return launch_k(gate_attn_3072_kernel<float, T16>, dim3(blocks), dim3(256), 0, stream,
+                  reinterpret_cast<const float*>(att), reinterpret_cast<const T16*>(gate),
+                  reinterpret_cast<T16*>(out), T);
+}
+
+template <typename T16>
+int run_markov_gru_step_256(const void* prev_ids, int prev_is_i64,
+                            const void* tok_emb, const void* state_in,
+                            const void* w_dyn, const void* static_i,
+                            void* state_out, void* readout_out,
+                            int B, int static_stride, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (B < 1) return int(cudaErrorInvalidValue);
+  auto te = reinterpret_cast<const T16*>(tok_emb);
+  auto si = reinterpret_cast<const float*>(state_in);
+  auto wd = reinterpret_cast<const T16*>(w_dyn);
+  auto st = reinterpret_cast<const float*>(static_i);
+  auto so = reinterpret_cast<float*>(state_out);
+  auto ro = reinterpret_cast<T16*>(readout_out);
+  if (prev_is_i64) {
+    return launch_k(markov_gru_step_256_kernel<T16, int64_t>, dim3(B, 16), dim3(256), 0, stream,
+                    reinterpret_cast<const int64_t*>(prev_ids), te, si, wd, st, so, ro, static_stride);
+  }
+  return launch_k(markov_gru_step_256_kernel<T16, int32_t>, dim3(B, 16), dim3(256), 0, stream,
+                  reinterpret_cast<const int32_t*>(prev_ids), te, si, wd, st, so, ro, static_stride);
+}
+
+template <typename T16>
+int run_markov_topk_gather_sample(
+    const void* readout, const void* base_vals, int base_is_16,
+    const void* cand_ids, int cand_is_i64,
+    const void* w_q4, const void* w_s, const void* folded_bias,
+    void* draft_logits, const void* idx_map, const void* temps,
+    const void* seeds, const void* sample_pos, void* out_tok,
+    int B, int K_cand, int base_stride, int cand_stride,
+    long long dl_stride0, long long dl_stride1, int step_col, float softcap,
+    float draft_temp_scale, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (B < 1 || K_cand < 1) return int(cudaErrorInvalidValue);
+  auto ro = reinterpret_cast<const T16*>(readout);
+  auto wq = reinterpret_cast<const uint8_t*>(w_q4);
+  auto ws = reinterpret_cast<const T16*>(w_s);
+  auto fb = reinterpret_cast<const float*>(folded_bias);
+  auto dl = reinterpret_cast<float*>(draft_logits);
+  auto im = reinterpret_cast<const int*>(idx_map);
+  auto tp = reinterpret_cast<const float*>(temps);
+  auto sd = reinterpret_cast<const int64_t*>(seeds);
+  auto sp = reinterpret_cast<const int64_t*>(sample_pos);
+  auto ot = reinterpret_cast<int64_t*>(out_tok);
+  if (base_is_16) {
+    if (cand_is_i64) {
+      return launch_k(markov_topk_gather_sample_kernel<T16, T16, int64_t>, dim3(B), dim3(512), 0, stream,
+                      ro, reinterpret_cast<const T16*>(base_vals), reinterpret_cast<const int64_t*>(cand_ids),
+                      wq, ws, fb, dl, im, tp, sd, sp, ot, K_cand, base_stride, cand_stride,
+                      int64_t(dl_stride0), int64_t(dl_stride1), step_col, softcap, draft_temp_scale);
+    }
+    return launch_k(markov_topk_gather_sample_kernel<T16, T16, int32_t>, dim3(B), dim3(512), 0, stream,
+                    ro, reinterpret_cast<const T16*>(base_vals), reinterpret_cast<const int32_t*>(cand_ids),
+                    wq, ws, fb, dl, im, tp, sd, sp, ot, K_cand, base_stride, cand_stride,
+                    int64_t(dl_stride0), int64_t(dl_stride1), step_col, softcap, draft_temp_scale);
+  } else {
+    if (cand_is_i64) {
+      return launch_k(markov_topk_gather_sample_kernel<T16, float, int64_t>, dim3(B), dim3(512), 0, stream,
+                      ro, reinterpret_cast<const float*>(base_vals), reinterpret_cast<const int64_t*>(cand_ids),
+                      wq, ws, fb, dl, im, tp, sd, sp, ot, K_cand, base_stride, cand_stride,
+                      int64_t(dl_stride0), int64_t(dl_stride1), step_col, softcap, draft_temp_scale);
+    }
+    return launch_k(markov_topk_gather_sample_kernel<T16, float, int32_t>, dim3(B), dim3(512), 0, stream,
+                    ro, reinterpret_cast<const float*>(base_vals), reinterpret_cast<const int32_t*>(cand_ids),
+                    wq, ws, fb, dl, im, tp, sd, sp, ot, K_cand, base_stride, cand_stride,
+                    int64_t(dl_stride0), int64_t(dl_stride1), step_col, softcap, draft_temp_scale);
+  }
+}
+
+template <typename T16>
+int run_flash_draft_local_g3(
+    const void* q, const void* k_cur, const void* v_cur,
+    const void* positions, int pos_is_i64,
+    const void* block_table, const void* cache,
+    void* part_m, void* part_l, void* part_o, void* out,
+    int B, int Hkv, int bl, int window, int page_size, int num_splits,
+    long long q_s0, long long q_s1,
+    long long k_s0, long long k_s1,
+    long long v_s0, long long v_s1,
+    long long pos_s0, long long bt_s0,
+    long long c_s0, long long c_s1, long long c_s2,
+    void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (B < 1 || Hkv < 1 || bl < 1 || bl > 8 || window < 1 || page_size < 1 ||
+      num_splits < 1 || num_splits > DRAFT_ATTN_MAX_SPLITS) {
+    return int(cudaErrorInvalidValue);
+  }
+  auto qp = reinterpret_cast<const T16*>(q);
+  auto kp = reinterpret_cast<const T16*>(k_cur);
+  auto vp = reinterpret_cast<const T16*>(v_cur);
+  auto btp = reinterpret_cast<const int*>(block_table);
+  auto cp = reinterpret_cast<const T16*>(cache);
+  auto pmp = reinterpret_cast<float*>(part_m);
+  auto plp = reinterpret_cast<float*>(part_l);
+  auto pop = reinterpret_cast<float*>(part_o);
+  auto op = reinterpret_cast<T16*>(out);
+  int err = 0;
+  if (pos_is_i64) {
+    err = launch_plain(flash_draft_local_g3_split_kernel<T16, int64_t>, dim3(num_splits, Hkv, B), dim3(128), 0, stream,
+                       qp, kp, vp, reinterpret_cast<const int64_t*>(positions), btp, cp,
+                       pmp, plp, pop, B, Hkv, bl, window, page_size, num_splits,
+                       int64_t(q_s0), int64_t(q_s1), int64_t(k_s0), int64_t(k_s1),
+                       int64_t(v_s0), int64_t(v_s1), int64_t(pos_s0), int64_t(bt_s0),
+                       int64_t(c_s0), int64_t(c_s1), int64_t(c_s2));
+  } else {
+    err = launch_plain(flash_draft_local_g3_split_kernel<T16, int32_t>, dim3(num_splits, Hkv, B), dim3(128), 0, stream,
+                       qp, kp, vp, reinterpret_cast<const int32_t*>(positions), btp, cp,
+                       pmp, plp, pop, B, Hkv, bl, window, page_size, num_splits,
+                       int64_t(q_s0), int64_t(q_s1), int64_t(k_s0), int64_t(k_s1),
+                       int64_t(v_s0), int64_t(v_s1), int64_t(pos_s0), int64_t(bt_s0),
+                       int64_t(c_s0), int64_t(c_s1), int64_t(c_s2));
+  }
+  if (err) return err;
+  return launch_plain(flash_draft_local_g3_reduce_kernel<T16>, dim3(bl * 3, Hkv, B), dim3(128), 0, stream,
+                      pmp, plp, pop, op, Hkv, bl, num_splits);
 }
 
 }  // namespace
 
 extern "C" int inkling_skinny_bf16_gemv(const void* x, const void* w, void* y,
                                         int M, int N, int K, int x_stride, void* stream_pointer) {
-  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (K != 2304 || M < 1 || M > 16 || N < 1) return int(cudaErrorInvalidValue);
-  auto xp = reinterpret_cast<const __nv_bfloat16*>(x);
-  auto wp = reinterpret_cast<const __nv_bfloat16*>(w);
-  auto yp = reinterpret_cast<__nv_bfloat16*>(y);
-  if (M <= 1) return launch_k(skinny_bf16_gemv_2304_kernel<1>, dim3(N), dim3(288), 0, stream, xp, wp, yp, M, N, x_stride);
-  if (M <= 4) return launch_k(skinny_bf16_gemv_2304_kernel<4>, dim3(N), dim3(288), 0, stream, xp, wp, yp, M, N, x_stride);
-  if (M <= 8) return launch_k(skinny_bf16_gemv_2304_kernel<8>, dim3(N), dim3(288), 0, stream, xp, wp, yp, M, N, x_stride);
-  return launch_k(skinny_bf16_gemv_2304_kernel<16>, dim3(N), dim3(288), 0, stream, xp, wp, yp, M, N, x_stride);
+  return run_skinny_16_gemv<__nv_bfloat16>(x, w, y, M, N, K, x_stride, stream_pointer);
+}
+
+extern "C" int inkling_skinny_f16_gemv(const void* x, const void* w, void* y,
+                                       int M, int N, int K, int x_stride, void* stream_pointer) {
+  return run_skinny_16_gemv<__half>(x, w, y, M, N, K, x_stride, stream_pointer);
 }
 
 extern "C" int inkling_ctrl_fused(int n_ctrl, int w_is_bf16,
@@ -1634,26 +1939,18 @@ extern "C" int inkling_rms_pair_route(const void* x, const void* norm_w, int x_s
                                       const void* router, const void* bias, float w_scale,
                                       void* h_f32, void* h_bf16, void* tmp_probs, void* tmp_sel,
                                       void* out_ids, void* out_w, int T, void* stream_pointer) {
-  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (T < 1 || T > 32) return int(cudaErrorInvalidValue);
-  auto hf = reinterpret_cast<float*>(h_f32);
-  auto hb = reinterpret_cast<__nv_bfloat16*>(h_bf16);
-  int err = launch_k(rms_pair_2304_kernel, dim3(T), dim3(288), 0, stream,
-                     reinterpret_cast<const float*>(x), reinterpret_cast<const float*>(norm_w),
-                     hf, hb, x_stride, eps);
-  if (err) return err;
-  auto rp = reinterpret_cast<const float*>(router);
-  auto bp = reinterpret_cast<const float*>(bias);
-  auto pp = reinterpret_cast<float*>(tmp_probs);
-  auto sp = reinterpret_cast<float*>(tmp_sel);
-  if (T <= 1) err = launch_k(router_gemv_128_kernel<1>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
-  else if (T <= 4) err = launch_k(router_gemv_128_kernel<4>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
-  else if (T <= 8) err = launch_k(router_gemv_128_kernel<8>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
-  else if (T <= 16) err = launch_k(router_gemv_128_kernel<16>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
-  else err = launch_k(router_gemv_128_kernel<32>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
-  if (err) return err;
-  return launch_k(router_topk8_128_kernel, dim3(T), dim3(32), 0, stream,
-                  pp, sp, reinterpret_cast<int*>(out_ids), reinterpret_cast<float*>(out_w), w_scale);
+  return run_rms_pair_route<__nv_bfloat16>(
+      x, norm_w, x_stride, eps, router, bias, w_scale,
+      h_f32, h_bf16, tmp_probs, tmp_sel, out_ids, out_w, T, stream_pointer);
+}
+
+extern "C" int inkling_rms_pair_route_f16(const void* x, const void* norm_w, int x_stride, float eps,
+                                          const void* router, const void* bias, float w_scale,
+                                          void* h_f32, void* h_f16, void* tmp_probs, void* tmp_sel,
+                                          void* out_ids, void* out_w, int T, void* stream_pointer) {
+  return run_rms_pair_route<__half>(
+      x, norm_w, x_stride, eps, router, bias, w_scale,
+      h_f32, h_f16, tmp_probs, tmp_sel, out_ids, out_w, T, stream_pointer);
 }
 
 extern "C" int inkling_rms_pair_route_pruned(const void* x, const void* norm_w, int x_stride, float eps,
@@ -1661,62 +1958,50 @@ extern "C" int inkling_rms_pair_route_pruned(const void* x, const void* norm_w, 
                                              void* h_f32, void* h_bf16, void* tmp_probs, void* tmp_sel,
                                              void* out_ids, void* out_w, int T,
                                              int k_eff, float prune_ratio, int k_min, void* stream_pointer) {
-  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (T < 1 || T > 32 || k_eff < 1 || k_eff > 8) return int(cudaErrorInvalidValue);
-  auto hf = reinterpret_cast<float*>(h_f32);
-  auto hb = reinterpret_cast<__nv_bfloat16*>(h_bf16);
-  int err = launch_k(rms_pair_2304_kernel, dim3(T), dim3(288), 0, stream,
-                     reinterpret_cast<const float*>(x), reinterpret_cast<const float*>(norm_w),
-                     hf, hb, x_stride, eps);
-  if (err) return err;
-  auto rp = reinterpret_cast<const float*>(router);
-  auto bp = reinterpret_cast<const float*>(bias);
-  auto pp = reinterpret_cast<float*>(tmp_probs);
-  auto sp = reinterpret_cast<float*>(tmp_sel);
-  if (T <= 1) err = launch_k(router_gemv_128_kernel<1>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
-  else if (T <= 4) err = launch_k(router_gemv_128_kernel<4>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
-  else if (T <= 8) err = launch_k(router_gemv_128_kernel<8>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
-  else if (T <= 16) err = launch_k(router_gemv_128_kernel<16>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
-  else err = launch_k(router_gemv_128_kernel<32>, dim3(128), dim3(288), 0, stream, hf, rp, bp, pp, sp, T);
-  if (err) return err;
-  return launch_k(router_topk_pruned_128_kernel, dim3(T), dim3(32), 0, stream,
-                  pp, sp, reinterpret_cast<int*>(out_ids), reinterpret_cast<float*>(out_w),
-                  w_scale, k_eff, prune_ratio, k_min);
+  return run_rms_pair_route_pruned<__nv_bfloat16>(
+      x, norm_w, x_stride, eps, router, bias, w_scale,
+      h_f32, h_bf16, tmp_probs, tmp_sel, out_ids, out_w, T,
+      k_eff, prune_ratio, k_min, stream_pointer);
+}
+
+extern "C" int inkling_rms_pair_route_pruned_f16(const void* x, const void* norm_w, int x_stride, float eps,
+                                                 const void* router, const void* bias, float w_scale,
+                                                 void* h_f32, void* h_f16, void* tmp_probs, void* tmp_sel,
+                                                 void* out_ids, void* out_w, int T,
+                                                 int k_eff, float prune_ratio, int k_min, void* stream_pointer) {
+  return run_rms_pair_route_pruned<__half>(
+      x, norm_w, x_stride, eps, router, bias, w_scale,
+      h_f32, h_f16, tmp_probs, tmp_sel, out_ids, out_w, T,
+      k_eff, prune_ratio, k_min, stream_pointer);
 }
 
 extern "C" int inkling_gate_attn(const void* att, int att_is_bf16, const void* gate, void* out,
                                  int T, void* stream_pointer) {
-  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (T < 1) return int(cudaErrorInvalidValue);
-  const int blocks = (T * (3072 / 4) + 255) / 256;
-  if (T > 16) {
-    if (att_is_bf16) {
-      return launch_plain(gate_attn_3072_kernel<__nv_bfloat16>, dim3(blocks), dim3(256), 0, stream,
-                          reinterpret_cast<const __nv_bfloat16*>(att), reinterpret_cast<const __nv_bfloat16*>(gate),
-                          reinterpret_cast<__nv_bfloat16*>(out), T);
-    }
-    return launch_plain(gate_attn_3072_kernel<float>, dim3(blocks), dim3(256), 0, stream,
-                        reinterpret_cast<const float*>(att), reinterpret_cast<const __nv_bfloat16*>(gate),
-                        reinterpret_cast<__nv_bfloat16*>(out), T);
-  }
-  if (att_is_bf16) {
-    return launch_k(gate_attn_3072_kernel<__nv_bfloat16>, dim3(blocks), dim3(256), 0, stream,
-                    reinterpret_cast<const __nv_bfloat16*>(att), reinterpret_cast<const __nv_bfloat16*>(gate),
-                    reinterpret_cast<__nv_bfloat16*>(out), T);
-  }
-  return launch_k(gate_attn_3072_kernel<float>, dim3(blocks), dim3(256), 0, stream,
-                  reinterpret_cast<const float*>(att), reinterpret_cast<const __nv_bfloat16*>(gate),
-                  reinterpret_cast<__nv_bfloat16*>(out), T);
+  return run_gate_attn<__nv_bfloat16>(att, att_is_bf16, gate, out, T, stream_pointer);
 }
 
+extern "C" int inkling_gate_attn_f16(const void* att, int att_is_f16, const void* gate, void* out,
+                                     int T, void* stream_pointer) {
+  return run_gate_attn<__half>(att, att_is_f16, gate, out, T, stream_pointer);
+}
 
 extern "C" int inkling_rms_pair_2304(const void* x, const void* norm_w, int x_stride, float eps,
                                      void* h_f32, void* h_bf16, int T, void* stream_pointer) {
   auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
   if (T < 1) return int(cudaErrorInvalidValue);
-  return launch_plain(rms_pair_2304_kernel, dim3(T), dim3(288), 0, stream,
+  return launch_plain(rms_pair_2304_kernel<__nv_bfloat16>, dim3(T), dim3(288), 0, stream,
                   reinterpret_cast<const float*>(x), reinterpret_cast<const float*>(norm_w),
                   reinterpret_cast<float*>(h_f32), reinterpret_cast<__nv_bfloat16*>(h_bf16),
+                  x_stride, eps);
+}
+
+extern "C" int inkling_rms_pair_2304_f16(const void* x, const void* norm_w, int x_stride, float eps,
+                                         void* h_f32, void* h_f16, int T, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (T < 1) return int(cudaErrorInvalidValue);
+  return launch_plain(rms_pair_2304_kernel<__half>, dim3(T), dim3(288), 0, stream,
+                  reinterpret_cast<const float*>(x), reinterpret_cast<const float*>(norm_w),
+                  reinterpret_cast<float*>(h_f32), reinterpret_cast<__half*>(h_f16),
                   x_stride, eps);
 }
 
@@ -1766,20 +2051,19 @@ extern "C" int inkling_markov_gru_step_256(const void* prev_ids, int prev_is_i64
                                            const void* w_dyn, const void* static_i,
                                            void* state_out, void* readout_out,
                                            int B, int static_stride, void* stream_pointer) {
-  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (B < 1) return int(cudaErrorInvalidValue);
-  auto te = reinterpret_cast<const __nv_bfloat16*>(tok_emb);
-  auto si = reinterpret_cast<const float*>(state_in);
-  auto wd = reinterpret_cast<const __nv_bfloat16*>(w_dyn);
-  auto st = reinterpret_cast<const float*>(static_i);
-  auto so = reinterpret_cast<float*>(state_out);
-  auto ro = reinterpret_cast<__nv_bfloat16*>(readout_out);
-  if (prev_is_i64) {
-    return launch_k(markov_gru_step_256_kernel<int64_t>, dim3(B, 16), dim3(256), 0, stream,
-                    reinterpret_cast<const int64_t*>(prev_ids), te, si, wd, st, so, ro, static_stride);
-  }
-  return launch_k(markov_gru_step_256_kernel<int32_t>, dim3(B, 16), dim3(256), 0, stream,
-                  reinterpret_cast<const int32_t*>(prev_ids), te, si, wd, st, so, ro, static_stride);
+  return run_markov_gru_step_256<__nv_bfloat16>(
+      prev_ids, prev_is_i64, tok_emb, state_in, w_dyn, static_i,
+      state_out, readout_out, B, static_stride, stream_pointer);
+}
+
+extern "C" int inkling_markov_gru_step_256_f16(const void* prev_ids, int prev_is_i64,
+                                               const void* tok_emb, const void* state_in,
+                                               const void* w_dyn, const void* static_i,
+                                               void* state_out, void* readout_out,
+                                               int B, int static_stride, void* stream_pointer) {
+  return run_markov_gru_step_256<__half>(
+      prev_ids, prev_is_i64, tok_emb, state_in, w_dyn, static_i,
+      state_out, readout_out, B, static_stride, stream_pointer);
 }
 
 extern "C" int inkling_fill_rows_neginf(void* buf, const void* idx_map, int B, int steps, int V_pad,
@@ -1801,41 +2085,27 @@ extern "C" int inkling_markov_topk_gather_sample(
     int B, int K_cand, int base_stride, int cand_stride,
     long long dl_stride0, long long dl_stride1, int step_col, float softcap,
     float draft_temp_scale, void* stream_pointer) {
-  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (B < 1 || K_cand < 1) return int(cudaErrorInvalidValue);
-  auto ro = reinterpret_cast<const __nv_bfloat16*>(readout);
-  auto wq = reinterpret_cast<const uint8_t*>(w_q4);
-  auto ws = reinterpret_cast<const __nv_bfloat16*>(w_s);
-  auto fb = reinterpret_cast<const float*>(folded_bias);
-  auto dl = reinterpret_cast<float*>(draft_logits);
-  auto im = reinterpret_cast<const int*>(idx_map);
-  auto tp = reinterpret_cast<const float*>(temps);
-  auto sd = reinterpret_cast<const int64_t*>(seeds);
-  auto sp = reinterpret_cast<const int64_t*>(sample_pos);
-  auto ot = reinterpret_cast<int64_t*>(out_tok);
-  if (base_is_bf16) {
-    if (cand_is_i64) {
-      return launch_k(markov_topk_gather_sample_kernel<__nv_bfloat16, int64_t>, dim3(B), dim3(512), 0, stream,
-                      ro, reinterpret_cast<const __nv_bfloat16*>(base_vals), reinterpret_cast<const int64_t*>(cand_ids),
-                      wq, ws, fb, dl, im, tp, sd, sp, ot, K_cand, base_stride, cand_stride,
-                      int64_t(dl_stride0), int64_t(dl_stride1), step_col, softcap, draft_temp_scale);
-    }
-    return launch_k(markov_topk_gather_sample_kernel<__nv_bfloat16, int32_t>, dim3(B), dim3(512), 0, stream,
-                    ro, reinterpret_cast<const __nv_bfloat16*>(base_vals), reinterpret_cast<const int32_t*>(cand_ids),
-                    wq, ws, fb, dl, im, tp, sd, sp, ot, K_cand, base_stride, cand_stride,
-                    int64_t(dl_stride0), int64_t(dl_stride1), step_col, softcap, draft_temp_scale);
-  } else {
-    if (cand_is_i64) {
-      return launch_k(markov_topk_gather_sample_kernel<float, int64_t>, dim3(B), dim3(512), 0, stream,
-                      ro, reinterpret_cast<const float*>(base_vals), reinterpret_cast<const int64_t*>(cand_ids),
-                      wq, ws, fb, dl, im, tp, sd, sp, ot, K_cand, base_stride, cand_stride,
-                      int64_t(dl_stride0), int64_t(dl_stride1), step_col, softcap, draft_temp_scale);
-    }
-    return launch_k(markov_topk_gather_sample_kernel<float, int32_t>, dim3(B), dim3(512), 0, stream,
-                    ro, reinterpret_cast<const float*>(base_vals), reinterpret_cast<const int32_t*>(cand_ids),
-                    wq, ws, fb, dl, im, tp, sd, sp, ot, K_cand, base_stride, cand_stride,
-                    int64_t(dl_stride0), int64_t(dl_stride1), step_col, softcap, draft_temp_scale);
-  }
+  return run_markov_topk_gather_sample<__nv_bfloat16>(
+      readout, base_vals, base_is_bf16, cand_ids, cand_is_i64,
+      w_q4, w_s, folded_bias, draft_logits, idx_map, temps, seeds, sample_pos, out_tok,
+      B, K_cand, base_stride, cand_stride, dl_stride0, dl_stride1,
+      step_col, softcap, draft_temp_scale, stream_pointer);
+}
+
+extern "C" int inkling_markov_topk_gather_sample_f16(
+    const void* readout, const void* base_vals, int base_is_f16,
+    const void* cand_ids, int cand_is_i64,
+    const void* w_q4, const void* w_s, const void* folded_bias,
+    void* draft_logits, const void* idx_map, const void* temps,
+    const void* seeds, const void* sample_pos, void* out_tok,
+    int B, int K_cand, int base_stride, int cand_stride,
+    long long dl_stride0, long long dl_stride1, int step_col, float softcap,
+    float draft_temp_scale, void* stream_pointer) {
+  return run_markov_topk_gather_sample<__half>(
+      readout, base_vals, base_is_f16, cand_ids, cand_is_i64,
+      w_q4, w_s, folded_bias, draft_logits, idx_map, temps, seeds, sample_pos, out_tok,
+      B, K_cand, base_stride, cand_stride, dl_stride0, dl_stride1,
+      step_col, softcap, draft_temp_scale, stream_pointer);
 }
 
 extern "C" int inkling_flash_draft_local_g3(
@@ -1850,37 +2120,26 @@ extern "C" int inkling_flash_draft_local_g3(
     long long pos_s0, long long bt_s0,
     long long c_s0, long long c_s1, long long c_s2,
     void* stream_pointer) {
-  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
-  if (B < 1 || Hkv < 1 || bl < 1 || bl > 8 || window < 1 || page_size < 1 ||
-      num_splits < 1 || num_splits > DRAFT_ATTN_MAX_SPLITS) {
-    return int(cudaErrorInvalidValue);
-  }
-  auto qp = reinterpret_cast<const __nv_bfloat16*>(q);
-  auto kp = reinterpret_cast<const __nv_bfloat16*>(k_cur);
-  auto vp = reinterpret_cast<const __nv_bfloat16*>(v_cur);
-  auto btp = reinterpret_cast<const int*>(block_table);
-  auto cp = reinterpret_cast<const __nv_bfloat16*>(cache);
-  auto pmp = reinterpret_cast<float*>(part_m);
-  auto plp = reinterpret_cast<float*>(part_l);
-  auto pop = reinterpret_cast<float*>(part_o);
-  auto op = reinterpret_cast<__nv_bfloat16*>(out);
-  int err = 0;
-  if (pos_is_i64) {
-    err = launch_plain(flash_draft_local_g3_split_kernel<int64_t>, dim3(num_splits, Hkv, B), dim3(128), 0, stream,
-                       qp, kp, vp, reinterpret_cast<const int64_t*>(positions), btp, cp,
-                       pmp, plp, pop, B, Hkv, bl, window, page_size, num_splits,
-                       int64_t(q_s0), int64_t(q_s1), int64_t(k_s0), int64_t(k_s1),
-                       int64_t(v_s0), int64_t(v_s1), int64_t(pos_s0), int64_t(bt_s0),
-                       int64_t(c_s0), int64_t(c_s1), int64_t(c_s2));
-  } else {
-    err = launch_plain(flash_draft_local_g3_split_kernel<int32_t>, dim3(num_splits, Hkv, B), dim3(128), 0, stream,
-                       qp, kp, vp, reinterpret_cast<const int32_t*>(positions), btp, cp,
-                       pmp, plp, pop, B, Hkv, bl, window, page_size, num_splits,
-                       int64_t(q_s0), int64_t(q_s1), int64_t(k_s0), int64_t(k_s1),
-                       int64_t(v_s0), int64_t(v_s1), int64_t(pos_s0), int64_t(bt_s0),
-                       int64_t(c_s0), int64_t(c_s1), int64_t(c_s2));
-  }
-  if (err) return err;
-  return launch_plain(flash_draft_local_g3_reduce_kernel, dim3(bl * 3, Hkv, B), dim3(128), 0, stream,
-                      pmp, plp, pop, op, Hkv, bl, num_splits);
+  return run_flash_draft_local_g3<__nv_bfloat16>(
+      q, k_cur, v_cur, positions, pos_is_i64, block_table, cache,
+      part_m, part_l, part_o, out, B, Hkv, bl, window, page_size, num_splits,
+      q_s0, q_s1, k_s0, k_s1, v_s0, v_s1, pos_s0, bt_s0, c_s0, c_s1, c_s2, stream_pointer);
+}
+
+extern "C" int inkling_flash_draft_local_g3_f16(
+    const void* q, const void* k_cur, const void* v_cur,
+    const void* positions, int pos_is_i64,
+    const void* block_table, const void* cache,
+    void* part_m, void* part_l, void* part_o, void* out,
+    int B, int Hkv, int bl, int window, int page_size, int num_splits,
+    long long q_s0, long long q_s1,
+    long long k_s0, long long k_s1,
+    long long v_s0, long long v_s1,
+    long long pos_s0, long long bt_s0,
+    long long c_s0, long long c_s1, long long c_s2,
+    void* stream_pointer) {
+  return run_flash_draft_local_g3<__half>(
+      q, k_cur, v_cur, positions, pos_is_i64, block_table, cache,
+      part_m, part_l, part_o, out, B, Hkv, bl, window, page_size, num_splits,
+      q_s0, q_s1, k_s0, k_s1, v_s0, v_s1, pos_s0, bt_s0, c_s0, c_s1, c_s2, stream_pointer);
 }

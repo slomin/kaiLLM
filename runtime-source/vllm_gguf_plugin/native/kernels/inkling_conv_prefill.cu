@@ -3,6 +3,7 @@
 //   Eliminates [T, 4, C] FP32 win & (win*w) materializations (~288 MiB peak VRAM & ~55 GB/chunk traffic!)
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cstdint>
 #include <type_traits>
 
@@ -12,8 +13,10 @@ constexpr float INV_SQRT5 = 0.44721359549995793928f;
 constexpr float INV_SQRT9 = 0.33333333333333333333f;
 
 __device__ __forceinline__ float read_elem(const __nv_bfloat16* p) { return __bfloat162float(*p); }
+__device__ __forceinline__ float read_elem(const __half* p) { return __half2float(*p); }
 __device__ __forceinline__ float read_elem(const float* p) { return *p; }
 __device__ __forceinline__ void write_elem(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
+__device__ __forceinline__ void write_elem(__half* p, float v) { *p = __float2half_rn(v); }
 __device__ __forceinline__ void write_elem(float* p, float v) { *p = v; }
 
 template <typename InT, typename StT>
@@ -153,17 +156,21 @@ extern "C" int inkling_conv_prefill_fused(
 
 #define DISPATCH_DYN(INT, STT) do { \
     if (!has_dyn) { LAUNCH_PF(INT, STT, float, false); } \
-    if (dyn_is_bf16) { LAUNCH_PF(INT, STT, __nv_bfloat16, true); } \
+    if (dyn_is_bf16 == 1) { LAUNCH_PF(INT, STT, __nv_bfloat16, true); } \
+    if (dyn_is_bf16 == 2) { LAUNCH_PF(INT, STT, __half, true); } \
     LAUNCH_PF(INT, STT, float, true); \
   } while (0)
 
-  if (x_is_bf16) {
-    if (st_is_bf16) { DISPATCH_DYN(__nv_bfloat16, __nv_bfloat16); }
-    else { DISPATCH_DYN(__nv_bfloat16, float); }
-  } else {
-    if (st_is_bf16) { DISPATCH_DYN(float, __nv_bfloat16); }
-    else { DISPATCH_DYN(float, float); }
-  }
+#define DISPATCH_ST(INT) do { \
+    if (st_is_bf16 == 1) { DISPATCH_DYN(INT, __nv_bfloat16); } \
+    else if (st_is_bf16 == 2) { DISPATCH_DYN(INT, __half); } \
+    else { DISPATCH_DYN(INT, float); } \
+  } while (0)
+
+  if (x_is_bf16 == 1) { DISPATCH_ST(__nv_bfloat16); }
+  else if (x_is_bf16 == 2) { DISPATCH_ST(__half); }
+  else { DISPATCH_ST(float); }
+#undef DISPATCH_ST
 #undef DISPATCH_DYN
 #undef LAUNCH_PF
 }

@@ -61,16 +61,28 @@ def _fused_moe_gguf(
         and x.dtype in (torch.bfloat16, torch.float16)
         and os.environ.get("KAILLM_GGUF_MOE_CUDA", "1") != "0"
     ):
-        from ..inkling.iq_cuda import can_run_gguf_moe_cuda, run_iq_moe_cuda
+        from ..inkling import iq_cuda as _iq_cuda
+        cap = torch.cuda.get_device_capability(x.device)
+        iq_device_ok = cap >= (8, 0) or (
+            cap == (7, 5)
+            and (
+                bool(getattr(_iq_cuda, "_SUPPORTS_SM75", False))
+                or hasattr(_iq_cuda, "_TURING_DP4A_MAX_R")
+            )
+        )
         k1 = x.shape[-1]
         n1 = w1.shape[1]
         k2 = n1 // 2
-        if can_run_gguf_moe_cuda(qweight_type, k1) and can_run_gguf_moe_cuda(qweight_type2, k2):
+        if (
+            iq_device_ok
+            and _iq_cuda.can_run_gguf_moe_cuda(qweight_type, k1)
+            and _iq_cuda.can_run_gguf_moe_cuda(qweight_type2, k2)
+        ):
             num_tokens, _ = x.shape
             top_k = topk_ids.shape[1]
-            out = run_iq_moe_cuda(x, w1, topk_ids, qweight_type, n1, k1, True).to(x.dtype)
+            out = _iq_cuda.run_iq_moe_cuda(x, w1, topk_ids, qweight_type, n1, k1, True).to(x.dtype)
             out = act(out)
-            out = run_iq_moe_cuda(out, w2, topk_ids, qweight_type2, w2.shape[1], k2, False).to(x.dtype)
+            out = _iq_cuda.run_iq_moe_cuda(out, w2, topk_ids, qweight_type2, w2.shape[1], k2, False).to(x.dtype)
             out = out.reshape(num_tokens, top_k, w2.shape[1]).mul_(
                 topk_weights.view(num_tokens, top_k, 1).to(x.dtype)
             )
@@ -289,6 +301,11 @@ class GGUFMoEMethod(FusedMoEMethodBase):
 
         from . import fused_moe_gguf as fused_moe_gguf_op
 
+        if not layer.w13_qweight.is_cuda and x.is_cuda:
+            return _apply_cpu_offloaded_gguf_moe(
+                layer, x, topk_weights, topk_ids, fused_moe_gguf_op
+            )
+
         return fused_moe_gguf_op(
             x,
             layer.w13_qweight,
@@ -299,3 +316,125 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             layer.w2_qweight_type.weight_type,
             layer.activation.value,
         )
+
+
+try:
+    from vllm.compilation.breakable_cudagraph import eager_break_during_capture as _moe_eager_break
+except ImportError:
+    def _moe_eager_break(fn):
+        return fn
+
+
+_OFFLOAD_STAGE: dict = {}
+
+
+def _stage_and_copy_experts(
+    w_host: torch.Tensor,
+    ids_cpu: torch.Tensor,
+    dev: torch.device,
+    slot_key: str,
+) -> torch.Tensor:
+    """Gather `ids_cpu` experts from CPU (pageable or pinned) into a tiny reusable pinned
+    staging buffer and async-DMA into a reusable GPU buffer (2-slot event double-buffered).
+
+    Eliminates per-layer CPU/GPU malloc/free and gives full PCIe DMA throughput even when
+    the 9 GiB expert tables are kept pageable in low-RAM / 0B-swap containers.
+    """
+    u = int(ids_cpu.numel())
+    tail_shape = tuple(w_host.shape[1:])
+    dtype = w_host.dtype
+    if not dev.type == "cuda":
+        return w_host.index_select(0, ids_cpu).to(dev)
+
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    key = (dev_idx, slot_key, dtype, tail_shape)
+    entry = _OFFLOAD_STAGE.get(key)
+    if entry is None:
+        entry = {"cap": 0, "parity": 0, "cpu": [None, None], "gpu": [None, None], "ev": [None, None]}
+        _OFFLOAD_STAGE[key] = entry
+    slot = entry["parity"] & 1
+    entry["parity"] += 1
+
+    if u > entry["cap"]:
+        new_cap = max(u, 16 if u <= 16 else 64)
+        for s in range(2):
+            ev = entry["ev"][s]
+            if ev is not None:
+                ev.synchronize()
+            try:
+                entry["cpu"][s] = torch.empty((new_cap, *tail_shape), dtype=dtype, device="cpu", pin_memory=True)
+            except RuntimeError:
+                entry["cpu"][s] = torch.empty((new_cap, *tail_shape), dtype=dtype, device="cpu")
+            entry["gpu"][s] = torch.empty((new_cap, *tail_shape), dtype=dtype, device=dev)
+            entry["ev"][s] = torch.cuda.Event()
+        entry["cap"] = new_cap
+
+    ev = entry["ev"][slot]
+    if ev is not None:
+        ev.synchronize()
+    cpu_buf = entry["cpu"][slot][:u]
+    gpu_buf = entry["gpu"][slot][:u]
+    torch.index_select(w_host, 0, ids_cpu, out=cpu_buf)
+    gpu_buf.copy_(cpu_buf, non_blocking=cpu_buf.is_pinned())
+    ev.record(torch.cuda.current_stream(dev))
+    return gpu_buf
+
+
+@_moe_eager_break
+def _apply_cpu_offloaded_gguf_moe(
+    layer: RoutedExperts,
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    fused_moe_gguf_op,
+) -> torch.Tensor:
+    """Execute CPU-offloaded GGUF experts by streaming only active experts to GPU.
+
+    For Qwen4-35B-A3B (E=256, top_k=8, H=2048, I=512), decode streams at most 8
+    experts (~4.6 MiB/layer) per token via a tiny reusable pinned staging buffer;
+    prefill chunks active experts (default 64 = ~36 MiB max transient VRAM).
+    """
+    import os
+
+    if x.shape[0] == 0:
+        return torch.empty_like(x)
+    dev = x.device
+    type13 = layer.w13_qweight_type.weight_type
+    type2 = layer.w2_qweight_type.weight_type
+    act_name = layer.activation.value
+    flat_ids = topk_ids.reshape(-1)
+    unique_e, inv = torch.unique(flat_ids, sorted=True, return_inverse=True)
+    inv_2d = inv.reshape_as(topk_ids).to(topk_ids.dtype)
+    unique_cpu = unique_e.to(device="cpu", dtype=torch.long)
+    u = int(unique_cpu.numel())
+    chunk_e = max(1, int(os.environ.get("KAILLM_GGUF_OFFLOAD_EXPERT_CHUNK", "64")))
+
+    w13_host = layer.w13_qweight
+    w2_host = layer.w2_qweight
+    if u <= chunk_e:
+        w13_sub = _stage_and_copy_experts(w13_host, unique_cpu, dev, "w13")
+        w2_sub = _stage_and_copy_experts(w2_host, unique_cpu, dev, "w2")
+        return fused_moe_gguf_op(
+            x, w13_sub, w2_sub, topk_weights, inv_2d, type13, type2, act_name
+        )
+
+    acc = torch.zeros_like(x, dtype=torch.float32)
+    zeros_w = torch.zeros_like(topk_weights)
+    zeros_id = torch.zeros_like(inv_2d)
+    for c0 in range(0, u, chunk_e):
+        c1 = min(c0 + chunk_e, u)
+        in_chunk = (inv_2d >= c0) & (inv_2d < c1)
+        tok_mask = in_chunk.any(dim=1)
+        if not bool(tok_mask.any()):
+            continue
+        ids_c = unique_cpu[c0:c1]
+        w13_c = _stage_and_copy_experts(w13_host, ids_c, dev, "w13")
+        w2_c = _stage_and_copy_experts(w2_host, ids_c, dev, "w2")
+        m_sub = in_chunk[tok_mask]
+        w_sub = torch.where(m_sub, topk_weights[tok_mask], zeros_w[tok_mask])
+        id_sub = torch.where(m_sub, inv_2d[tok_mask] - c0, zeros_id[tok_mask])
+        y_sub = fused_moe_gguf_op(
+            x[tok_mask], w13_c, w2_c, w_sub, id_sub, type13, type2, act_name
+        )
+        acc[tok_mask] += y_sub.float()
+    return acc.to(x.dtype)

@@ -20,7 +20,7 @@ from ..native.cuda_architecture import bind_library_architecture, device_archite
 from .yaqa_cuda import build_cuda_library
 
 SOURCE = Path(__file__).parents[1] / "native/kernels/itq_kernels.cu"
-BUILD_CONTRACT = "sm86-itq-v1-dp4a-gemv-prep-post-decode-vocab-bps12-r6-addnorm-v2b8-moe6"
+BUILD_CONTRACT = "sm86-itq-v1-dp4a-gemv-prep-post-decode-vocab-bps12-r6-addnorm-v2b8-moe7"
 _LIBRARIES: dict = {}
 MAX_DECODE_ROWS = 16          # dp4a decode kernels (and the vocabulary head's classes)
 MAX_MMA_ROWS = 64             # tensor-core decode GEMVs (sm_80+, ITQ_MMA != 0): MTP verification and larger batches
@@ -57,8 +57,8 @@ def pad_rows(rows: int) -> int:
 # half rate but int8 at full rate: RTX 3060, Qwen3.8 27B 7.0 GB, 8000-token prompt in 256-token chunks, time to first
 # token 28.8 -> 18.9 s (EAR-equivalent path, validated on the RTX PRO 6000, where int8 was 8 % slower than bf16).
 PREFILL_MODE = os.getenv("ITQ_PREFILL", "auto")
-if PREFILL_MODE not in ("int8", "bf16", "auto"):
-    raise ValueError("ITQ_PREFILL must be int8, bf16 or auto")
+if PREFILL_MODE not in ("int8", "bf16", "fp16", "auto"):
+    raise ValueError("ITQ_PREFILL must be int8, bf16, fp16 or auto")
 _PREFILL_BY_DEVICE: dict = {}
 
 
@@ -67,7 +67,11 @@ def prefill_mode(device) -> str:
         return PREFILL_MODE
     key = str(device)
     if key not in _PREFILL_BY_DEVICE:
-        _PREFILL_BY_DEVICE[key] = "int8" if torch.cuda.get_device_capability(device)[0] < 9 else "bf16"
+        cap = torch.cuda.get_device_capability(device)
+        if cap[0] == 7 and cap[1] == 5:
+            _PREFILL_BY_DEVICE[key] = "fp16"
+        else:
+            _PREFILL_BY_DEVICE[key] = "int8" if cap[0] < 9 else "bf16"
     return _PREFILL_BY_DEVICE[key]
 
 
@@ -402,8 +406,8 @@ def forward_mlp(gate_up, down, x, raw=False):
         p._setup(x2)
     lib = gate._lib
     stream = torch.cuda.current_stream(x2.device).cuda_stream
-    bf16 = 1 if x2.dtype == torch.bfloat16 else 0
-    if x2.dtype not in (torch.bfloat16, torch.float32):
+    bf16 = 1 if x2.dtype == torch.bfloat16 else (2 if x2.dtype == torch.float16 else 0)
+    if x2.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         x2 = x2.float()
         bf16 = 0
     nb = pad_rows(rows)
@@ -468,8 +472,8 @@ def forward_group(parts, x, raw=False):
         p._setup(x2)
     lib = first._lib
     stream = torch.cuda.current_stream(x2.device).cuda_stream
-    bf16 = 1 if x2.dtype == torch.bfloat16 else 0
-    if x2.dtype not in (torch.bfloat16, torch.float32):
+    bf16 = 1 if x2.dtype == torch.bfloat16 else (2 if x2.dtype == torch.float16 else 0)
+    if x2.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         x2 = x2.float()
         bf16 = 0
     out = torch.empty((rows, total), dtype=torch.bfloat16, device=x2.device)
@@ -529,7 +533,27 @@ def forward_group(parts, x, raw=False):
         _check(lib.itq_prep(x2.data_ptr(), bf16, _ptr(first.post_input_scale), first.su.data_ptr(), None, None,
                             xr.data_ptr(), rows, n, n, first.block_in, 0, None, 0, stream), "prep")
         col = 0
-        if prefill_mode(x2.device) == "int8":
+        pf = prefill_mode(x2.device)
+        if pf == "fp16":
+            from ..inkling.moe_triton import cublas_fp16_mm_f32
+            xr_h = xr.half().contiguous()
+            del xr
+            for p in parts:
+                m = p.shape[0]
+                w8 = torch.empty((m, n), dtype=torch.int8, device=x2.device)
+                _check(lib.itq_decode_i8(p.words.data_ptr(), p.table.data_ptr(), w8.data_ptr(), m, n, p.bps,
+                                         stream), "decode_i8")
+                w_h = w8.half()
+                del w8
+                y = cublas_fp16_mm_f32(xr_h, w_h)
+                del w_h
+                y.mul_(p.wscale)
+                _check(lib.itq_post(y.data_ptr(), p.sv.data_ptr(), _ptr(p.post_output_scale), _ptr(p.bias),
+                                    out[:, col:].data_ptr(), rows, m, total, m, p.block_out, stream), "post")
+                col += m
+            out = out.reshape(*shape[:-1], total)
+            return out if first.out_dtype == torch.bfloat16 else out.to(first.out_dtype)
+        if pf == "int8":
             # per-token int8 activations (the rotation spreads each token's energy over the row), one fused kernel
             # (bit-identical to torch's abs / amax / div / round / clamp chain); the int32 GEMM output goes straight
             # to the post kernel with the per-row scale (= torch's y.float().mul_(scale * wscale), no F32 copy)

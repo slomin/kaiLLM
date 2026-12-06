@@ -68,9 +68,9 @@ class InklingMarkovHead(nn.Module):
         """Advance recurrent head using precomputed static_i [B, 3*rank] (7x smaller L2-resident GEMV)."""
         out_dt = self.output.dtype if hasattr(self.output, 'dtype') else self.output.weight.dtype
         if (state.is_cuda and self.rank == 256
-                and self.joint_dyn.weight.dtype == torch.bfloat16
-                and self.token.weight.dtype == torch.bfloat16
-                and out_dt == torch.bfloat16):
+                and self.joint_dyn.weight.dtype in (torch.bfloat16, torch.float16)
+                and self.token.weight.dtype == self.joint_dyn.weight.dtype
+                and out_dt == self.joint_dyn.weight.dtype):
             from . import blackwell, glue_cuda
             if blackwell.enabled(state):
                 state, readout = glue_cuda.markov_gru_step_256(

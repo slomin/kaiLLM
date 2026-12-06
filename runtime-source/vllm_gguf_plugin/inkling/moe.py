@@ -76,6 +76,7 @@ class ExpertStage:
         self.q8_prefill = False
         self.q8_decode_tile = None
         self._fp8_prescale: float | None = None
+        self._i8_row_inv_scale: torch.Tensor | None = None
         self._gguf_moe_cuda = False
 
     @property
@@ -87,7 +88,7 @@ class ExpertStage:
         self.iq_packed = None
         self._gguf_moe_cuda = False
         if blackwell.enabled(self.data):
-            if os.getenv("KAILLM_INKLING_FAST_IQ_MOE", "1") != "0":
+            if os.getenv("KAILLM_INKLING_FAST_IQ_MOE", "1") != "0" and not blackwell.is_turing(self.data):
                 from . import iq_moe_cuda
                 if iq_moe_cuda.can_pack(self.type, self.data, self.rows, self.cols):
                     self.iq_packed = iq_moe_cuda.repack(self.data, self.type, self.rows, self.cols)
@@ -147,6 +148,7 @@ class ExpertStage:
         self.q8_prefill = False
         self.q8_decode_tile = None
         self._fp8_prescale: float | None = None
+        self._i8_row_inv_scale: torch.Tensor | None = None
         self._gguf_moe_cuda = False
         if (self.data.is_cuda and self.type in (8, 20) and self.data.dtype == torch.uint8
                 and self.E == 128 and self.rows == 2304 and self.cols in (1152, 2304)
@@ -232,18 +234,23 @@ class ExpertStage:
             return iq_moe_cuda.run_iq_moe(x, self.iq_packed, ids, self.type, self.E, self.rows, self.cols, shared)
         T, k = ids.shape
         if self._gguf_moe_cuda and x.is_cuda:
-            from .iq_cuda import compute_fp8_prescale, run_iq_moe_cuda
-            if (
-                self._fp8_prescale is None
-                and T * k >= 2048
-                and blackwell.trust_me_bro_level() >= 1
-                and os.environ.get("KAILLM_T2_FP8_MOE", "1") != "0"
-                and os.environ.get("KAILLM_T2_FP8_WSCALE") is None
-            ):
-                self._fp8_prescale = compute_fp8_prescale(self.data, self.type, self.rows, self.cols)
+            from .iq_cuda import compute_fp8_prescale, compute_i8_row_scales, run_iq_moe_cuda
+            if T * k >= 2048 and blackwell.trust_me_bro_level() >= 1:
+                if blackwell.is_ampere(x.device):
+                    if (
+                        self._i8_row_inv_scale is None
+                        and os.environ.get("KAILLM_T2_I8_MOE", "1") != "0"
+                    ):
+                        self._i8_row_inv_scale = compute_i8_row_scales(self.data, self.type, self.rows, self.cols)
+                elif (
+                    self._fp8_prescale is None
+                    and os.environ.get("KAILLM_T2_FP8_MOE", "1") != "0"
+                    and os.environ.get("KAILLM_T2_FP8_WSCALE") is None
+                ):
+                    self._fp8_prescale = compute_fp8_prescale(self.data, self.type, self.rows, self.cols)
             return run_iq_moe_cuda(
                 x, self.data, ids, self.type, self.rows, self.cols, shared,
-                fp8_prescale=self._fp8_prescale, out=out,
+                fp8_prescale=self._fp8_prescale, i8_row_inv_scale=self._i8_row_inv_scale, out=out,
             )
         if (self.pro_iq4_tiles and T in self.pro_iq4_tiles and k == 8 and shared == (self.cols == 2304)
                 and x.dtype == torch.bfloat16 and x.is_contiguous() and ids.is_contiguous()
