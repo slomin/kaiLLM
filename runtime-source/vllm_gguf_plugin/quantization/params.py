@@ -399,6 +399,12 @@ def _materialize_gguf_weight_parameter(
     qweight.data_container = list(raw_param.data_container)
     qweight.shard_id = list(raw_param.shard_id)
     qweight.shard_id_map = dict(raw_param.shard_id_map)
+    # vLLM's reload metadata (model_loader/reload: to_meta_tensor) keeps a copy of every parameter whose __dict__ is
+    # a shallow copy, so it shares these containers for the life of the layer. Once handed to qweight, empty them:
+    # otherwise the loaded shards outlive the packed weight (750 MiB for Qwen4-35B-A3B on the non-compact path).
+    raw_param.data_container.clear()
+    raw_param.shard_id.clear()
+    raw_param.shard_id_map.clear()
     for attr in ("tp_rank", "tp_size"):
         if hasattr(raw_param, attr):
             setattr(qweight, attr, getattr(raw_param, attr))

@@ -335,7 +335,7 @@
     "vllm_gguf_plugin/quantization/ordinary_marlin_physical.py": "e793d53071d5c6a1ba0c9422890bb8a3331e0ed1a27788a2fb74ada98e640ecf",
     "vllm_gguf_plugin/quantization/ordinary_marlin_physical_prepare.py": "aac85bc45416af05a2c88090abea89549fb732b5b4b0e41b362110e1eba137a9",
     "vllm_gguf_plugin/quantization/packed_embedding.py": "3058030e94bec3e972b2bec2296d330b8fd0bc768b4359acecab3597605e1dd4",
-    "vllm_gguf_plugin/quantization/params.py": "da70a70af352de96d9788b4fd68795c8587611d3961eb5b1a90623f30188eefd",
+    "vllm_gguf_plugin/quantization/params.py": "a965cfd2c84fcec7057a083eb255132de34cb4aa028eebc81f7e725dd31d9955",
     "vllm_gguf_plugin/quantization/physical_cache_splitk.py": "594436ee9d6c8e5b117aa7104419d8a14689dca62df05047d6b984f813117808",
     "vllm_gguf_plugin/quantization/prefill_context.py": "ed535c4d89559f7d3f786d8d44b791e38038b173a712d661fb8cb5b18b101cbb",
     "vllm_gguf_plugin/quantization/q6_precision.py": "1be20b093107f7816ce435f481f34c670729cf51882cfdbe186b0dc0ee1056f4",
