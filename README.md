@@ -13,7 +13,7 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
-- **December 5, 2026 · Qwen4-35B-A3B (`chimachima` & `dondon`), `--ple`, and Turing `sm_75`.**
+- **December 5, 2026 · Qwen4-35B-A3B (`chimachima` & `dondon`), `--ple`, native MTP, and Turing `sm_75`.**
   Added full `Qwen4-35B-A3B` (`qwen4exp`) serving across Blackwell (`sm_120`),
   Ampere (`sm_86`), and Turing (`sm_75`, including 6 GB GPUs with pageable
   CPU-RAM expert offloading): supports
@@ -22,9 +22,20 @@ inference, and exposes an OpenAI-compatible API.
   SwiGLU ITQ kernels),
   [Dondon](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF)
   (stock GGML GGUFs), and split 2-shard GGUFs (`unsloth/Qwen4-35B-A3B-GGUF`)
-  with zero-VRAM host-mmap PLE/Engram loading via `--ple` or
-  `KAILLM_QWEN4_PLE`, built-in `qwen3` reasoning and `qwen3_xml` tool-call
-  parsing, and automatic long-context KV sizing.
+  with zero-VRAM host-mapped PLE/Engram loading via `--ple` or
+  `KAILLM_QWEN4_PLE`, native MTP (`K=3`), built-in `qwen3` reasoning and
+  `qwen3_xml` tool-call parsing, and automatic long-context KV sizing. On a
+  single RTX PRO 6000 Blackwell (BF16 KV, `engram-BF16` at `0 MiB` VRAM),
+  Chimachima reaches up to `230.3 tok/s` B=1 with MTP `K=3` (`1.29–1.35×`
+  speedup across tiers), `746.5 tok/s` B=8 MTP, `2,155.6 tok/s` B=64 plain,
+  `20,194 tok/s` `PP8192` prefill, and `196.8–219.6 tok/s` sustained agentic
+  throughput across Chimachima and Dondon (`239.5 tok/s` B=1 MTP on Dondon
+  `IQ2_XXS`); on RTX 3090, 2-shard `UD-IQ2_XXS` reaches `161.1 tok/s` B=1 MTP
+  and `290.2 tok/s` B=4.
+  [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) ·
+  [RTX 3090](speed.md#gpu-3090-1-model-qwen4) ·
+  [RTX 2060](speed.md#gpu-2060-1-model-qwen4) ·
+  [GTX 1660 SUPER](speed.md#gpu-1660s-1-model-qwen4)
 - **December 3, 2026 · RTX 3090 3-track optimizations & Inkling serving UX.**
   Full 3-track Inkling 2 Mini optimization on 24 GB RTX 3090 (`sm_86`, exact BF16
   KV cache only): 82-SM attention splits, hybrid `dp4a` + `iq_cuda` decode
@@ -114,14 +125,18 @@ Check the [GPU benchmark tables](speed.md) for measured performance and
 configuration limits on your GPU. The [checkpoint index](speed.md#checkpoint-files)
 links to the exact files used.
 
-These batch-one decode highlights each use 65,536 output tokens.
+Batch-one decode highlights (65,536 output tokens per request unless noted):
 
 | GPU | Checkpoint | Input and mode | Decode (tok/s) |
 |---|---|---|---:|
+| [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) | Qwen4-35B-A3B kaiPTQ `IQ2_XXS` | plain (256 tok) / MTP `K=3` (8×512 greedy, BF16 KV, host Engram) | 170.5 / 230.3 |
+| [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) | Qwen4-35B-A3B kaiPTQ `Q3_K_S` | plain (256 tok) / MTP `K=3` (8×512 greedy, BF16 KV, host Engram) | 167.4 / 216.2 |
+| [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) | Qwen4-35B-A3B Dondon `IQ2_XXS` | plain (256 tok) / MTP `K=3` (8×512 greedy, BF16 KV, host Engram) | 189.9 / 239.5 |
 | [RTX 5090](speed.md#gpu-5090-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose / code tokens, exact, temperature 1.0 | 179.9 / 181.0 |
 | [RTX 5090](speed.md#gpu-5090-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose / code tokens, `--trust-me-bro 3 --dspark --spec-tokens 6` | 230.2 / 378.2 |
 | [RTX 5080](speed.md#gpu-5080-1-inkling-dec2) | Inkling 2 Mini kaiPTQ `Q2_K_XXS` | 4,096 prose tokens, exact, temperature 1.0 | 119.6 |
 | [RTX 5080](speed.md#gpu-5080-1-model-lfm) | LFM3 1.7B `QAD-Q4_0` | 8,192 code tokens, plain, greedy | 366.0 |
+| [RTX 3090](speed.md#gpu-3090-1-model-qwen4) | Qwen4-35B-A3B Unsloth `UD-IQ2_XXS` | 256 tok greedy, plain / embedded MTP `K=3` (BF16 KV, host Engram) | 131.6 / 161.1 |
 | [RTX 3090](speed.md#gpu-3090-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XXS` | 4,096 prose / code tokens, exact, temperature 1.0 | 99.4 / 99.4 |
 | [RTX 3090](speed.md#gpu-3090-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose / code tokens, `--trust-me-bro 3 --dspark --spec-tokens 6` | 79.2 / 192.9 |
 | [DGX Spark](speed.md#gpu-dgx-spark-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XXS` | 4,096 prose tokens, exact, temperature 1.0 | 45.4 |
@@ -141,7 +156,7 @@ The GPU links open the corresponding results in the speed report.
 | **Qwen3.8 27B** | [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (UD-Q2_K_XL) · [kaitchup/Qwen3.8-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen3.8-27B-chimachima-kaiPTQ) (Q2_K_XXS) | [RTX 3090](speed.md#gpu-3090-1-model-qwen) · [RTX 5080](speed.md#gpu-5080-1-model-qwen) · [RTX 5090](speed.md#gpu-5090-1-model-qwen) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen) |
 | **Inkling 2 Mini** | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (UD-IQ1_M, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL) · [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) (IQ4_NL) · [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) (Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) · [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (Q1_0_XS, Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) | [RTX 3050](speed.md#gpu-3050-1-model-inkling) · [RTX 3060](speed.md#gpu-3060-1-model-inkling) · [RTX 3080](speed.md#gpu-3080-1-model-inkling) · [RTX 3090](speed.md#gpu-3090-1-model-inkling) · [RTX 5070 Ti](speed.md#gpu-5070-ti-1-model-inkling) · [RTX 5080](speed.md#gpu-5080-1-model-inkling) · [RTX 5090](speed.md#gpu-5090-1-model-inkling) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-inkling) · [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) |
 | **Hy4 Flash** | [Xylolabs/Hy4-flash-GGUF](https://huggingface.co/Xylolabs/Hy4-flash-GGUF) (IQ2_M-E4) | [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-hy4) |
-| **Qwen4-35B-A3B** | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [kaitchup/Qwen4-35B-A3B-dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (2-shard) | RTX PRO 6000 · RTX 3090 · RTX 2060 · GTX 1660S |
+| **Qwen4-35B-A3B** | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [kaitchup/Qwen4-35B-A3B-dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-IQ1_S, UD-IQ2_XXS, UD-Q2_K_XL, UD-Q4_K_XL, 2-shard) | [GTX 1660 SUPER](speed.md#gpu-1660s-1-model-qwen4) · [RTX 2060](speed.md#gpu-2060-1-model-qwen4) · [RTX 3090](speed.md#gpu-3090-1-model-qwen4) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) |
 
 Earlier measurements cover LFM3 on RTX 3060 and A40 and Qwen3.8 Chimachima
 on RTX 3060. [Earlier short-context benchmarks](speed.md#earlier-short-context-benchmarks)

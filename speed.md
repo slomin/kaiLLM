@@ -4,11 +4,47 @@ Prefill and decode are aggregate tokens/s across the batch. Historical compariso
 
 [Prose source (Moby-Dick)](https://raw.githubusercontent.com/GITenberg/Moby-Dick--Or-The-Whale_2701/bdf1948e6cd00963730971e5624e764a35f238c3/2701-0.txt) · [Code source (CPython)](https://raw.githubusercontent.com/python/cpython/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Lib/ast.py) · [Benchmark code](benchmarks/long_context/) · [Checkpoints](#checkpoint-files) · [Timing data](benchmarks/long_context/results.jsonl) · [Availability](#availability)
 
-[1 × RTX 3050](#gpu-3050-1) · [1 × RTX 3060](#gpu-3060-1) · [1 × RTX 3080](#gpu-3080-1) · [1 × RTX 3090](#gpu-3090-1) · [4 × RTX 3090](#gpu-3090-4) · [1 × RTX 5070 Ti](#gpu-5070-ti-1) · [1 × RTX 5080](#gpu-5080-1) · [4 × RTX 5080](#gpu-5080-4) · [1 × RTX 5090](#gpu-5090-1) · [2 × RTX 5090](#gpu-5090-2) · [1 × RTX PRO 6000](#gpu-pro-6000-1) · [1 × DGX Spark](#gpu-dgx-spark-1)
+[1 × GTX 1660 SUPER](#gpu-1660s-1) · [1 × RTX 2060](#gpu-2060-1) · [1 × RTX 3050](#gpu-3050-1) · [1 × RTX 3060](#gpu-3060-1) · [1 × RTX 3080](#gpu-3080-1) · [1 × RTX 3090](#gpu-3090-1) · [4 × RTX 3090](#gpu-3090-4) · [1 × RTX 5070 Ti](#gpu-5070-ti-1) · [1 × RTX 5080](#gpu-5080-1) · [4 × RTX 5080](#gpu-5080-4) · [1 × RTX 5090](#gpu-5090-1) · [2 × RTX 5090](#gpu-5090-2) · [1 × RTX PRO 6000](#gpu-pro-6000-1) · [1 × DGX Spark](#gpu-dgx-spark-1)
 
 Red marks a kaiLLM rate when llama.cpp was more than 10% faster on the matched workload (**not optimized**). A dash indicates a missing measurement. † marks output that differed from a plain run on the same engine with the same sampler.
 
 **Archived greedy** selects the highest-probability token at each step (temperature 0). **Model-recommended** samples using the model publisher’s settings. Sampling can change the generated text and can affect draft acceptance and decode speed.
+
+<a id="gpu-1660s-1"></a>
+
+## 1 × GTX 1660 SUPER
+
+<a id="gpu-1660s-1-model-qwen4"></a>
+
+### Qwen4-35B-A3B
+
+#### Exact FP16 with pageable CPU-RAM expert offloading (December 5)
+
+Exact FP16 (`--dtype float16`, no Tensor Cores on `sm_75` GTX 1660 SUPER 6 GB, 5.63 GiB usable VRAM, 31 GiB host RAM) serving the 2-shard `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ2_XXS`) checkpoint with `--max-model-len 20480`, `--max-num-seqs 2`, `--spec-tokens 0`, eager execution, and `1.0 GiB` FP16 KV cache (`39,321` KV tokens, `1.92×` concurrency at 20k). All `40/40` routed MoE expert layers (`8.67 GiB`) stay in pageable host RAM and the `IQ4_NL` Engram table (`10.73 GiB`) stays in demand-paged CPU mmap (`0 MiB` VRAM, `0 MiB` pinned RAM).
+
+| Checkpoint | Mode | 4,430-tok Prefill (tok/s) | B1 Decode (tok/s) | Long-Reasoning Decode¹ | Model Load / Peak VRAM |
+|---|---|---:|---:|---:|---:|
+| [Unsloth `UD-IQ2_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (2-shard) | Exact FP16, 40/40 CPU offload, greedy | 126.8 (trial 1: 129.1) | 3.86 (128 tok, TTFT 2.03 s) | 4.55 tok/s | 3.34 GiB / 5,343 MiB |
+
+¹ Mean decode throughput over 3 greedy GPQA Diamond reasoning prompts (`--max-model-len 20480`).
+
+<a id="gpu-2060-1"></a>
+
+## 1 × RTX 2060
+
+<a id="gpu-2060-1-model-qwen4"></a>
+
+### Qwen4-35B-A3B
+
+#### Exact FP16 with pageable CPU-RAM expert offloading (December 5)
+
+Exact FP16 (`--dtype float16`, Turing `sm_75` with Tensor Cores, RTX 2060 6 GB, 5.62 GiB usable VRAM, 31 GiB host RAM) serving the 2-shard `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ2_XXS`) checkpoint with `--max-model-len 20480`, `--max-num-seqs 2`, `--spec-tokens 0`, eager execution, and `1.0 GiB` FP16 KV cache (`39,321` KV tokens, `1.92×` concurrency at 20k). All `40/40` routed MoE expert layers (`8.67 GiB`) stay in pageable host RAM and the `IQ4_NL` Engram table (`10.73 GiB`) stays in demand-paged CPU mmap (`0 MiB` VRAM, `0 MiB` pinned RAM).
+
+| Checkpoint | Mode | 4,430-tok Prefill (tok/s) | B1 Decode (tok/s) | Long-Reasoning Decode¹ | Model Load / Peak VRAM |
+|---|---|---:|---:|---:|---:|
+| [Unsloth `UD-IQ2_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (2-shard) | Exact FP16, 40/40 CPU offload, greedy | 170.7 (trial 1: 166.4) | 4.58 (128 tok, TTFT 1.82 s) | 4.00 tok/s | 3.34 GiB / 5,338 MiB |
+
+¹ Mean decode throughput over 4 greedy GPQA Diamond reasoning prompts (`--max-model-len 20480`).
 
 <a id="gpu-3050-1"></a>
 
@@ -359,6 +395,22 @@ Booted via `kaillm serve Inkling-2-Mini-chimachima-kaiPTQ-Q3_K_M.gguf --max-mode
 | 1 | dspark5 ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 834.7 | — | 33.0† | llama.cpp default (ub 512) | Model-recommended |
 | 2 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | — | 778.7 | — | 61.3 | llama.cpp default (ub 512) | Model-recommended |
 | 2 | plain ([llama.cpp b5ed9f2](https://github.com/unslothai/llama.cpp/commit/b5ed9f2845358124d1cbce91f475011047515e74)) | code | $\color{red}{633.3}$ | 908.9 | $\color{red}{18.9}$ | 63.9 | kaiLLM Full graphs · llama.cpp default (ub 512) | Model-recommended |
+
+<a id="gpu-3090-1-model-qwen4"></a>
+
+### Qwen4-35B-A3B
+
+#### 2-shard GGUF with UVA host Engram and native embedded MTP (December 5)
+
+Measured on a single 24 GB RTX 3090 (`sm_86`) serving [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-IQ2_XXS`, 2-shard) with BF16 KV cache (`4.0 GiB` reserved: `162,710` KV tokens plain / `105,676` tokens with embedded MTP), `--max-model-len 24576`, `--max-num-seqs 8`, decode CUDA graphs, and greedy decoding (`temperature=0.0`, 256 output tokens/request for `B1` and `B4`; `8,770`-token prompt for prefill). Shard 2 (`IQ4_NL` Engram table, `10.73 GiB`) stays UVA-pinned in host RAM (`0 MiB` VRAM).
+
+| Mode (`UD-IQ2_XXS`, 2-shard) | 8.8k Prefill (tok/s) | B1 Decode (tok/s) | B4 Decode (agg / per-req) | MTP Accept / Mean tok/step | GPQA Mean Decode¹ | Load / Ready VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| Exact plain (`--spec-tokens 0`) | 2,863.2 | 131.6 | 220.7 / 84.4 | — | 129.4 | 11.23 GiB / 16,418 MiB |
+| Exact + embedded MTP (`--spec-tokens 3`) | — | **161.1** (1.22×) | 224.1 / 83.7 | 43.3% / 2.300 | **177.6** | 12.07 GiB / 17,520 MiB |
+| `--trust-me-bro 2` + embedded MTP (`--spec-tokens 3`) | **3,173.6** | 157.9 | **290.2** / 84.6 | 43.5% / 2.306 | 161.5 | 12.07 GiB / 17,660 MiB |
+
+¹ Mean single-stream decode speed across greedy GPQA Diamond reasoning prompts (`10` prompts plain; `5` prompts with MTP, up to `16,384` output tokens/prompt).
 
 <a id="gpu-3090-4"></a>
 
@@ -1443,6 +1495,73 @@ The merged build uses eager MoE combine. For Dondon Q2_K_S it decoded at 58.3 to
 |---:|---|---|---:|---:|---:|---:|---|---|
 | 1 | plain ([Hy4 PR 0a054d0](https://github.com/ggml-org/llama.cpp/commit/0a054d0b02454c998e068381d15f3f6615bdd987)) | code | — | 2071.3 | — | 49.7 | llama.cpp default (ub 512) | Model-recommended |
 
+<a id="gpu-pro-6000-1-model-qwen4"></a>
+
+### Qwen4-35B-A3B
+
+#### Blackwell `sm_120` throughput, native MTP `K=3`, and agentic serving (December 5)
+
+Measured on a single 96 GiB NVIDIA RTX PRO 6000 Blackwell (`sm_120`) in kaiLLM with an exact BF16 KV cache, CUDA graphs, and host-mapped `engram-BF16` (`40.96 GB` host RAM, **`0 MiB` VRAM** via CUDA UVA; `engram-IQ4_NL` at `11.52 GB` host RAM is a drop-in lower-RAM alternative with `+0.0017` held-out KL@10 on `chimachima Q3_K_S`). Chimachima checkpoints use `itq-moe` routed experts with BF16 dense MLP compensators and fused Blackwell SwiGLU ITQ kernels; Dondon and Unsloth checkpoints use stock GGML kernels.
+
+**Throughput sweep — Plain vs. MTP `K=3` (aggregate tok/s, BF16 KV, `engram-BF16` at 0 MiB VRAM)**
+
+| Checkpoint (Layers 0–39 GB)¹ | `PP8192` Prefill | B1 Plain² | B1 MTP `K=3`³ (Speedup) | B8 Plain² | B8 MTP `K=3`³ (Speedup) | B32 Plain / MTP² | B64 Plain / MTP² | Model + MTP Load VRAM⁴ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [kaiPTQ `IQ2_XXS`](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (7.98 GB) | 19,906 | 170.5 | **230.3** (1.35×) | 679.7 | **746.5** (1.10×) | 1,429.2 / 1,020.3 | **2,155.6** / 1,478.5 | 10.63 GiB |
+| [kaiPTQ `IQ2_XS`](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (9.98 GB) | **20,194** | 161.5 | **209.2** (1.30×) | 663.7 | **733.9** (1.11×) | **1,436.1** / 874.2 | **2,101.3** / 1,692.7 | 12.49 GiB |
+| [kaiPTQ `Q2_K_S`](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (11.98 GB) | 19,751 | 159.1 | **208.2** (1.31×) | 643.3 | **679.0** (1.06×) | 1,338.5 / 872.6 | **2,041.7** / 1,635.1 | 14.33 GiB |
+| [kaiPTQ `Q3_K_S`](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (15.98 GB) | 19,802 | 167.4 | **216.2** (1.29×) | 648.7 | **667.1** (1.03×) | 1,315.1 / 986.3 | **2,001.5** / 1,624.1 | 18.09 GiB |
+| [Dondon `IQ2_XXS`](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (7.99 GB) | 17,586 | 189.9 | **239.5** (1.26×) | 664.3 | 649.4 (0.98×) | 1,331.1 / 894.0 | 1,718.6 / 1,527.7 | — |
+| [Dondon `IQ2_XS`](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (9.98 GB) | 17,638 | 184.6 | **235.0** (1.27×) | 704.8 | 651.7 (0.92×) | 1,297.3 / 1,006.7 | 1,665.0 / 1,573.4 | 12.23 GiB |
+| [Dondon `Q2_K_S`](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (11.98 GB) | 17,686 | 179.8 | **219.5** (1.22×) | 676.0 | 649.0 (0.96×) | 1,309.3 / 968.0 | 1,738.5 / 1,595.0 | 14.17 GiB |
+| [Dondon `Q3_K_S`](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (15.98 GB) | 17,649 | 177.5 | **218.2** (1.23×) | 669.1 | 652.7 (0.98×) | 1,277.7 / 1,032.4 | 1,682.5 / 1,649.7 | 18.02 GiB |
+| [Unsloth `UD-IQ1_S`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (9.27 / 9.75 GB*) | 17,695 | **192.6** | **240.9** (1.25×) | **741.2** | 669.9 (0.90×) | 1,359.4 / 1,118.6 | 1,706.6 / 1,492.3 | — |
+| [Unsloth `UD-IQ2_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (11.39 / 11.88 GB*) | 17,688 | 189.3 | **234.5** (1.24×) | 707.5 | 707.9 (1.00×) | 1,348.1 / 1,030.4 | 1,755.2 / 1,668.7 | — |
+| [Unsloth `UD-Q2_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (15.67 / 16.16 GB*) | 17,801 | 187.3 | **230.1** (1.23×) | 696.2 | 647.1 (0.93×) | 1,274.5 / 1,010.1 | 1,670.9 / 1,456.1 | — |
+| [Unsloth `UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (24.13 / 24.72 GB*) | 17,475 | 173.0 | **227.4** (1.31×) | 666.4 | 596.1 (0.89×) | 1,176.7 / 962.2 | 1,658.8 / 1,531.2 | — |
+| `Qwen4-35B-A3B` BF16 (70.13 GB) | 17,169 | 133.1 | **170.6** (1.28×) | 526.7 | **545.4** (1.04×) | 1,149.1 / 968.9 | — / — | — |
+
+¹ Checkpoint sizes exclude the external host-mapped Engram table (`engram-BF16` 40.96 GB / `engram-IQ4_NL` 11.52 GB) and standalone MTP drafter. `*` Unsloth shard-1 raw sizes include `0.49–0.59 GB` of embedded `blk.40.*` MTP weights.
+
+² Plain `B1 / B8 / B32 / B64`, MTP `B32 / B64`, and `PP8192` prefill (8,192 prompt tokens → 1 output token, median of 3 runs) use `--max-model-len 16384`, ~128-token technical prompts, and 256 output tokens/request (`temperature=0.7, top_p=0.95, top_k=20`). On that same 256-token sampled prompt, MTP `K=3` reached `175.7–213.4 tok/s` (`B1`) / `531.3–727.5` (`B8`) on Chimachima and `203.0–225.9` (`B1`) / `626.3–689.3` (`B8`) on Dondon. At `B=32/64`, plain decoding is faster than MTP; Chimachima scales `+18%–26%` higher at `B=64` (`2,001.5–2,155.6` vs `1,665.0–1,738.5 tok/s`) and `+12%` faster on `PP8192` prefill (`19.8–20.2k` vs `~17.6k tok/s`).
+
+³ `B1` and `B8` MTP `K=3` rates use the deterministic 8-prompt × 512-token (`4,096` generated tokens, greedy `temperature=0.0`, `max_model_len=8192`) multi-domain suite with Qwen4's standalone BF16 MTP draft head (`num_speculative_tokens=3`). Both `chimachima` and `dondon` repositories also ship `mtp-Qwen4-35B-A3B-Q8_0.gguf` (`2.01 GB`) for `llama.cpp --spec-type draft-mtp`; kaiLLM uses either an embedded GGUF MTP head (as on RTX 3090 above) or the standalone BF16 MTP draft head.
+
+⁴ Resident GPU weight memory reported by vLLM at startup (`Model loading took ...`) with the standalone BF16 MTP draft head loaded alongside the checkpoint (`max_model_len=65536`, `gpu_memory_utilization=0.85`), leaving `56.33–64.31 GiB` for BF16 KV cache (`1.82M–2.08M` KV tokens; `27.8×–31.8×` concurrency at 65k).
+
+**Native MTP `K=3` draft acceptance (`8 × 512 = 4,096` greedy tokens, BF16 MTP draft) & multimodal vision check**
+
+| Checkpoint | B1 MTP (tok/s) | B1 Accept % | B1 Mean tok/step | B8 MTP (tok/s) | B8 Accept % | B8 Mean tok/step | Vision (`mmproj-BF16`)⁵ |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| kaiPTQ `IQ2_XXS` | 230.3 | 46.01% | 2.380 | **746.5** | 46.37% | 2.391 | PASS |
+| kaiPTQ `IQ2_XS` | 209.2 | 45.30% | 2.359 | 733.9 | 45.46% | 2.364 | PASS |
+| kaiPTQ `Q2_K_S` | 208.2 | 46.57% | 2.397 | 679.0 | 45.01% | 2.350 | PASS |
+| kaiPTQ `Q3_K_S` | 216.2 | **47.37%** | **2.421** | 667.1 | 47.11% | 2.413 | PASS |
+| Dondon `IQ2_XXS` | 239.5 | 44.79% | 2.344 | 649.4 | 42.56% | 2.277 | PASS |
+| Dondon `IQ2_XS` | 235.0 | 45.21% | 2.356 | 651.7 | 45.00% | 2.350 | PASS |
+| Dondon `Q2_K_S` | 219.5 | 45.76% | 2.373 | 649.0 | 45.01% | 2.350 | PASS |
+| Dondon `Q3_K_S` | 218.2 | 45.08% | 2.352 | 652.7 | 46.86% | 2.406 | PASS |
+| Unsloth `UD-IQ1_S` | **240.9** | 44.00% | 2.320 | 669.9 | 42.83% | 2.285 | — |
+| Unsloth `UD-IQ2_XXS` | 234.5 | 45.39% | 2.362 | 707.9 | 46.92% | 2.408 | — |
+| Unsloth `UD-Q2_K_XL` | 230.1 | 45.96% | 2.379 | 647.1 | 45.73% | 2.372 | — |
+| Unsloth `UD-Q4_K_XL` | 227.4 | 45.55% | 2.366 | 596.1 | 45.86% | 2.376 | — |
+| `Qwen4-35B-A3B` BF16 | 170.6 | 45.41% | 2.362 | 545.4 | **47.15%** | **2.414** | PASS |
+
+⁵ End-to-end multimodal verification (shape recognition, synthetic OCR, and bar-chart reading) using untouched `Qwen4-35B-A3B-mmproj-BF16.gguf` (`0.90 GB`).
+
+**Sustained agentic multi-turn throughput — 64 interactive 3D voxel worlds (8 worlds/checkpoint, `engram-BF16` + BF16 MTP `K=3`, `max_model_len=65536`, `thinking=high`, `T=1.0, top_p=0.95, top_k=20`, prefix caching on)**
+
+| Checkpoint | Worlds Built | Total Output Tokens | Total LLM Time | Avg LLM Speed (tok/s) | Per-World Speed Range |
+|---|:---:|---:|---:|---:|---:|
+| kaiPTQ `IQ2_XXS` | 8/8 | 155,128 | 708.6 s | 218.9 | 210.7–231.8 |
+| kaiPTQ `IQ2_XS` | 8/8 | 129,687 | 638.8 s | 203.0 | 194.7–214.2 |
+| kaiPTQ `Q2_K_S` | 8/8 | 164,755 | 837.3 s | 196.8 | 189.0–217.1 |
+| kaiPTQ `Q3_K_S` | 8/8 | 125,849 | 628.4 s | 200.3 | 187.4–216.9 |
+| Dondon `IQ2_XXS` | 2/8 | 362,004 | 1,707.0 s | 212.1 | 206.0–219.6 |
+| Dondon `IQ2_XS` | 6/8 | 223,453 | 1,017.6 s | **219.6** | 205.6–237.9 |
+| Dondon `Q2_K_S` | 8/8 | 144,411 | 669.6 s | 215.7 | 208.1–235.1 |
+| Dondon `Q3_K_S` | 8/8 | 167,458 | 815.4 s | 205.4 | 198.6–233.2 |
+
 <a id="gpu-dgx-spark-1"></a>
 
 ## 1 × DGX Spark
@@ -1606,6 +1725,20 @@ See configuration limits under each checkpoint and GPU.
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/1268c29b21d41c668a5b11044e9e9e2c6f0c2b75) (Q3_K_M) | dondon | `Inkling-2-Mini-dondon-Q3_K_M.gguf` |
 | Hy4 Flash | [Xylolabs/Hy4-flash-GGUF](https://huggingface.co/Xylolabs/Hy4-flash-GGUF/tree/cc17e8a68a84db84a367f56fd42fbd40b54b28e2) (IQ2_M-E4) | ordinary | `Hy4-flash-IQ2_M-E4-00001-of-00002.gguf`<br>`Hy4-flash-IQ2_M-E4-00002-of-00002.gguf` |
 | Hy4 Flash | [kaitchup/Hy4-flash-dondon-GGUF](https://huggingface.co/kaitchup/Hy4-flash-dondon-GGUF/tree/ee58ad539c09c0b2b290a06f17c99e638a0db139) (Q2_K_M) | dondon | `Hy4-flash-dondon-Q2_K_M-00001-of-00002.gguf`<br>`Hy4-flash-dondon-Q2_K_M-00002-of-00002.gguf` |
+| Qwen4-35B-A3B | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (IQ2_XXS) | kaiPTQ | `Qwen4-35B-A3B-chimachima-kaiPTQ-IQ2_XXS.gguf` |
+| Qwen4-35B-A3B | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (IQ2_XS) | kaiPTQ | `Qwen4-35B-A3B-chimachima-kaiPTQ-IQ2_XS.gguf` |
+| Qwen4-35B-A3B | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (Q2_K_S) | kaiPTQ | `Qwen4-35B-A3B-chimachima-kaiPTQ-Q2_K_S.gguf` |
+| Qwen4-35B-A3B | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (Q3_K_S) | kaiPTQ | `Qwen4-35B-A3B-chimachima-kaiPTQ-Q3_K_S.gguf` |
+| Qwen4-35B-A3B | [kaitchup/Qwen4-35B-A3B-dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (IQ2_XXS) | dondon | `Qwen4-35B-A3B-dondon-IQ2_XXS.gguf` |
+| Qwen4-35B-A3B | [kaitchup/Qwen4-35B-A3B-dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (IQ2_XS) | dondon | `Qwen4-35B-A3B-dondon-IQ2_XS.gguf` |
+| Qwen4-35B-A3B | [kaitchup/Qwen4-35B-A3B-dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (Q2_K_S) | dondon | `Qwen4-35B-A3B-dondon-Q2_K_S.gguf` |
+| Qwen4-35B-A3B | [kaitchup/Qwen4-35B-A3B-dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (Q3_K_S) | dondon | `Qwen4-35B-A3B-dondon-Q3_K_S.gguf` |
+| Qwen4-35B-A3B | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-IQ1_S) | ordinary | `UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf`<br>`UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf` |
+| Qwen4-35B-A3B | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-IQ2_XXS) | ordinary | `UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf`<br>`UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf` |
+| Qwen4-35B-A3B | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-Q2_K_XL) | ordinary | `UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf`<br>`UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf` |
+| Qwen4-35B-A3B | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-Q4_K_XL) | ordinary | `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`<br>`UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf` |
+| Qwen4-35B-A3B (Engram) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/engram) (PLE tables) | companion | `engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` (11.52 GB)<br>`engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file` (15.36 GB)<br>`engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file` (21.76 GB)<br>`engram/Qwen4-35B-A3B-engram-BF16.gguf_file` (40.96 GB) |
+| Qwen4-35B-A3B (Vision / MTP) | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) · [dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) | companion | `Qwen4-35B-A3B-mmproj-BF16.gguf` (0.90 GB)<br>`mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.01 GB, for llama.cpp) |
 
 </details>
 
