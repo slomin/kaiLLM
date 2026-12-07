@@ -179,6 +179,8 @@ The installer prepares an isolated Python 3.12 environment for the checked-out
 source. The first server start may take several minutes to prepare kernels
 and CUDA graphs. The launcher lives at `~/.local/bin/kaillm`.
 `kaillm --version` also shows the checkout fingerprint alongside the package version.
+For GPU-less container or CI builds targeting RTX 30-series or Turing GPUs, set
+`KAILLM_CUDA_CAPABILITY=8.6` (or `7.5`) when running `bash install.sh`.
 
 Ordinary Qwen3.5/Qwen3.8 GGUFs use compute capability 12.0 by default.
 The Qwen3.8 27B Chimachima Q2_K_XXS also runs on the 12 GB RTX 3060.

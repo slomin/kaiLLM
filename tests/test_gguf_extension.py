@@ -53,11 +53,27 @@ class ExtensionStep(unittest.TestCase):
         self.assertEqual(ext.decide("7.0", self.toolkit, self.payload)[0], "skip")
 
     def test_gpu_query_failure_means_no_gpu(self):
-        with patch.object(ext.subprocess, "run", side_effect=FileNotFoundError("nvidia-smi")):
-            self.assertIsNone(ext.gpu_capability())
-        completed = subprocess.CompletedProcess([], 0, stdout="8.6\n", stderr="")
-        with patch.object(ext.subprocess, "run", return_value=completed):
+        env = {k: v for k, v in os.environ.items() if k != "KAILLM_CUDA_CAPABILITY"}
+        with patch.dict(os.environ, env, clear=True):
+            with patch.object(ext.subprocess, "run", side_effect=FileNotFoundError("nvidia-smi")):
+                self.assertIsNone(ext.gpu_capability())
+            completed = subprocess.CompletedProcess([], 0, stdout="8.6\n", stderr="")
+            with patch.object(ext.subprocess, "run", return_value=completed):
+                self.assertEqual(ext.gpu_capability(), "8.6")
+
+    def test_cuda_capability_env_override_for_gpuless_builds(self):
+        with (patch.dict(os.environ, {"KAILLM_CUDA_CAPABILITY": " 8.6 "}),
+              patch.object(ext.subprocess, "run", side_effect=AssertionError("nvidia-smi should not run"))):
             self.assertEqual(ext.gpu_capability(), "8.6")
+            self.assertEqual(ext.decide(ext.gpu_capability(), self.toolkit, self.payload), ("build", None, False))
+        with (patch.dict(os.environ, {"KAILLM_CUDA_CAPABILITY": "   "}),
+              patch.object(ext.subprocess, "run", side_effect=FileNotFoundError("nvidia-smi"))):
+            self.assertIsNone(ext.gpu_capability())
+        lines = []
+        with (patch.object(ext, "gpu_capability", side_effect=AssertionError("gpu_capability should not run")),
+              patch.object(ext, "venv_cuda_home", return_value=self.toolkit)):
+            self.assertEqual(ext.build(payload=self.payload, capability="12.0", out=lines.append), 0)
+        self.assertIn("not used", lines[0])
 
     def test_build_reports_skips_and_succeeds(self):
         for capability, toolkit, expected in (("12.0", self.toolkit, "not used"), (None, self.toolkit, "Warning"),

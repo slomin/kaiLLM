@@ -120,7 +120,10 @@ def venv_cuda_home(purelib=None):
 
 
 def gpu_capability(device="0"):
-    """Compute capability of the selected GPU (nvidia-smi), or None without a usable NVIDIA GPU."""
+    """Compute capability from KAILLM_CUDA_CAPABILITY (for GPU-less builds) or nvidia-smi."""
+    override = os.environ.get("KAILLM_CUDA_CAPABILITY", "").strip()
+    if override:
+        return override
     try:
         completed = subprocess.run(
             ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader", "-i", device],
@@ -157,7 +160,8 @@ def decide(capability, cuda_home, payload=None):
     """('build', None, False) or ('skip', message, is_warning) for the installer."""
     if capability is None:
         return ("skip", "Warning: no NVIDIA GPU was found, so the GGUF CUDA extension for RTX 30-series GPUs was not "
-                f"built ({FALLBACK} there). Run bash install.sh again on the GPU machine.", True)
+                f"built ({FALLBACK} there). Run bash install.sh again on the GPU machine, or set "
+                "KAILLM_CUDA_CAPABILITY=8.6 (or 7.5) for a GPU-less container build.", True)
     if not wanted(capability, payload):
         return ("skip", f"GGUF CUDA extension: not used on compute capability {capability}.", False)
     if cuda_home is None:
@@ -257,12 +261,12 @@ class BuildError(RuntimeError):
     pass
 
 
-def build(*, payload=None, log=None, force=False, device="0", out=print):
+def build(*, payload=None, log=None, force=False, device="0", capability=None, out=print):
     """Build and install the extension when this GPU needs it: 0 when it is installed, current or not needed, WARNED
     after a failure (the warning is printed)."""
     payload = Path(payload or payload_root())
     started = time.monotonic()
-    capability = gpu_capability(device)
+    capability = capability or gpu_capability(device)
     cuda_home = venv_cuda_home()
     action, message, warning = decide(capability, cuda_home, payload)
     if action == "skip":
@@ -400,12 +404,14 @@ def main(argv=None):
     make.add_argument("--log", type=Path, help="Append the full build output to this file")
     make.add_argument("--force", action="store_true", help="Rebuild even when the installed extension is current")
     make.add_argument("--device", default="0")
+    make.add_argument("--compute-capability", help="Target CUDA compute capability for GPU-less builds (e.g. 8.6)")
     show = commands.add_parser("status", help="Print the extension status for this GPU")
     show.add_argument("--device", default="0")
+    show.add_argument("--compute-capability", help="Target CUDA compute capability override (e.g. 8.6)")
     args = parser.parse_args(argv)
     if args.command == "build":
-        return build(log=args.log, force=args.force, device=args.device)
-    print(json.dumps(status(gpu_capability(args.device)), indent=2))
+        return build(log=args.log, force=args.force, device=args.device, capability=args.compute_capability)
+    print(json.dumps(status(args.compute_capability or gpu_capability(args.device)), indent=2))
     return 0
 
 
