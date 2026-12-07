@@ -473,3 +473,7 @@ def register() -> None:
     from .qwen4.runtime_patches import install as install_qwen4
 
     install_qwen4()
+
+    from .consensus import install_consensus_hook
+
+    install_consensus_hook()

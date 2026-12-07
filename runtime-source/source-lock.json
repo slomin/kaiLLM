@@ -17,7 +17,7 @@
     "vllm-overrides/vllm/v1/worker/gpu/spec_decode/ngram/conditional_kernels.py": "6de90d5f70b2421456f44714947cd42d339ec404fa11473d460ac821b696dbbf",
     "vllm-overrides/vllm/v1/worker/gpu/spec_decode/ngram/single_active.py": "a5d90b20aa5246e32d3271edd23b61c456d598f143d99496df990a00ac6f8987",
     "vllm-overrides/vllm/v1/worker/gpu/spec_decode/ngram/speculator.py": "65d44f7a062d80c0d1a7fb0537b1b72ee82a4418d9aee06c068e3f6db26ac6a7",
-    "deployment/serve.py": "7d4415c26da3d03643f0698c4e408a820994393b4a4acb2ccbdbdc8d817a7cff",
+    "deployment/serve.py": "24b7d9aacd5da94674b080e227417d3fab31be776439cb025d1690a2771032e3",
     "deployment/serving-catalog.json": "1116d6241761857b28a3c864eeb91e41902524a855e99867a3dba4697d679cd7",
     "deployment/sitecustomize.py": "7bf5ab5b8b6cfb6473c1c233d6b7d34ff5f7a5a77ebdc2c043c686fc8507a06f",
     "gguf-reader/LICENSE": "ef78c7e6659e34c798194f0d344e807c722de70cbca1359ef54772661e11ca38",
@@ -199,10 +199,10 @@
     "vllm_gguf_plugin/lfm3_registration.py": "99c2ad562dda39ed93efa746161bab63eec7ad7442f5a3fabaf7fa7349643e98",
     "vllm_gguf_plugin/loader.py": "4512729ab286093ce63e6a04f45b8c1e25a554f8b3d1a5b36c8c1a566129707e",
     "vllm_gguf_plugin/ops.py": "85f3060f6bcc500cc97780840c43c9221d5ef2969948c78abced5c309979ef47",
-    "vllm_gguf_plugin/plugin.py": "361bbe194b42fe71b7c2e75cd60dde61daf0089690443daee63aa60aae1cdbae",
+    "vllm_gguf_plugin/plugin.py": "7274e3621f0009212993463e3ccf5408f04c0279662d342379a24edfa517834e",
     "vllm_gguf_plugin/qwen35_defaults.py": "37939108702cef4536449a8f1ad35d1a31869b939b0a952d70d7110af3a95997",
     "vllm_gguf_plugin/qwen35_metadata.py": "71841d124570b43aa1b4beceb11ca91ff84b4dfa2ad64c3aaaafbb71403f0da0",
-    "vllm_gguf_plugin/serve.py": "82b5b9633d16239c5a9c93b0121c3051927d18bfe6c779655cbbfa4fb7d6e0d5",
+    "vllm_gguf_plugin/serve.py": "6621ad430ed5c88aba4e1d60ee9ee67b0704abda4d0acc54d25855fb86664fcb",
     "vllm_gguf_plugin/serving_policy.py": "60ee8dc39e1a3abe37ee71e9a5245813238d00c5f596fdf7b3507556719359de",
     "vllm_gguf_plugin/weight_utils.py": "006cebabdd2f0e5d08ca15079620eab392f2a68b5879fc69f1a717924e730a05",
     "vllm_gguf_plugin/yaqa_gguf.py": "ca50af1fe125a72ba0de5a4359a6c41218f09e61c7a7c92f0ed46cb9d7a28323",
@@ -598,6 +598,7 @@
     "vllm_gguf_plugin/qwen4/qsa_sm75.py": "52536f19a56f7d7f1273dd48782d0c30cb9b1886d2321fcb28c21701160fb9d3",
     "vllm_gguf_plugin/qwen4/runtime_patches.py": "edfcddf568a0d5db4b9e8ed14b10a098655fcb65b80046503fbddc09e0e79702",
     "vllm_gguf_plugin/qwen4_metadata.py": "fda5e9b3ba717f3e5e2b1181d965671bad8c3f05bac04224d7dcbaaf8558f6bf",
-    "vllm_gguf_plugin/weights_adapter/qwen4.py": "bb857fb4c2cb64ba80bd94089f1b8a62da112ae1afc64e90648fab6375e587a8"
+    "vllm_gguf_plugin/weights_adapter/qwen4.py": "bb857fb4c2cb64ba80bd94089f1b8a62da112ae1afc64e90648fab6375e587a8",
+    "vllm_gguf_plugin/consensus.py": "6aa0f26b5fef562e7b11dd3ad0376927ac8b1dfca1a1c0e8060d7a6856b22b96"
   }
 }

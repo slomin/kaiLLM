@@ -105,7 +105,7 @@ def main(argv=None):
     parser.set_defaults(catalog=Path(__file__).with_name("serving-catalog.json"))
     parser.add_argument("--core-root", type=Path)
     parser.add_argument("--cuda-home")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(serve._normalize_argv(sys.argv[1:] if argv is None else argv))
     if args.compute_capability and not args.dry_run:
         parser.error("--compute-capability is only available with --dry-run")
     if args.device is not None:

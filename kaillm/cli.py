@@ -148,6 +148,20 @@ def _has_flag(forwarded: list[str], name: str) -> bool:
     return any(item == name or item.startswith(prefix) for item in forwarded)
 
 
+def _consensus_streams(forwarded: list[str]) -> int:
+    """Return requested --consensus stream count from forwarded flags (0 if disabled)."""
+    for i, item in enumerate(forwarded):
+        if item == "--consensus":
+            if i + 1 < len(forwarded) and forwarded[i + 1].isdigit():
+                return int(forwarded[i + 1])
+            return 5
+        if item.startswith("--consensus="):
+            raw = item.split("=", 1)[1]
+            if raw.isdigit():
+                return int(raw)
+    return 0
+
+
 def _align_up(value: int, step: int) -> int:
     return ((value + step - 1) // step) * step
 
@@ -398,8 +412,9 @@ def prepare_serve(args, forwarded):
     if auto_sized_kv and not args.dry_run:
         print(f"kaiLLM: auto-sized --kv-cache-memory-bytes to {kv / _GIB:.2f} GiB "
               f"for --max-model-len {args.max_model_len}", file=sys.stderr)
+    effective_max_num_seqs = max(args.max_num_seqs, _consensus_streams(forwarded))
     command = [sys.executable, str(launcher), model,
-               "--max-num-seqs", str(args.max_num_seqs),
+               "--max-num-seqs", str(effective_max_num_seqs),
                "--max-model-len", str(args.max_model_len),
                "--kv-cache-memory-bytes", str(kv),
                "--host", args.host, "--port", str(args.port),

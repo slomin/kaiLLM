@@ -48,8 +48,8 @@ def parser():
                         help="Enable automatic tool choice. Defaults to enabled for the standard LFM3 and Inkling chat templates.")
     result.add_argument("--reasoning-parser",
                         help="Select the vLLM chat reasoning parser (use 'none' to disable family defaults)")
-    result.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=False,
-                        help="Enable vLLM automatic prefix caching (multi-turn KV reuse; vLLM auto-aligns Inkling conv cache)")
+    result.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable vLLM automatic prefix caching (multi-turn KV reuse; vLLM auto-aligns Inkling conv cache; auto-enabled with --consensus)")
     result.add_argument("--served-model-name")
     result.add_argument("--host", default="127.0.0.1")
     result.add_argument("--port", type=positive, default=8000)
@@ -103,6 +103,32 @@ def parser():
              "1 = balanced (Quest256 BF16 sparse global attention, FP8 prefill MoE, W4A8/W5A8 dense & lm_head, exact spec verify); "
              "2 = aggressive (tighter Quest112, CUDA-fused dynamic MoE expert pruning, W4A8 lm_head, calibrated anti-looping lossy spec); "
              "3 = wild / max speed (Quest64, aggressive MoE expert pruning, W4A8 drafter + wild anti-looping lossy spec)",
+    )
+    result.add_argument(
+        "--consensus", nargs="?", const=5, default=0, type=nonnegative, metavar="N",
+        help="Experimental: enable single-pass batched multi-stream consensus serving with N diverse parallel streams "
+             "(bare flag defaults to 5; auto-enables prefix caching and bumps --max-num-seqs >= N; "
+             "compatible with exact & lossy --dspark speculative decoding)",
+    )
+    result.add_argument(
+        "--consensus-strategy",
+        choices=("auto", "deepconf", "self_certainty", "borda", "mbr", "majority", "logprob", "bon"),
+        default="auto",
+        help="Consensus aggregation strategy across parallel streams (default: auto — DeepConf/CISC vote for structured outputs, confidence-weighted MBR + AST guard for open-ended/code outputs)",
+    )
+    result.add_argument(
+        "--consensus-portfolio",
+        choices=("diverse", "diverse_greedy_anchor", "identical_t06", "temp_only"),
+        default="diverse",
+        help="Per-stream sampling parameter portfolio for --consensus (default: diverse)",
+    )
+    result.add_argument(
+        "--consensus-early-stop", action=argparse.BooleanOptionalAction, default=True,
+        help="Early-abort remaining --consensus streams once a clean consensus quorum forms or stragglers lag (default: enabled)",
+    )
+    result.add_argument(
+        "--consensus-top-logprobs", type=nonnegative, default=20, metavar="K",
+        help="Top-K raw logprobs collected internally per --consensus stream for DeepConf/Self-Certainty scoring (0..20, default: 20)",
     )
     return result
 
@@ -181,6 +207,15 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     """
     if not 0 < args.gpu_memory_utilization <= 1 or args.port > 65535:
         raise ValueError("Require memory utilization in (0,1] and a valid port")
+    consensus_streams = int(getattr(args, "consensus", 0) or 0)
+    if consensus_streams == 1:
+        raise ValueError("--consensus requires at least 2 parallel streams (e.g. --consensus or --consensus 5)")
+    if consensus_streams >= 2 and getattr(args, "dspine", None):
+        raise ValueError("--consensus cannot be combined with --dspine (--dspine requires --max-num-seqs 1)")
+    consensus_top_lp = int(getattr(args, "consensus_top_logprobs", 20))
+    if consensus_top_lp > 20:
+        raise ValueError("--consensus-top-logprobs must be between 0 and 20")
+    max_num_seqs = max(args.max_num_seqs, consensus_streams)
     family = family or {}
     speculation = family.get("speculation", "ngram")
     if getattr(args, 'dspark', None):
@@ -218,7 +253,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     elif getattr(args, "dspine", None):
         spec, tokens = dspine_speculative_config(args)
     elif speculation == "mtp":
-        tokens = policy.choose_mtp_tokens(args.max_num_seqs)
+        tokens = policy.choose_mtp_tokens(max_num_seqs)
         if args.spec_tokens is not None:
             tokens = args.spec_tokens
         spec = policy.mtp_config(tokens)
@@ -226,7 +261,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         tokens, spec = 0, None
     else:
         tokens = policy.choose_speculative_tokens(
-            args.max_num_seqs, args.maximum_speculative_tokens, args.verifier_row_budget
+            max_num_seqs, args.maximum_speculative_tokens, args.verifier_row_budget
         )
         if args.spec_tokens is not None:
             tokens = args.spec_tokens
@@ -237,9 +272,9 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         spec = json.loads(args.speculative_config)
         tokens = int(spec.get("num_speculative_tokens", tokens))
     captures = policy.capture_family(
-        args.max_num_seqs, tokens, args.max_num_batched_tokens
+        max_num_seqs, tokens, args.max_num_batched_tokens
     )
-    if (tokens == 3 and args.max_num_seqs == 1 and getattr(args, 'dspark', None)
+    if (tokens == 3 and max_num_seqs == 1 and getattr(args, 'dspark', None)
             and selected['environment'].get('VLLM_GGUF_YAQA_CUDA_ARCH') == 'sm121'
             and os.getenv('KAILLM_SPARK_DSPARK5_ROW_ROUTER') == '1'):
         captures = sorted({*captures, 3})
@@ -257,7 +292,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     if chima_xs_verifier:
         if not (
             getattr(args, "dspark", None) and family.get("architecture") == "inkling2_loop"
-            and args.max_num_seqs == 1 and tokens == 5 and args.max_num_batched_tokens == 512
+            and max_num_seqs == 1 and tokens == 5 and args.max_num_batched_tokens == 512
             and args.max_model_len == 73728 and graph_mode == "FULL" and prefill_graphs
             and getattr(args, "kv_cache_dtype", "auto") in ("auto", "bfloat16")
         ):
@@ -267,12 +302,12 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     if not prefill_graphs:
         # decode / verification graphs only: prefill chunks run eagerly (their graphs hold the largest activation
         # pool; ~1 % of a chunk's time on an RTX 3060), which leaves that memory to the KV cache
-        rows = args.max_num_seqs * (tokens + 1)
+        rows = max_num_seqs * (tokens + 1)
         if getattr(args, "dspark", None) and tokens > 0:
             if spec and spec.get("enable_adaptive_verification"):
                 captures = sorted({c for c in range(1, min(rows, 8) + 1)} | {c for c in range(8, rows + 1, 2)} | {rows})
             else:
-                captures = sorted({c for c in captures if c <= rows} | {q * (tokens + 1) for q in range(1, args.max_num_seqs + 1)})
+                captures = sorted({c for c in captures if c <= rows} | {q * (tokens + 1) for q in range(1, max_num_seqs + 1)})
         else:
             captures = [c for c in captures if c <= 2 * rows] or [rows]
         if graph_mode == "FULL_DECODE_ONLY" and not (spec and spec.get("enable_adaptive_verification")):
@@ -286,7 +321,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     additional_config = {"cudagraph_specialize_prefill": prefill_graphs}
     if (
         os.getenv("KAILLM_INKLING_ORDINARY_PAIR_ATTENTION") == "1"
-        and (family.get("architecture"), args.max_num_seqs, graph_mode, tokens, spec)
+        and (family.get("architecture"), max_num_seqs, graph_mode, tokens, spec)
         == ("inkling2_loop", 2, "FULL", 0, None)
         and getattr(args, "kv_cache_dtype", "auto") in ("auto", "bfloat16")
         and os.getenv("KAILLM_INKLING_ATTN", "auto") in ("auto", "triton")
@@ -294,7 +329,8 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         additional_config["inkling_ordinary_pair_attention"] = True
     forwarded = [str(x) for x in json.loads(getattr(args, "extra_vllm_args", None) or "[]")]
     overrides = {option.split("=", 1)[0] for option in forwarded}
-    prefix_caching = bool(getattr(args, "enable_prefix_caching", False))
+    epc_flag = getattr(args, "enable_prefix_caching", None)
+    prefix_caching = (consensus_streams >= 2) if epc_flag is None else bool(epc_flag)
     if "--enable-prefix-caching" in overrides:
         prefix_caching = True
     elif "--no-enable-prefix-caching" in overrides:
@@ -319,7 +355,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         *(() if skip_triton_attn
           else ("--attention-config", json.dumps({"backend": "TRITON_ATTN"}))),   # packed KV: vLLM picks its backend
         "--kv-cache-dtype", getattr(args, "kv_cache_dtype", "auto") or "auto", "--mamba-cache-dtype", "auto",
-        "--max-num-seqs", str(args.max_num_seqs),
+        "--max-num-seqs", str(max_num_seqs),
         "--max-num-batched-tokens", str(args.max_num_batched_tokens),
         "--async-scheduling", "--long-prefill-token-threshold", "0",
         *prefix_flags,
@@ -369,11 +405,19 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     tmb_level = int(tmb_raw) if isinstance(tmb_raw, (bool, int)) else 0
     if tmb_level >= 1:
         environment["KAILLM_TRUST_ME_BRO"] = str(min(tmb_level, 3))
+    if consensus_streams >= 2:
+        environment["KAILLM_CONSENSUS_STREAMS"] = str(consensus_streams)
+        environment["KAILLM_CONSENSUS_STRATEGY"] = str(getattr(args, "consensus_strategy", "auto"))
+        environment["KAILLM_CONSENSUS_PORTFOLIO"] = str(getattr(args, "consensus_portfolio", "diverse"))
+        environment["KAILLM_CONSENSUS_EARLY_STOP"] = "1" if getattr(args, "consensus_early_stop", True) else "0"
+        environment["KAILLM_CONSENSUS_TOP_LOGPROBS"] = str(consensus_top_lp)
+        environment["KAILLM_CONSENSUS_SPEC_ACTIVE"] = "1" if (spec is not None and tokens > 0) else "0"
     return {
         "command": command, "environment": environment,
         "num_speculative_tokens": tokens, "capture_sizes": captures,
         "speculative_method": spec["method"] if spec else None,
         "model_architecture": family.get("architecture"),
+        "consensus_streams": consensus_streams,
     }
 
 
@@ -391,6 +435,13 @@ def _normalize_argv(argv):
                 i += 2
             else:
                 out.append("--trust-me-bro=1")
+                i += 1
+        elif tok == "--consensus":
+            if i + 1 < len(items) and items[i + 1].isdigit():
+                out.append(f"--consensus={items[i + 1]}")
+                i += 2
+            else:
+                out.append("--consensus=5")
                 i += 1
         else:
             out.append(tok)

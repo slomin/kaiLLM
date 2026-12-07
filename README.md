@@ -13,74 +13,66 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
+- **December 6, 2026 · Experimental `--consensus` single-pass parallel decoding.**
+  Added opt-in `--consensus [N]` (`N=5` default), an **experimental** feature
+  that batches `N` diverse `T=1.0`-centered streams in a single GPU pass and
+  selects one answer via confidence-weighted voting or AST-guarded code MBR.
+  It has **not been tested with an external standardized harness**; on custom
+  in-repo slices (`T=1.0`, exact BF16 KV + `--dspark K=5`), it improves
+  combined quantized coding pass@1 (`62.8% → 66.4%`, `22W/14L`), cuts 32k
+  truncations by 38%, and stays within noise on GPQA Diamond (`N=75`) at
+  `1.6–3.1×` latency.
+  [Consensus guide & results](consensus.md) ·
+  [Release notes](docs/release-notes.md#december-6-2026)
 - **December 5, 2026 · Qwen4-35B-A3B (`chimachima` & `dondon`), `--ple`, native MTP, and Turing `sm_75`.**
   Added full `Qwen4-35B-A3B` (`qwen4exp`) serving across Blackwell (`sm_120`),
-  Ampere (`sm_86`), and Turing (`sm_75`, including 6 GB GPUs with pageable
-  CPU-RAM expert offloading): supports
-  [Chimachima](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ)
-  (`itq-moe` routed experts + BF16 dense MLP compensators + fused Blackwell
-  SwiGLU ITQ kernels),
-  [Dondon](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF)
-  (stock GGML GGUFs), and split 2-shard GGUFs (`unsloth/Qwen4-35B-A3B-GGUF`)
-  with zero-VRAM host-mapped PLE/Engram loading via `--ple` or
-  `KAILLM_QWEN4_PLE`, native MTP (`K=3`), built-in `qwen3` reasoning and
-  `qwen3_xml` tool-call parsing, and automatic long-context KV sizing. On a
-  single RTX PRO 6000 Blackwell (BF16 KV, `engram-BF16` at `0 MiB` VRAM),
-  Chimachima reaches up to `230.3 tok/s` B=1 with MTP `K=3` (`1.29–1.35×`
-  speedup across tiers), `746.5 tok/s` B=8 MTP, `2,155.6 tok/s` B=64 plain,
-  `20,194 tok/s` `PP8192` prefill, and `196.8–219.6 tok/s` sustained agentic
-  throughput across Chimachima and Dondon (`239.5 tok/s` B=1 MTP on Dondon
-  `IQ2_XXS`); on RTX 3090, 2-shard `UD-IQ2_XXS` reaches `161.1 tok/s` B=1 MTP
-  and `290.2 tok/s` B=4.
+  Ampere (`sm_86`), and Turing (`sm_75`, including 6 GB GPUs with pageable CPU
+  expert offload) for
+  [Chimachima](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ),
+  [Dondon](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF), and
+  2-shard Unsloth GGUFs with zero-VRAM host Engram (`--ple`), native MTP
+  (`K=3`), and default `qwen3` reasoning/tool parsers. On RTX PRO 6000 (BF16
+  KV), Chimachima reaches `230.3 tok/s` B=1 MTP (`239.5` on Dondon), `746.5`
+  B=8 MTP, and `20,194 tok/s` prefill; on RTX 3090, `UD-IQ2_XXS` reaches
+  `161.1 tok/s` B=1 MTP and `290.2 tok/s` B=4.
   [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) ·
   [RTX 3090](speed.md#gpu-3090-1-model-qwen4) ·
   [RTX 2060](speed.md#gpu-2060-1-model-qwen4) ·
   [GTX 1660 SUPER](speed.md#gpu-1660s-1-model-qwen4)
 - **December 3, 2026 · RTX 3090 3-track optimizations & Inkling serving UX.**
-  Full 3-track Inkling 2 Mini optimization on 24 GB RTX 3090 (`sm_86`, exact BF16
-  KV cache only): 82-SM attention splits, hybrid `dp4a` + `iq_cuda` decode
-  dispatch, concurrent ITQ+NVFP4 side-stream, Triton BF16 Tensor-Core DSpark
-  verify attention (`1.7–5.2×`), and native Ampere `sm_86` INT8 Tensor Core
-  (`W8A8`) GGUF MoE prefill across all 22 formats under `--trust-me-bro 1|2|3`
-  (exact B1 `+45%–54%`, prefill `+24%–62%`, up to `5,746 tok/s` prefill and
-  `726.6 tok/s` B24 decode, `192.9 tok/s` over 65,536 coding tokens with L3
-  `--dspark K=6`, and `< 0.1%` 16k exact PPL across `Chimachima`, `Dondon`, and
-  `UD-Q4_K_M`). Also adds automatic `--kv-cache-memory-bytes` sizing for large
-  `--max-model-len` (e.g., 131k on `Q3_K_M` without manual KV flags), built-in
-  `--reasoning-parser inkling` and `--tool-call-parser inkling` defaults for
-  Inkling chat, and opt-in `--enable-prefix-caching` (up to `5.5–7.3×` 8k
-  multi-turn and `27×` 16k shared-prefix TTFT speedup, plus verified
-  `--kv-offloading-size` support).
+  Added 82-SM RTX 3090 (`sm_86`) exact BF16 KV kernels (`+45%–54%` B1,
+  `+24%–62%` prefill, `<0.1%` 16k PPL), native Ampere INT8 Tensor Core
+  (`W8A8`) GGUF MoE prefill under `--trust-me-bro 1|2|3` (up to `5,746 tok/s`
+  prefill, `726.6 tok/s` B24, and `192.9 tok/s` over 64k coding tokens with
+  `--dspark K=6`). Also added automatic long-context KV sizing, built-in
+  `--reasoning-parser inkling` / `--tool-call-parser inkling` defaults, and
+  opt-in `--enable-prefix-caching` (`5.5–27×` multi-turn TTFT speedup).
   [Release notes](docs/release-notes.md#december-3-2026) ·
   [RTX 3090](speed.md#gpu-3090-1-inkling-dec3)
-- **December 3, 2026 · Available on `main`.** Cross-architecture Inkling 2 Mini
-  optimizations across Blackwell (`sm_120` RTX 5090, `sm_121` DGX Spark GB10)
-  and Ampere (`sm_86` RTX 3080 10 GB and RTX 3050 6 GB), keeping an exact BF16
-  KV cache across all GPUs and modes: Triton Tensor-Core Split-K paged draft
-  attention (`19.4×` faster draft attention on RTX 5090), inlined ITQ `(4,4)`
-  decode with race-free hybrid ITQ+NVFP4 side-stream overlap, GB10 L2-aware
-  chunking and batch-64 exact serving (up to 22 GB `UD-Q8_K_XL`), Ampere
-  `sm_86` exact kernel tuning, automatic Looped-First CPU-RAM expert offloading
-  with an AVX2+FMA+F16C CUDA-Graph HostNode engine and host input embeddings
-  (running up to 16 GB `UD-Q4_K_M` and 57k BF16 context on a 6 GB RTX 3050),
-  and 3-level [`--trust-me-bro 1|2|3`](#opt-in-approximate-optimizations---trust-me-bro)
-  with a hard 5-gram anti-looping lossy speculation guard.
+- **December 3, 2026 · Cross-architecture Inkling 2 Mini optimizations (RTX 5090, DGX Spark, RTX 3080, RTX 3050).**
+  Added Triton Tensor-Core draft attention (`19.4×` faster on RTX 5090),
+  inlined ITQ decode with hybrid NVFP4 side-stream overlap, GB10 batch-64 exact
+  serving, and automatic Looped-First CPU-RAM expert offloading on 6–10 GB
+  Ampere GPUs—all keeping exact BF16 KV. Also extended
+  [`--trust-me-bro 1|2|3`](#opt-in-approximate-optimizations---trust-me-bro) with
+  a hard 5-gram anti-looping lossy speculation guard.
   [Release notes](docs/release-notes.md#december-3-2026) ·
   [RTX 5090](speed.md#gpu-5090-1-model-inkling) ·
   [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) ·
   [RTX 3080](speed.md#gpu-3080-1-model-inkling) ·
   [RTX 3050](speed.md#gpu-3050-1-model-inkling)
-- **December 3, 2026 · Available on `main`.** Support for the new 4.7 GB Inkling 2 Mini
-  [Chimachima](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) `Q1_0_XS`.
-  kaiLLM now loads the dense low-rank MoE compensators stored in this file
-  (`kaillm.inkling.comp` v1) and applies them with two small CUDA kernels per layer
-  visit (cutting 16k exact PPL by `-0.77%` prose / `-0.99%` code for `32 MiB` VRAM
-  and `~2.5%` decode time). On a 6 GB RTX 3050 with exact BF16 KV and CPU-RAM expert
-  offloading, `Q1_0_XS` keeps `84.8%` of layer visits in VRAM and reaches
-  `25.5 / 26.7 tok/s` exact B=1 (`+33% / +26%` vs `Q2_K_XXS` on the same host),
-  `503.9 / 502.4 tok/s` prefill, `11.7 / 12.4 tok/s` at 57k context, and
-  `28.2 tok/s` coding with lossless `--dspark K=5`. Files without compensators give
-  the same outputs as before. [RTX 3050 results](speed.md#gpu-3050-1-model-inkling)
+- **December 3, 2026 · Inkling 2 Mini Chimachima `Q1_0_XS` (4.7 GB).**
+  Added dense low-rank MoE compensator kernels (`kaillm.inkling.comp` v1) for
+  [Chimachima](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ)
+  `Q1_0_XS`, cutting 16k exact PPL by `-0.77%` prose / `-0.99%` code for
+  `32 MiB` VRAM. On a 6 GB RTX 3050 with exact BF16 KV and CPU-RAM offload,
+  `Q1_0_XS` keeps `84.8%` of layer visits in VRAM and reaches `25.5 / 26.7 tok/s`
+  exact B=1 (`28.2 tok/s` coding with lossless `--dspark K=5`).
+  [RTX 3050 results](speed.md#gpu-3050-1-model-inkling)
+
+<details>
+<summary>Older updates (December 2, 2026 and earlier)</summary>
+
 - **December 2, 2026 · Available on `main`.** Faster Inkling 2 Mini serving on
   Blackwell with CUDA MoE kernels for 21 formats, fused ITQ and NVFP4 experts,
   and faster dense projections, routing, and attention at higher batch sizes.
@@ -119,6 +111,8 @@ inference, and exposes an OpenAI-compatible API.
 - **0.1.0rc3.** Added Qwen3.5 and Qwen3.8 GGUF serving with native MTP on
   Blackwell. [Release notes](docs/release-notes.md#kaillm-010rc3)
 
+</details>
+
 ## Speed
 
 Check the [GPU benchmark tables](speed.md) for measured performance and
@@ -154,7 +148,7 @@ The GPU links open the corresponding results in the speed report.
 | **LFM3 1.7B** | [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) (QAD-Q4_0) · [kaitchup/LFM3-1.7B-suisui-GGUF](https://huggingface.co/kaitchup/LFM3-1.7B-suisui-GGUF) (Q4_0_XS) · [kaitchup/LFM3-1.7B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/LFM3-1.7B-chimachima-kaiPTQ) (ITQ 750 MB) | [RTX 3090](speed.md#gpu-3090-1-model-lfm) · [RTX 5070 Ti](speed.md#gpu-5070-ti-1-model-lfm) · [RTX 5080](speed.md#gpu-5080-1-model-lfm) · [RTX 5090](speed.md#gpu-5090-1-model-lfm) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-lfm) |
 | **DaisyRose 27B** | [kaitchup/DaisyRose-27B-dondon-GGUF](https://huggingface.co/kaitchup/DaisyRose-27B-dondon-GGUF) (IQ2_M) · [kaitchup/DaisyRose-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/DaisyRose-27B-chimachima-kaiPTQ) (Q2_K_XS) | [RTX 3090](speed.md#gpu-3090-1-model-daisy) · [RTX 5090](speed.md#gpu-5090-1-model-daisy) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-daisy) |
 | **Qwen3.8 27B** | [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (UD-Q2_K_XL) · [kaitchup/Qwen3.8-27B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen3.8-27B-chimachima-kaiPTQ) (Q2_K_XXS) | [RTX 3090](speed.md#gpu-3090-1-model-qwen) · [RTX 5080](speed.md#gpu-5080-1-model-qwen) · [RTX 5090](speed.md#gpu-5090-1-model-qwen) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen) |
-| **Inkling 2 Mini** | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (UD-IQ1_M, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL) · [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) (IQ4_NL) · [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) (Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) · [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (Q1_0_XS, Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) | [RTX 3050](speed.md#gpu-3050-1-model-inkling) · [RTX 3060](speed.md#gpu-3060-1-model-inkling) · [RTX 3080](speed.md#gpu-3080-1-model-inkling) · [RTX 3090](speed.md#gpu-3090-1-model-inkling) · [RTX 5070 Ti](speed.md#gpu-5070-ti-1-model-inkling) · [RTX 5080](speed.md#gpu-5080-1-model-inkling) · [RTX 5090](speed.md#gpu-5090-1-model-inkling) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-inkling) · [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) |
+| **Inkling 2 Mini** | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (UD-IQ1_M, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL) · [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) (IQ4_NL) · [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) (Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) · [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (Q1_0_XS, Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) | [GTX 1660 SUPER](speed.md#gpu-1660s-1-model-inkling) · [RTX 2060](speed.md#gpu-2060-1-model-inkling) · [RTX 3050](speed.md#gpu-3050-1-model-inkling) · [RTX 3060](speed.md#gpu-3060-1-model-inkling) · [RTX 3080](speed.md#gpu-3080-1-model-inkling) · [RTX 3090](speed.md#gpu-3090-1-model-inkling) · [RTX 5070 Ti](speed.md#gpu-5070-ti-1-model-inkling) · [RTX 5080](speed.md#gpu-5080-1-model-inkling) · [RTX 5090](speed.md#gpu-5090-1-model-inkling) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-inkling) · [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) |
 | **Hy4 Flash** | [Xylolabs/Hy4-flash-GGUF](https://huggingface.co/Xylolabs/Hy4-flash-GGUF) (IQ2_M-E4) | [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-hy4) |
 | **Qwen4-35B-A3B** | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [kaitchup/Qwen4-35B-A3B-dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-IQ1_S, UD-IQ2_XXS, UD-Q2_K_XL, UD-Q4_K_XL, 2-shard) | [GTX 1660 SUPER](speed.md#gpu-1660s-1-model-qwen4) · [RTX 2060](speed.md#gpu-2060-1-model-qwen4) · [RTX 3090](speed.md#gpu-3090-1-model-qwen4) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) |
 
@@ -354,6 +348,23 @@ exact-copy prose recall moves from `100%` (Exact / L1) to `76.6%` (L2) and
 [RTX 5090 results](speed.md#gpu-5090-1-inkling-dec3) ·
 [DGX Spark results](speed.md#gpu-dgx-spark-1-inkling-dec3) ·
 [RTX 5080 results](speed.md#gpu-5080-1-inkling-dec2)
+
+### Experimental: single-pass consensus decoding (`--consensus`)
+
+Pass `--consensus [N]` (default `N=5`) to `kaillm serve` to fan out each
+`/v1/chat/completions` request into `N` diverse parallel streams in a single
+batched GPU pass (sharing prompt prefill and working alongside `--dspark`),
+returning one selected answer via confidence-weighted voting (structured/MC
+outputs) or AST-guarded code MBR (code/open-ended outputs). This feature is
+**experimental** and has **not been tested with an external standardized
+benchmark or agent harness**; see **[consensus.md](consensus.md)** for full
+details, flags, caveats, and all GPQA Diamond (`N=75`), SciCode 10%, and
+LiveCodeBench 10% results.
+
+```bash
+kaillm serve /path/to/Inkling-2-Mini-dondon-Q2_K_XXS.gguf --max-model-len 49152 \
+  --consensus 5 --dspark /path/to/dspark-Inkling-2-Mini-Q8_0.gguf
+```
 
 ### Inkling chat parsers, auto-KV sizing, and prefix caching
 

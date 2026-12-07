@@ -28,6 +28,35 @@ Exact FP16 (`--dtype float16`, no Tensor Cores on `sm_75` GTX 1660 SUPER 6 GB, 5
 
 ¹ Mean decode throughput over 3 greedy GPQA Diamond reasoning prompts (`--max-model-len 20480`).
 
+<a id="gpu-1660s-1-model-inkling"></a>
+
+### Inkling 2 Mini
+
+#### Exact Turing `sm_75` (TU116, no Tensor Cores) with CPU-RAM expert offloading (December 4)
+
+Strictly **exact decoding only** (no `--trust-me-bro`) with an **exact FP16 KV cache** (`--dtype float16`, zero BF16 or FP8 KV) on a 6 GB GTX 1660 SUPER (`sm_75`, TU116, 22 SMs, no Tensor Cores, 6,144 MiB GDDR6). Automatic Turing `sm_75` FP16 dispatch, CUDA-core `NO_TC` GEMM/dequant fallbacks (zero illegal `mma.sync`/`wmma` Tensor Core ops across all 21 GGML quant formats + ITQ), Looped-First CPU-RAM expert offloading, and untied pinned-host `embed_tokens` run `Q1_0_XS` through `Q2_K_XXS` up to **57,344-token** FP16 context and **8k B=4** with zero OOMs.
+
+**Track 1 exact — 8,192-token prompts (Prose / Coding, aggregate tok/s, exact FP16 KV)**
+
+| Checkpoint (Disk Size) | Settings | Prefill (P / C) | 8k B1 Sampled (P / C) | 8k B1 Greedy (P / C) | 8k B4¹ (P / C) | 32k / 57k B1¹ (P / C) | VRAM Visits / Peak |
+|---|---|---:|---:|---:|---:|---:|---|
+| [kaiPTQ `Q1_0_XS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (4.7 GB) | `mbt=1024`, max-dec | 154.3 / 155.4 | **31.98 / 32.73** | **31.93 / 32.81** | **35.02 / 36.26** | 32k: **23.51 / 24.00**<br>57k: **20.35 / 21.80** | 89.3% (42.8/48) · 5,643 MiB |
+| kaiPTQ `Q1_0_XS` (4.7 GB) | `mbt=2048`, max-pf | **159.5 / 158.3** | 31.10 / 31.76 | 30.46 / 31.67 | — | — | 85.3% (40.9/48) · 5,681 MiB |
+| [kaiPTQ `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (6.1 GB) | `mbt=1024`, max-dec | 153.3 / 154.0 | **26.35 / 28.02** | **26.62 / 27.78** | — | — | 77.7% (37.3/48) · 5,715 MiB |
+| [Dondon `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (6.1 GB) | `mbt=1024`, max-dec | 136.6 / 134.8 | **24.83 / 24.86** | **25.21 / 25.17** | **21.95 / 21.84** | 32k: **15.30 / 15.15**<br>57k: **14.44 / 13.77** | 80.4% (38.6/48) · 5,605 MiB |
+| Dondon `Q2_K_XXS` (6.1 GB) | `mbt=2048`, max-pf | **142.6 / 139.9** | 24.59 / 23.60 | 23.88 / 24.35 | — | — | 77.1% (37.0/48) · 5,665 MiB |
+
+¹ Zero-queuing 8k B=4 + 32k runs allocate `50,890` exact FP16 KV tokens (`kaiPTQ Q1_0_XS`: `58.0%` VRAM visits, peak `5,501 MiB`; `Dondon Q2_K_XXS`: `49.0%`, peak `5,439 MiB`). The 57k runs allocate `63,182` exact FP16 KV tokens (`kaiPTQ Q1_0_XS`: `52.1%`, peak `5,449 MiB`; `Dondon Q2_K_XXS`: `43.8%`, peak `5,389 MiB`).
+
+**Track 3 lossless `--dspark --spec-tokens 5` (8,192-token prompts, exact FP16 KV)**
+
+| Checkpoint | Prefill (P / C) | Prose B1 s / g (`ml`) | Code B1 s / g (`ml`) | VRAM Visits / Peak |
+|---|---:|---:|---:|---|
+| kaiPTQ `Q1_0_XS` + `--dspark K=5` | 181.9 / 181.3 | 3.81 (`1.65`) / 5.31 (`2.31`) | 6.87 (`3.07`) / **10.57** (`4.68`) | 64.1% (30.8/48) · 5,567 MiB |
+| Dondon `Q2_K_XXS` + `--dspark K=5` | 153.1 / 152.8 | 2.76 (`1.53`) / 2.98 (`1.65`) | **8.76** (`4.92`) / **8.70** (`4.92`) | 53.5% (25.7/48) · 5,513 MiB |
+
+**Exactness & quality (`8×2k` = 16,376 pos/domain exact PPL):** `kaiPTQ Q1_0_XS` `7.95975 / 2.14324` (`0/8` loops, `uniq4 = 0.747–1.000`, `max16_rep <= 2`, `4/4` Python AST), `kaiPTQ Q2_K_XXS` `7.33731 / 2.06531`, and `Dondon Q2_K_XXS` `7.82093 / 2.10199` (`2/4` Python AST) — all matching Ampere reference PPL within `<0.1%`, with `21/21` GGML quant formats passing exactness checks on TU116 (`has_tc=False`).
+
 <a id="gpu-2060-1"></a>
 
 ## 1 × RTX 2060
@@ -45,6 +74,35 @@ Exact FP16 (`--dtype float16`, Turing `sm_75` with Tensor Cores, RTX 2060 6 GB, 
 | [Unsloth `UD-IQ2_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (2-shard) | Exact FP16, 40/40 CPU offload, greedy | 170.7 (trial 1: 166.4) | 4.58 (128 tok, TTFT 1.82 s) | 4.00 tok/s | 3.34 GiB / 5,338 MiB |
 
 ¹ Mean decode throughput over 4 greedy GPQA Diamond reasoning prompts (`--max-model-len 20480`).
+
+<a id="gpu-2060-1-model-inkling"></a>
+
+### Inkling 2 Mini
+
+#### Exact Turing `sm_75` (TU106, Tensor Cores) with CPU-RAM expert offloading (December 4)
+
+Strictly **exact decoding only** (no `--trust-me-bro`) with an **exact FP16 KV cache** (`--dtype float16`, zero BF16 or FP8 KV) on a 6 GB RTX 2060 (`sm_75`, TU106, 30 SMs, FP16/INT8 Tensor Cores, 6,144 MiB GDDR6). Automatic Turing FP16 dispatch, Looped-First CPU-RAM expert offloading, and untied pinned-host `embed_tokens` run `Q1_0_XS` through `Q2_K_XXS` up to **57,344-token** FP16 context and **8k B=4** with zero OOMs.
+
+**Track 1 exact — 8,192-token prompts (Prose / Coding, aggregate tok/s, exact FP16 KV)**
+
+| Checkpoint (Disk Size) | Settings | Prefill (P / C) | 8k B1 Sampled (P / C) | 8k B1 Greedy (P / C) | 8k B4¹ (P / C) | 32k / 57k B1¹ (P / C) | VRAM Visits / Peak |
+|---|---|---:|---:|---:|---:|---:|---|
+| [kaiPTQ `Q1_0_XS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (4.7 GB) | `mbt=1024`, max-dec | 183.3 / 181.9 | **34.80 / 35.85** | **34.88 / 34.40** | **31.97 / 32.50** | 32k: **20.80 / 21.52**<br>57k: **17.58 / 18.67** | 88.9% (42.7/48) · 5,500 MiB |
+| kaiPTQ `Q1_0_XS` (4.7 GB) | `mbt=2048`, max-pf | **199.0 / 195.0** | 32.29 / 33.45 | 32.22 / 31.76 | — | — | 84.9% (40.8/48) · 5,660 MiB |
+| [kaiPTQ `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (6.1 GB) | `mbt=1024`, max-dec | 183.0 / 175.9 | **25.28 / 27.34** | **25.13 / 27.46** | — | — | 77.4% (37.2/48) · 5,450 MiB |
+| [Dondon `Q2_K_XXS`](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF/tree/e151c0c4c8eb09eec1511abe72bc571f8f50cb14) (6.1 GB) | `mbt=1024`, max-dec | 198.4 / 186.6 | **25.90 / 26.03** | **26.00 / 26.11** | **19.77 / 19.15** | 32k: **14.34 / 13.53**<br>57k: **13.18 / 13.37** | 80.1% (38.4/48) · 5,560 MiB |
+| Dondon `Q2_K_XXS` (6.1 GB) | `mbt=2048`, max-pf | **218.9 / 213.1** | 24.63 / 24.55 | 24.67 / 24.59 | — | — | 76.8% (36.9/48) · 5,660 MiB |
+
+¹ Zero-queuing 8k B=4 + 32k runs allocate `50,890` exact FP16 KV tokens (`kaiPTQ Q1_0_XS`: `56.2%` VRAM visits, peak `5,476 MiB`; `Dondon Q2_K_XXS`: `48.2%`, peak `5,434 MiB`). The 57k runs allocate `63,182` exact FP16 KV tokens (`kaiPTQ Q1_0_XS`: `51.2%`, peak `5,482 MiB`; `Dondon Q2_K_XXS`: `43.6%`, peak `5,426 MiB`).
+
+**Track 3 lossless `--dspark --spec-tokens 5` (8,192-token prompts, exact FP16 KV)**
+
+| Checkpoint | Prefill (P / C) | Prose B1 s / g (`ml`) | Code B1 s / g (`ml`) | VRAM Visits / Peak |
+|---|---:|---:|---:|---|
+| kaiPTQ `Q1_0_XS` + `--dspark K=5` | 164.8 / 166.5 | 4.87 (`1.66`) / 6.05 (`2.05`) | **13.43** (`4.54`) / **14.20** (`4.78`) | 62.5% (30.0/48) · 5,580 MiB |
+| Dondon `Q2_K_XXS` + `--dspark K=5` | 214.0 / 210.6 | 3.25 (`1.60`) / 3.33 (`1.63`) | **9.93** (`4.92`) / **9.51** (`4.78`) | 52.7% (25.3/48) · 5,562 MiB |
+
+**Exactness & quality (`8×2k` = 16,376 pos/domain exact PPL):** `kaiPTQ Q1_0_XS` `7.95983 / 2.14168` (`0/8` loops, `uniq4 = 0.795–1.000`, `max16_rep <= 2`, `3/4` AST / `2/2` greedy AST), `kaiPTQ Q2_K_XXS` `7.33404 / 2.06392`, and `Dondon Q2_K_XXS` `7.81161 / 2.10097` (`4/4` Python AST) — all with zero degradation (`< +0.1%` PPL delta vs Ampere reference), with `21/21` GGML quant formats passing exactness checks on TU106 (`has_tc=True`).
 
 <a id="gpu-3050-1"></a>
 
@@ -233,6 +291,8 @@ Strictly **exact decoding only** (no `--trust-me-bro`) with an **exact BF16 KV c
 
 #### RTX 3090 exact, native Ampere INT8 TC `--trust-me-bro 1|2|3`, and DSpark kernels (December 3)
 
+![Inkling 2 Mini RTX 3090 exact throughput](docs/images/rtx3090-exact-throughput.png)
+
 Prose and Coding at `--max-model-len 73728` with an **exact BF16 KV cache** across every track and `--trust-me-bro` level (`1`, `2`, `3`) on a 24 GB RTX 3090 (`sm_86`, 82 SMs, 6 MiB L2, 936 GB/s, 23.56 GiB usable VRAM). Key Ampere `sm_86` 24 GB optimizations: 82-SM attention split schedules, hybrid `_C_gguf.ggml_moe_a8_vec` (`dp4a`) + `iq_cuda` decode dispatch, concurrent hybrid ITQ+NVFP4 side-stream (`KAILLM_ITQ_HYBRID_STREAM=1`), 24 GB shared prefill workspaces (`ec=64/128` ITQ, `ec=32/64` GGUF), Triton BF16 Tensor-Core DSpark verification attention (`1.7–5.2×` faster in CUDA graphs), and **native Ampere `sm_86` INT8 Tensor Core (`W8A8`) GGUF MoE prefill** across all 22 GGML formats under `--trust-me-bro` (`1.95–2.60×` faster prefill MoE on `sm_86`). Decode rates are aggregate tokens/s across the batch (zero KV-exhaustion queuing, 0 OOMs).
 
 **Track 1 exact & Track 2 (`--trust-me-bro 1|2|3`) — 8,192-token & 57,344-token prompts (Prose / Coding tok/s)**
@@ -275,7 +335,7 @@ Prose and Coding at `--max-model-len 73728` with an **exact BF16 KV cache** acro
 | kaiPTQ `Q2_K_XXS` | Exact default | **99.4** | 0.923 | 99.4 | 0.000 | — | 19,628 MiB |
 | kaiPTQ `Q2_K_XS` | `--trust-me-bro 3 --dspark --spec-tokens 6` | 79.2 | 0.173 | **192.9** | 0.586 | 1.56 / 3.86 | 21,734 MiB |
 
-**Exactness & quality:** 16,376 pos/domain (`8×2k`) exact PPL vs stock `main` (`97b3fdc`): `kaiPTQ Q2_K_XXS` Prose `+0.090%` (`7.33872 → 7.34534`) / Coding `-0.058%` (`2.06569 → 2.06449`); `Dondon Q2_K_XXS` Prose `-0.052%` (`7.82457 → 7.82054`) / Coding `+0.056%` (`2.10010 → 2.10128`); `Unsloth UD-Q4_K_M` Prose `-0.004%` (`6.99105 → 6.99076`) / Coding `-0.050%` (`1.98816 → 1.98716`). Decode quality (`768`-token evals + 57k code needle): `kaiPTQ Q2_K_XXS` Exact `0/8` loops (`uniq4 = 0.941–1.000`) and `4/4` Python AST; `kaiPTQ Q2_K_XS` L2 `K=5` `0/4` sampled loops, `4/4` AST, `2/3` 57k code needle; L3 `K=6` `0/4` sampled loops, `2/2` sampled AST (`3/4` total), `3/3` 57k code needle; `Dondon Q2_K_XXS` L3 `0/4` sampled loops, `4/4` AST, `2/3` 57k code needle; `UD-Q4_K_M` L3 `0/4` sampled loops, `3/4` AST.
+**Exactness & quality:** 16,376 pos/domain (`8×2k`) exact PPL vs stock `main` (`97b3fdc`): `kaiPTQ Q2_K_XXS` Prose `+0.090%` (`7.33872 → 7.34534`) / Coding `-0.058%` (`2.06569 → 2.06449`); `Dondon Q2_K_XXS` Prose `-0.052%` (`7.82457 → 7.82054`) / Coding `+0.056%` (`2.10010 → 2.10128`); `Unsloth UD-Q4_K_M` Prose `-0.004%` (`6.99105 → 6.99076`) / Coding `-0.050%` (`1.98816 → 1.98716`). Decode quality (`768`-token evals + 57k code needle): `kaiPTQ Q2_K_XXS` Exact `0/8` loops (`uniq4 = 0.941–1.000` sampled, `0.687–1.000` overall) and `4/4` Python AST; `kaiPTQ Q2_K_XS` L2 `K=5` `0/4` sampled loops, `4/4` AST, `2/3` 57k code needle; L3 `K=6` `0/4` sampled loops, `2/2` sampled AST (`3/4` total), `3/3` 57k code needle; `Dondon Q2_K_XXS` L3 `0/4` sampled loops, `4/4` AST, `2/3` 57k code needle; `UD-Q4_K_M` L3 `0/4` sampled loops, `3/4` AST.
 
 **131k context (`kaiPTQ Q3_K_M`, 12 GB), concurrency, prefix caching & chunked-prefill TPOT tradeoff**
 
