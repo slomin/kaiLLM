@@ -1566,6 +1566,127 @@ class TestQwen4GGUF(unittest.TestCase):
             self.assertIs(vcfg_full.compilation_config.cudagraph_mode, M_NONE)
             self.assertFalse(_downgrade_cudagraph_mode_for_eager_breaks(vcfg_full, "demand-paged test"))
 
+    def test_standalone_safetensors_mtp_draft_on_gguf_target(self):
+        """Standalone BF16 safetensors MTP drafts must use draft_model_config and drop GGUFConfig."""
+        from dataclasses import dataclass
+        from unittest.mock import patch
+        from vllm_gguf_plugin.qwen4 import runtime_patches as rp
+
+        class _FakeGGUFConfig:
+            def get_name(self):
+                return "gguf"
+
+        @dataclass
+        class _FakeVllmConfig:
+            model_config: object
+            quant_config: object
+            load_config: object
+            speculative_config: object
+
+        target_mc = SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_text_config=SimpleNamespace(num_hidden_layers=40, mtp_num_hidden_layers=0),
+        )
+        draft_mc = SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_text_config=SimpleNamespace(num_hidden_layers=40, mtp_num_hidden_layers=1),
+        )
+        spec_cfg = SimpleNamespace(draft_model_config=draft_mc)
+        gguf_qcfg = _FakeGGUFConfig()
+
+        # 1. Standalone safetensors draft (load_format="auto"): switches to draft_mc & clears GGUFConfig.
+        sa_vcfg = _FakeVllmConfig(
+            model_config=target_mc,
+            quant_config=gguf_qcfg,
+            load_config=SimpleNamespace(load_format="auto"),
+            speculative_config=spec_cfg,
+        )
+        resolved = rp._resolve_standalone_mtp_vllm_config(sa_vcfg)
+        self.assertIs(resolved.model_config, draft_mc)
+        self.assertIsNone(resolved.quant_config)
+        # Original target config must remain unmutated.
+        self.assertIs(sa_vcfg.model_config, target_mc)
+        self.assertIs(sa_vcfg.quant_config, gguf_qcfg)
+
+        # 2. Embedded GGUF draft (load_format="gguf"): preserves target GGUFConfig unchanged.
+        gguf_vcfg = _FakeVllmConfig(
+            model_config=target_mc,
+            quant_config=gguf_qcfg,
+            load_config=SimpleNamespace(load_format="gguf"),
+            speculative_config=spec_cfg,
+        )
+        resolved_gguf = rp._resolve_standalone_mtp_vllm_config(gguf_vcfg)
+        self.assertIs(resolved_gguf, gguf_vcfg)
+
+        # 3. End-to-end check on patched Qwen4ExpMultiTokenPredictor & Qwen4ExpMTP __init__.
+        seen_pred = {}
+        seen_lm_kw = {}
+
+        def _fake_parallel_lm_head(*args, **kwargs):
+            seen_lm_kw["kwargs"] = dict(kwargs)
+            return SimpleNamespace()
+
+        def _fake_make_draft(vcfg, start_idx):
+            return SimpleNamespace(quant_config=None, start_idx=start_idx)
+
+        class _FakePred:
+            def __init__(self, *, vllm_config, prefix=""):
+                seen_pred["model_config"] = vllm_config.model_config
+                seen_pred["quant_config"] = vllm_config.quant_config
+                seen_pred["draft_vcfg"] = fake_mtp_mod._make_draft_vllm_config(vllm_config, 40)
+
+        class _FakeMTP:
+            packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+
+            def __init__(self, *, vllm_config, prefix=""):
+                self.model = fake_mtp_mod.Qwen4ExpMultiTokenPredictor(vllm_config=vllm_config, prefix="mtp")
+                self.lm_head = fake_mtp_mod.ParallelLMHead(248320, 2048, prefix="lm_head")
+
+        fake_model_mod = types.ModuleType("vllm.models.qwen4_exp.nvidia.model")
+        fake_model_mod._kaillm_gguf_patched = True
+        fake_mtp_mod = types.ModuleType("vllm.models.qwen4_exp.nvidia.mtp")
+        fake_mtp_mod.Qwen4ExpMultiTokenPredictor = _FakePred
+        fake_mtp_mod.Qwen4ExpMTP = _FakeMTP
+        fake_mtp_mod.HyperConnectionConfig = object
+        fake_mtp_mod.ParallelLMHead = _fake_parallel_lm_head
+        fake_mtp_mod._make_draft_vllm_config = _fake_make_draft
+        fake_mtp_mod.configure_quant_config = lambda qcfg, cls: None
+
+        fake_nvidia_pkg = types.ModuleType("vllm.models.qwen4_exp.nvidia")
+        fake_nvidia_pkg.model = fake_model_mod
+        fake_nvidia_pkg.mtp = fake_mtp_mod
+
+        with patch.dict(
+            sys.modules,
+            {
+                "vllm": types.ModuleType("vllm"),
+                "vllm.models": types.ModuleType("vllm.models"),
+                "vllm.models.qwen4_exp": types.ModuleType("vllm.models.qwen4_exp"),
+                "vllm.models.qwen4_exp.nvidia": fake_nvidia_pkg,
+                "vllm.models.qwen4_exp.nvidia.model": fake_model_mod,
+                "vllm.models.qwen4_exp.nvidia.mtp": fake_mtp_mod,
+            },
+        ):
+            rp._patch_quant_embed_and_hc_dtype()
+
+            # Standalone BF16 safetensors draft: no quant_config on ParallelLMHead, draft_mc used.
+            seen_pred.clear()
+            seen_lm_kw.clear()
+            fake_mtp_mod.Qwen4ExpMTP(vllm_config=sa_vcfg)
+            self.assertIs(seen_pred["model_config"], draft_mc)
+            self.assertIsNone(seen_pred["quant_config"])
+            self.assertIsNone(seen_pred["draft_vcfg"].quant_config)
+            self.assertNotIn("quant_config", seen_lm_kw["kwargs"])
+
+            # Embedded GGUF draft: quant_config propagated to both draft_vcfg and ParallelLMHead.
+            seen_pred.clear()
+            seen_lm_kw.clear()
+            fake_mtp_mod.Qwen4ExpMTP(vllm_config=gguf_vcfg)
+            self.assertIs(seen_pred["quant_config"], gguf_qcfg)
+            self.assertIs(seen_pred["draft_vcfg"].quant_config, gguf_qcfg)
+            self.assertEqual(getattr(gguf_qcfg, "_qwen4_mtp_layer_offset", None), 40)
+            self.assertIs(seen_lm_kw["kwargs"].get("quant_config"), gguf_qcfg)
+
 
 if __name__ == "__main__":
     unittest.main()

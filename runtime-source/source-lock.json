@@ -596,7 +596,7 @@
     "vllm_gguf_plugin/qwen4/engram.py": "e5b15caa96d7f4ee58d91ea5c2fd9a2dae95286b395cfe23c83f5d3bd01c82b7",
     "vllm_gguf_plugin/qwen4/moe.py": "81b77bf3a9ab202dff2763db0c60dfcda02b884b0871d44c265cb59c6cd02a5f",
     "vllm_gguf_plugin/qwen4/qsa_sm75.py": "52536f19a56f7d7f1273dd48782d0c30cb9b1886d2321fcb28c21701160fb9d3",
-    "vllm_gguf_plugin/qwen4/runtime_patches.py": "edfcddf568a0d5db4b9e8ed14b10a098655fcb65b80046503fbddc09e0e79702",
+    "vllm_gguf_plugin/qwen4/runtime_patches.py": "734933b6198dc62657677845543db2fd767b4b813ca0561dbb6c8670af967aa2",
     "vllm_gguf_plugin/qwen4_metadata.py": "fda5e9b3ba717f3e5e2b1181d965671bad8c3f05bac04224d7dcbaaf8558f6bf",
     "vllm_gguf_plugin/weights_adapter/qwen4.py": "bb857fb4c2cb64ba80bd94089f1b8a62da112ae1afc64e90648fab6375e587a8",
     "vllm_gguf_plugin/consensus.py": "6aa0f26b5fef562e7b11dd3ad0376927ac8b1dfca1a1c0e8060d7a6856b22b96"

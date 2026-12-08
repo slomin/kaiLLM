@@ -21,6 +21,8 @@ registration time:
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import logging
 import os
 import re
@@ -203,6 +205,40 @@ def _patch_ngram_embedding() -> None:
 
     cls.__init__ = __init__
     cls._kaillm_gguf_patched = True
+
+
+def _is_gguf_draft_load(vllm_config) -> bool:
+    """Return True when the MTP draft itself is loaded from a GGUF artifact."""
+    load_cfg = getattr(vllm_config, "load_config", None)
+    load_fmt = getattr(load_cfg, "load_format", None)
+    if load_fmt is None:
+        return True
+    return str(load_fmt).lower() == "gguf"
+
+
+def _resolve_standalone_mtp_vllm_config(vllm_config):
+    """Switch to `draft_model_config` and drop target `GGUFConfig` for non-GGUF MTP drafts.
+
+    When serving a GGUF target with an external standalone BF16 safetensors MTP draft
+    (`draft_load_config={"load_format": "auto"}`), vLLM passes the target's `vllm_config`
+    into `Qwen4ExpMTP` / `Qwen4ExpMultiTokenPredictor`. If the target GGUF has a quantized
+    `output.weight` (e.g. Q5_K/Q6_K) or omits `nextn_predict_layers` (0 embedded MTP
+    layers), keeping the target's `model_config` or `GGUFConfig` breaks draft init/loading.
+    """
+    if _is_gguf_draft_load(vllm_config):
+        return vllm_config
+    spec = getattr(vllm_config, "speculative_config", None)
+    draft_mc = getattr(spec, "draft_model_config", None) if spec is not None else None
+    if draft_mc is None:
+        return vllm_config
+    if dataclasses.is_dataclass(vllm_config):
+        draft_vcfg = dataclasses.replace(vllm_config, model_config=draft_mc)
+    else:
+        draft_vcfg = copy.copy(vllm_config)
+        draft_vcfg.model_config = draft_mc
+    if _is_gguf_quant_config(getattr(draft_vcfg, "quant_config", None)):
+        draft_vcfg.quant_config = None
+    return draft_vcfg
 
 
 def _patch_quant_embed_and_hc_dtype() -> None:
@@ -398,6 +434,7 @@ def _patch_quant_embed_and_hc_dtype() -> None:
 
         @wraps(orig_pred_init)
         def pred_init(self, *, vllm_config, prefix=""):
+            vllm_config = _resolve_standalone_mtp_vllm_config(vllm_config)
             dtype = vllm_config.model_config.dtype
             quant_config = vllm_config.quant_config
             prev_hc = mtp_mod.HyperConnectionConfig
@@ -406,8 +443,9 @@ def _patch_quant_embed_and_hc_dtype() -> None:
             # `embed_tokens` right after loading, matching `Qwen3_5MTP`), but ensure
             # `_make_draft_vllm_config` preserves the configured GGUF/YAQA quant_config
             # (`yaqa_sources`, `unquantized_modules`, `compact_gguf`) and records
-            # `_qwen4_mtp_layer_offset` for `mtp.layers.<num_layers+idx>` prefix lookup.
-            if _is_gguf_quant_config(quant_config):
+            # `_qwen4_mtp_layer_offset` for `mtp.layers.<num_layers+idx>` prefix lookup
+            # when the MTP draft itself is loaded from GGUF.
+            if _is_gguf_quant_config(quant_config) and _is_gguf_draft_load(vllm_config):
                 def _gguf_make_draft(vcfg, mtp_start_layer_idx):
                     draft_vcfg = orig_make_draft(vcfg, mtp_start_layer_idx)
                     mtp_mod.configure_quant_config(quant_config, mtp_mod.Qwen4ExpMTP)
@@ -428,9 +466,10 @@ def _patch_quant_embed_and_hc_dtype() -> None:
 
         @wraps(orig_mtp_init)
         def mtp_init(self, *, vllm_config, prefix=""):
+            vllm_config = _resolve_standalone_mtp_vllm_config(vllm_config)
             quant_config = vllm_config.quant_config
             orig_lm = mtp_mod.ParallelLMHead
-            if _is_gguf_quant_config(quant_config):
+            if _is_gguf_quant_config(quant_config) and _is_gguf_draft_load(vllm_config):
                 def _gguf_lm(*a, **kw):
                     kw.setdefault("quant_config", quant_config)
                     return orig_lm(*a, **kw)
