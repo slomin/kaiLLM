@@ -73,28 +73,44 @@ def _patch_engine_args() -> None:
                 from .native.policy import configure_engine_args
 
                 configure_engine_args(self, gguf_model)
-                metadata_path = prepare_qwen4_metadata(gguf_model)
-                metadata_family = "Qwen4"
-                if metadata_path is None:
+                arch = None
+                try:
+                    from .serving_defaults import read_header
+
+                    arch = read_header(gguf_model, tensor_names=False)[0].get(
+                        "general.architecture"
+                    )
+                except Exception:
+                    arch = None
+
+                if arch in (None, "qwen4exp", "qwen4moe", "qwen4"):
+                    metadata_path = prepare_qwen4_metadata(gguf_model)
+                    metadata_family = "Qwen4"
+                if metadata_path is None and arch in (None, "qwen35", "qwen35moe"):
                     metadata_path = prepare_qwen35_metadata(gguf_model)
                     metadata_family = "Qwen3.5"
-                if metadata_path is None:
+                if metadata_path is None and arch in (None, "lfm3"):
                     from .lfm3_metadata import prepare_lfm3_metadata
 
                     metadata_path = prepare_lfm3_metadata(gguf_model)
                     metadata_family = "LFM3"
-                if metadata_path is None:
+                if metadata_path is None and arch in (None, "hy_v4_flash"):
                     from .hy4_metadata import prepare_hy4_metadata
 
                     hy4_path = prepare_hy4_metadata(gguf_model)
                     metadata_path = str(hy4_path) if hy4_path is not None else None
                     metadata_family = "Hy4"
-                if metadata_path is None:
+                if metadata_path is None and arch in (None, "inkling2_loop", "inkling2"):
                     from .inkling_metadata import prepare_inkling_metadata
 
                     inkling_path = prepare_inkling_metadata(gguf_model)
                     metadata_path = str(inkling_path) if inkling_path is not None else None
                     metadata_family = "Inkling"
+                if metadata_path is None and arch in (None, "nanbeige"):
+                    from .nanbeige_metadata import prepare_nanbeige_metadata
+
+                    metadata_path = prepare_nanbeige_metadata(gguf_model)
+                    metadata_family = "Nanbeige"
             if metadata_path is not None:
                 from .qwen35_defaults import configure_local_qwen35_defaults
 
@@ -420,10 +436,12 @@ def register() -> None:
     from .hy4_registration import register_hy4
     from .inkling_registration import register_inkling
     from .lfm3_registration import register_lfm3
+    from .nanbeige_registration import register_nanbeige
 
     register_lfm3()
     register_hy4()
     register_inkling()
+    register_nanbeige()
     register_quantization_config("gguf")(GGUFConfig)
     _register_omni_diffusion_quantization()
 

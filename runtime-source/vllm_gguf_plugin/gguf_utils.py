@@ -315,11 +315,16 @@ def extract_lm_head_from_gguf(model_path: str | Path) -> bool:
                 return True
         return False
 
-    return any(
-        tensor.name == "output.weight"
-        for path in resolve_gguf_shards(model_path)
-        for tensor in gguf.GGUFReader(str(path)).tensors
-    )
+    from .yaqa_gguf import read_yaqa_profile
+
+    for path in resolve_gguf_shards(model_path):
+        reader = gguf.GGUFReader(str(path))
+        if any(tensor.name == "output.weight" for tensor in reader.tensors):
+            return True
+        profile = read_yaqa_profile(reader)
+        if profile is not None and "output.weight" in profile.get("tensors", {}):
+            return True
+    return False
 
 
 def maybe_patch_hf_config_from_gguf(

@@ -242,6 +242,13 @@ def _estimate_kv_bytes(path: Path, max_model_len: int, *, has_dspark: bool = Fal
             hkv = _first_int(md, "lfm3.attention.head_count_kv", 8)
         hd = _first_int(md, "lfm3.attention.key_length", 64)
         per_token = int(n_full * 2 * hkv * hd * 2 * 1.35)
+    elif arch == "nanbeige":
+        n_phys = _first_int(md, "nanbeige.block_count", 22)
+        n_loops = max(1, _first_int(md, "nanbeige.num_loops", 1))
+        n_layers = n_phys * n_loops
+        hkv = _first_int(md, "nanbeige.attention.head_count_kv", 8)
+        hd = _first_int(md, "nanbeige.attention.key_length", 128)
+        per_token = int(n_layers * 2 * hkv * hd * 2 * 1.05)
     else:
         n_layers = _first_int(md, f"{arch}.block_count", 0)
         hkv = _first_int(md, f"{arch}.attention.head_count_kv", 0)
@@ -294,11 +301,12 @@ def _auto_kv_cache_bytes(model: str, max_model_len: int, gpu: dict | None, stage
                 f"{total_bytes / _GIB:.1f} GiB VRAM. Lower --max-model-len, pass an explicit "
                 f"--kv-cache-memory-bytes, or use --cpu-fit."
             )
-        if available_kv <= base_kv:
+        if available_kv <= base_kv * stages:
             return base_kv, False
-        chosen = max(base_kv, min(available_kv, target_kv))
+        chosen = _align_down(min(available_kv, target_kv) // stages, 64 * _MIB)
+        chosen = max(base_kv, chosen)
         return chosen, chosen > base_kv
-    chosen = max(base_kv, target_kv)
+    chosen = max(base_kv, _align_up(target_kv // stages, 64 * _MIB))
     return chosen, chosen > base_kv
 
 
@@ -357,6 +365,8 @@ def parser():
     serve.add_argument("--cuda-home", help="CUDA toolkit directory. The isolated toolkit is used by default.")
     serve.add_argument("--pipeline-parallel-size", type=int, default=1,
                        help="Number of GPUs to use for successive model layers")
+    serve.add_argument("--tensor-parallel-size", type=int, default=1,
+                       help="Number of GPUs to shard model weights across")
     serve.add_argument("--dry-run", action="store_true", help="Prepare a command without starting the runtime")
     serve.add_argument("--compute-capability", choices=("7.5", "8.6", "12.0", "12.1"), help=argparse.SUPPRESS)
     return result
@@ -368,19 +378,21 @@ def prepare_serve(args, forwarded):
     if args.compute_capability and not args.dry_run:
         raise ValueError("--compute-capability is available only with --dry-run")
     stages = args.pipeline_parallel_size
-    if stages < 1:
-        raise ValueError("Pipeline size must be positive")
+    tp_size = getattr(args, "tensor_parallel_size", 1)
+    if stages < 1 or tp_size < 1:
+        raise ValueError("Pipeline and tensor parallel sizes must be positive")
+    world_size = stages * tp_size
     if args.device is not None:
         device = args.device
-    elif stages == 1:
+    elif world_size == 1:
         device = "0"
     else:
         available = os.environ.get("CUDA_VISIBLE_DEVICES")
-        ids = available.split(",") if available is not None else list(map(str, range(stages)))
-        device = ",".join(ids[:stages])
+        ids = available.split(",") if available is not None else list(map(str, range(world_size)))
+        device = ",".join(ids[:world_size])
     selected = [value.strip() for value in device.split(",") if value.strip()]
-    if len(set(selected)) < stages:
-        raise ValueError("Select at least one distinct CUDA device per pipeline stage")
+    if len(set(selected)) < world_size:
+        raise ValueError("Select at least one distinct CUDA device per parallel worker")
     gpu = None if args.compute_capability else query_gpu(device)
     capability = args.compute_capability or gpu["compute_capability"]
     if capability not in ("7.5", "8.6", "12.0", "12.1"):
@@ -408,7 +420,7 @@ def prepare_serve(args, forwarded):
         if small_dspine:
             kv = base_kv
         else:
-            kv, auto_sized_kv = _auto_kv_cache_bytes(model, args.max_model_len, gpu, stages, forwarded, base_kv)
+            kv, auto_sized_kv = _auto_kv_cache_bytes(model, args.max_model_len, gpu, world_size, forwarded, base_kv)
     if auto_sized_kv and not args.dry_run:
         print(f"kaiLLM: auto-sized --kv-cache-memory-bytes to {kv / _GIB:.2f} GiB "
               f"for --max-model-len {args.max_model_len}", file=sys.stderr)
@@ -424,6 +436,8 @@ def prepare_serve(args, forwarded):
         command.extend(["--ple", ple])
     if stages > 1:
         command += ["--pipeline-parallel-size", str(stages)]
+    if tp_size > 1:
+        command += ["--tensor-parallel-size", str(tp_size)]
     cuda_home = getattr(args, "cuda_home", None)
     if cuda_home is not None:
         command.extend(["--cuda-home", cuda_home])

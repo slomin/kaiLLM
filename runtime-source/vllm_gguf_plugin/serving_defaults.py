@@ -110,9 +110,9 @@ def inspect(model):
     if architecture == "inkling2" and "inkling2.num_loops" not in metadata:
         raise ValueError(f"{path.name} uses an unsupported Inkling GGUF layout. "
                          "Choose a fixed-loop Inkling 2 Mini GGUF.")
-    if architecture not in ("lfm3", "qwen35", "qwen4exp", "hy_v4_flash", "inkling2_loop", "inkling2"):
+    if architecture not in ("lfm3", "qwen35", "qwen4exp", "hy_v4_flash", "inkling2_loop", "inkling2", "nanbeige"):
         raise ValueError(f"{path.name} declares unsupported GGUF architecture {architecture!r}. "
-                         "Supported targets are LFM3, Qwen3.5/Qwen3.8, Qwen4, Hy4 Flash, and fixed-loop Inkling 2 Mini.")
+                         "Supported targets are LFM3, Qwen3.5/Qwen3.8, Qwen4, Hy4 Flash, fixed-loop Inkling 2 Mini, and Nanbeige.")
     for shard in _shards(path)[1:]:
         if shard.is_file():
             names += read_header(shard)[1]
@@ -151,4 +151,11 @@ def inspect(model):
         if full:
             result["environment"] = {"KAILLM_INKLING_FULL_GRAPHS": "1"}
         result["itq"] = any(name.startswith("itq.table.") for name in names)
+    elif architecture == "nanbeige":
+        result["speculation"] = "none"
+        result["tokenizer"] = None
+        result["itq"] = any(name.startswith("itq.table.") for name in names)
+        result["environment"] = {**QWEN35_ENVIRONMENT, "OMP_NUM_THREADS": "1"}
+        full = os.getenv("KAILLM_NANBEIGE_FULL_GRAPHS") == "1" or bool(os.getenv("KAILLM_BENCHMARK_GRAPH_DIR"))
+        result["cudagraph_mode"] = "FULL" if full else os.getenv("KAILLM_NANBEIGE_CUDAGRAPH_MODE", "FULL_DECODE_ONLY")
     return result

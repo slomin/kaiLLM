@@ -74,9 +74,16 @@ class GGUFConfig(QuantizationConfig):
         if isinstance(layer, LinearBase):
             from .yaqa_linear import YAQAMixedLinearMethod, get_yaqa_parts
 
-            yaqa_parts = get_yaqa_parts(self, prefix)
-            if yaqa_parts:
-                return YAQAMixedLinearMethod(self, yaqa_parts)
+            has_yaqa = bool(getattr(self, "has_yaqa_profile", False))
+            tp_size = int(getattr(layer, "tp_size", 1) or 1)
+            if not has_yaqa and is_layer_skipped_gguf(
+                prefix, self.unquantized_modules, self.packed_modules_mapping
+            ):
+                return UnquantizedLinearMethod()
+            if has_yaqa or tp_size == 1:
+                yaqa_parts = get_yaqa_parts(self, prefix)
+                if yaqa_parts:
+                    return YAQAMixedLinearMethod(self, yaqa_parts)
             if is_layer_skipped_gguf(
                 prefix, self.unquantized_modules, self.packed_modules_mapping
             ):

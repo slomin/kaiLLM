@@ -57,6 +57,8 @@ class GGUFConfigParser(ConfigParserBase):
             model_type = "HYV4FlashForCausalLM"
         elif config.model_type == "inkling2_loop":
             model_type = "Inkling2LoopForCausalLM"
+        elif config.model_type == "nanbeige":
+            model_type = "NanbeigeForCausalLM"
         elif config.model_type in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
             model_type = "Qwen4ExpForCausalLM"
         elif config.model_type == "qwen4_exp_mtp":
@@ -89,22 +91,42 @@ class GGUFConfigParser(ConfigParserBase):
     @staticmethod
     def _resolve_config_source(model: str | Path) -> str | Path:
         if check_gguf_file(model):
-            if metadata_path := prepare_qwen4_metadata(model):
-                return metadata_path
-            if metadata_path := prepare_qwen35_metadata(model):
-                return metadata_path
-            from .lfm3_metadata import prepare_lfm3_metadata
+            arch = None
+            try:
+                from .serving_defaults import read_header
 
-            if metadata_path := prepare_lfm3_metadata(model):
-                return metadata_path
-            from .hy4_metadata import prepare_hy4_metadata
+                arch = read_header(model, tensor_names=False)[0].get(
+                    "general.architecture"
+                )
+            except Exception:
+                arch = None
 
-            if metadata_path := prepare_hy4_metadata(model):
-                return metadata_path
-            from .inkling_metadata import prepare_inkling_metadata
+            if arch in (None, "qwen4exp", "qwen4moe", "qwen4"):
+                if metadata_path := prepare_qwen4_metadata(model):
+                    return metadata_path
+            if arch in (None, "qwen35", "qwen35moe"):
+                if metadata_path := prepare_qwen35_metadata(model):
+                    return metadata_path
+            if arch in (None, "lfm3"):
+                from .lfm3_metadata import prepare_lfm3_metadata
 
-            if metadata_path := prepare_inkling_metadata(model):
-                return metadata_path
+                if metadata_path := prepare_lfm3_metadata(model):
+                    return metadata_path
+            if arch in (None, "hy_v4_flash"):
+                from .hy4_metadata import prepare_hy4_metadata
+
+                if metadata_path := prepare_hy4_metadata(model):
+                    return metadata_path
+            if arch in (None, "inkling2_loop", "inkling2"):
+                from .inkling_metadata import prepare_inkling_metadata
+
+                if metadata_path := prepare_inkling_metadata(model):
+                    return metadata_path
+            if arch in (None, "nanbeige"):
+                from .nanbeige_metadata import prepare_nanbeige_metadata
+
+                if metadata_path := prepare_nanbeige_metadata(model):
+                    return metadata_path
             return Path(model).parent
         if is_remote_gguf(model):
             repo_id, _ = split_remote_gguf(model)

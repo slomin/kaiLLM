@@ -29,6 +29,8 @@ def parser():
     result.add_argument("model", help="GGUF file or supported GGUF reference")
     result.add_argument("--pipeline-parallel-size", type=positive,
                         help="Distribute successive model layers across this many CUDA devices")
+    result.add_argument("--tensor-parallel-size", type=positive,
+                        help="Shard model weights across this many CUDA devices")
     result.add_argument("--max-num-seqs", type=positive, default=8)
     result.add_argument("--max-num-batched-tokens", type=positive, default=2048)
     result.add_argument("--max-model-len", type=positive)
@@ -165,15 +167,18 @@ def chat_options(args, family, forwarded):
     qwen4_chat = (arch == "qwen4exp"
                   and args.tokenizer is None
                   and "--chat-template" not in overrides)
+    nanbeige_chat = (arch == "nanbeige"
+                     and args.tokenizer is None
+                     and "--chat-template" not in overrides)
     command = []
 
     auto_tool_choice = getattr(args, "enable_auto_tool_choice", None)
     tool_parser = getattr(args, "tool_call_parser", None)
     reasoning_parser = getattr(args, "reasoning_parser", None)
-    if auto_tool_choice is None and (lfm3_chat or inkling_chat or qwen4_chat):
+    if auto_tool_choice is None and (lfm3_chat or inkling_chat or qwen4_chat or nanbeige_chat):
         auto_tool_choice = True
     if reasoning_parser is None:
-        if lfm3_chat or qwen4_chat:
+        if lfm3_chat or qwen4_chat or nanbeige_chat:
             reasoning_parser = "qwen3"
         elif inkling_chat:
             reasoning_parser = "inkling"
@@ -187,7 +192,7 @@ def chat_options(args, family, forwarded):
     tools_enabled = ("--enable-auto-tool-choice" in overrides
                      or auto_tool_choice and "--no-enable-auto-tool-choice" not in overrides)
     if tools_enabled and tool_parser is None:
-        if lfm3_chat or qwen4_chat:
+        if lfm3_chat or qwen4_chat or nanbeige_chat:
             tool_parser = "qwen3_xml"
         elif inkling_chat:
             tool_parser = "inkling"
@@ -370,6 +375,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         ("--max-model-len", args.max_model_len), ("--tokenizer", args.tokenizer),
         ("--hf-config-path", args.hf_config_path),
         ("--pipeline-parallel-size", getattr(args, "pipeline_parallel_size", None)),
+        ("--tensor-parallel-size", getattr(args, "tensor_parallel_size", None)),
         ("--served-model-name", args.served_model_name),
     ):
         if value is not None:
