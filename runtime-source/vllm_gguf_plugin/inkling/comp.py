@@ -136,7 +136,8 @@ KERNEL_ROWS = int(os.environ.get("KAILLM_INKLING_COMP_ROWS", "0"))       # K1 ro
 # tokens (default 1: in the model K12 costs 4.7 us per visit at 1 token against 6.8 for K1 + K2, but 12.5 against
 # 10.7 at 8 tokens; docs/p5v2-kaillm.md) while its grid fits the device's SMs.  KAILLM_INKLING_COMP_FUSED_BLOCKS: a
 # lower cap on the grid (0: none).
-FUSED = os.environ.get("KAILLM_INKLING_COMP_FUSED", "0") == "1"
+# AMD ROCm: K12 by default (Qwen4 on the 7900 XTX: 76.8 -> 77.4 tok/s at one request, the same bits).
+FUSED = os.environ.get("KAILLM_INKLING_COMP_FUSED", "1" if torch.version.hip else "0") == "1"
 FUSED_MAX_T = int(os.environ.get("KAILLM_INKLING_COMP_FUSED_T", "1"))
 FUSED_MAX_BLOCKS = int(os.environ.get("KAILLM_INKLING_COMP_FUSED_BLOCKS", "0"))
 # Overlap mode (KAILLM_INKLING_COMP_OVERLAP; branch inkling-p5v2): the two stages are launched inside the experts'

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The multi-row MoE-vec kernel
 (csrc/gguf/moe_vec.cuh moe_vec_q_multi, KAILLM_MOE_VEC_MULTI=2|4, 4 by default on sm_86) vs the one-row kernel (moe_vec_q) on random
-IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S experts at Inkling's gate_up shape (128 experts, 2304 x 2304, top-8),
+IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS experts at Inkling's gate_up shape (128 experts, 2304 x 2304, top-8),
 T = 1 / 2 / 4 / 8 / 16 (shared input) and one row per slot (T = 1 / 8): outputs must be bit-identical (each row sums the
 same sub-blocks in the same order); plus a CUDA-graph replay == eager, padding tokens (expert id -1, as vLLM masks
 them) leaving their rows at zero and the other rows unchanged, and per-call times in CUDA graphs.
@@ -20,12 +20,12 @@ import tempfile
 
 import torch
 
-TYPES = {19: ("IQ1_S", 50), 29: ("IQ1_M", 56), 16: ("IQ2_XXS", 66), 17: ("IQ2_XS", 74), 22: ("IQ2_S", 82)}
+TYPES = {19: ("IQ1_S", 50), 29: ("IQ1_M", 56), 16: ("IQ2_XXS", 66), 17: ("IQ2_XS", 74), 22: ("IQ2_S", 82), 18: ("IQ3_XXS", 98)}
 E, ROWS, COLS, K = 128, 2304, 2304, 8
 
 
 def random_blocks(t: int, gen: torch.Generator) -> torch.Tensor:
-    """Random block bytes with a sane scale: f16 d = 0.01 at bytes 0-1 (IQ1_S / IQ2_*), or IQ1_M's scale nibbles."""
+    """Random block bytes with a sane scale: f16 d = 0.01 at bytes 0-1 (IQ1_S / IQ2_* / IQ3_XXS), or IQ1_M's scale nibbles."""
     nb = COLS // 256
     size = TYPES[t][1]
     b = torch.randint(0, 256, (E, ROWS, nb, size), generator=gen, dtype=torch.uint8)

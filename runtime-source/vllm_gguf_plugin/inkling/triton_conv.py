@@ -95,6 +95,93 @@ def conv_decode(states: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, off
 
 
 @triton.jit
+def _conv_checkpoint_kernel(X, ST, OFFS, DST, ROWS, QSL, C, offset, stride_x, stride_sb, stride_sc, stride_sk,
+                            HAS_ROWS: tl.constexpr, BLOCK: tl.constexpr):
+    r = tl.program_id(0)
+    off = tl.load(OFFS + r).to(tl.int64)
+    if off < 3:                                   # no checkpoint in this request's query
+        return
+    row = r
+    if HAS_ROWS:
+        row = tl.load(ROWS + r)
+    first = tl.load(QSL + row).to(tl.int64) + off - 3
+    c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    dst = ST + tl.load(DST + r).to(tl.int64) * stride_sb + (offset + c) * stride_sc
+    for k in tl.static_range(3):
+        value = tl.load(X + (first + k) * stride_x + c, mask=c < C, other=0.0)
+        tl.store(dst + k * stride_sk, value.to(ST.dtype.element_ty), mask=c < C)
+
+
+def conv_checkpoint(states, x, offset: int, checkpoint, query_start_loc) -> None:
+    """The in-step prefill checkpoints of one convolution (vLLM's MambaPrefillCheckpointMetadata): for every request
+    with a checkpoint offset, the state after that many tokens of its query = the 3 inputs before it, into the
+    history columns of the checkpoint's block (channels [offset, offset + C)).  A checkpoint lies at least one hash
+    block into its query, so the 3 inputs are this step's own."""
+    rows = checkpoint.request_rows
+    n = checkpoint.checkpoint_offsets.shape[0]
+    C = x.shape[1]
+    _conv_checkpoint_kernel[(n, triton.cdiv(C, 256))](
+        x, states, checkpoint.checkpoint_offsets, checkpoint.state_indices, rows, query_start_loc, C, int(offset),
+        x.stride(0), states.stride(0), states.stride(1), states.stride(2), HAS_ROWS=rows is not None, BLOCK=256,
+        num_warps=4)
+
+
+@triton.jit
+def _conv_reserved_kernel(X, ST, BT, QSL, SEQ, C, offset, block_size, stride_x, stride_sb, stride_sc, stride_sk,
+                          stride_bt, BLOCK: tl.constexpr):
+    r = tl.program_id(0).to(tl.int64)
+    first = tl.load(QSL + r).to(tl.int64)
+    length = tl.load(QSL + r + 1).to(tl.int64) - first
+    if length <= block_size:
+        return
+    seq = tl.load(SEQ + r).to(tl.int64)
+    start = seq - length
+    # the first column whose boundary lies inside this query: the one after the initial state's when the query
+    # starts on a block boundary, the initial state's own column when it starts inside a block (that column must
+    # end up holding its boundary's state as well)
+    low = start // block_size
+    column = low + tl.program_id(1)
+    if column > (seq + block_size - 1) // block_size - 2:          # up to the column before the running state's
+        return
+    block = tl.load(BT + r * stride_bt + column).to(tl.int64)
+    if block == 0:                                                 # the null block: no state is kept there
+        return
+    c = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
+    rel = (column + 1) * block_size - start - 3                    # the first of the 3 inputs, in this query
+    dst = ST + block * stride_sb + (offset + c) * stride_sc
+    # an input before the query (a boundary under 3 tokens past a mid-block start) is in the initial state's
+    # history, which this same block holds (entry k: input start - 3 + k): every value is loaded before any store
+    v0 = tl.where(rel >= 0,
+                  tl.load(X + (first + rel) * stride_x + c, mask=(c < C) & (rel >= 0), other=0.0)
+                  .to(ST.dtype.element_ty),
+                  tl.load(dst + (3 + rel) * stride_sk, mask=(c < C) & (rel < 0), other=0.0))
+    v1 = tl.where(rel + 1 >= 0,
+                  tl.load(X + (first + rel + 1) * stride_x + c, mask=(c < C) & (rel + 1 >= 0), other=0.0)
+                  .to(ST.dtype.element_ty),
+                  tl.load(dst + (4 + rel) * stride_sk, mask=(c < C) & (rel + 1 < 0), other=0.0))
+    v2 = tl.load(X + (first + rel + 2) * stride_x + c, mask=c < C, other=0.0).to(ST.dtype.element_ty)
+    tl.store(dst, v0, mask=c < C)
+    tl.store(dst + stride_sk, v1, mask=c < C)
+    tl.store(dst + 2 * stride_sk, v2, mask=c < C)
+
+
+def conv_reserved_states(states, x, offset: int, block_table, query_start_loc, seq_lens, block_size: int,
+                         columns: int) -> None:
+    """Every state block vLLM reserved inside this step's queries (align mode): between the column of a request's
+    initial state and that of its running state the block table is null except for blocks whose state the step must
+    leave behind (the prompt's prefill checkpoint, a shared-prefix junction).  Column c gets the state after
+    (c + 1) * block_size tokens: the 3 inputs before it.  A query that starts inside a block (a fine-grained prefix
+    hit) also completes its initial state's column, whose boundary state vLLM caches like the others; its inputs
+    before the query come from that column's initial history.  `columns`: the most block columns one query can
+    span (conv_graph.reserved_columns: ceil(query / block_size) + 1, which covers a mid-block start)."""
+    n = min(query_start_loc.shape[0] - 1, seq_lens.shape[0])
+    C = x.shape[1]
+    _conv_reserved_kernel[(n, int(columns), triton.cdiv(C, 256))](
+        x, states, block_table, query_start_loc, seq_lens, C, int(offset), int(block_size), x.stride(0),
+        states.stride(0), states.stride(1), states.stride(2), block_table.stride(0), BLOCK=256, num_warps=4)
+
+
+@triton.jit
 def _store_history_kernel(ST, SLOTS, LENS, NEW, offset, stride_sb, stride_sc, stride_sk,
                           stride_slot, C: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr):
     req = tl.program_id(0)

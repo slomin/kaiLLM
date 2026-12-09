@@ -179,6 +179,11 @@ def _mix_rows_ok(blocks, cur) -> bool:
 
 def mix(blocks, cur, query):
     if (MIX_KERNEL and cur.is_cuda and R.DT == torch.float32 and _mix_rows_ok(blocks, cur)
+            and cur.dim() == 2 and cur.shape[1] == 2304 and query.dim() == 2 and 1 <= query.shape[0] <= 4):
+        from . import decode_fused_rdna
+        if decode_fused_rdna.mix_enabled(cur.device):
+            return decode_fused_rdna.mix_rdna(blocks, cur, query)
+    if (MIX_KERNEL and cur.is_cuda and R.DT == torch.float32 and _mix_rows_ok(blocks, cur)
             and cur.shape[0] <= MIX_MAX_T):
         from .triton_glue import mix_fused
         return mix_fused(blocks, cur, query)

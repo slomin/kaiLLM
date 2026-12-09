@@ -245,6 +245,15 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
                 'attention_backend': 'TRITON_ATTN', 'draft_load_config': {'load_format': 'auto'}, 'kv_cache_dtype': 'auto',
                 'draft_sample_method': draft_sm,
                 'enable_adaptive_verification': adaptive_v}
+        # KAILLM_DSPARK_MAX_REQUESTS=N: draft only while at most N requests run (vLLM's per-batch-size schedule).
+        # A verified draft row costs the target a row of every layer, so drafts lose once several requests share
+        # the step.  1 by default on the ROCm target (7900 XTX, four requests at once: 180 tok/s with the cap, 164
+        # with one draft for every request); 0 (no cap) elsewhere.
+        rocm = selected.get('environment', {}).get('VLLM_TARGET_DEVICE') == 'rocm'
+        draft_requests = int(os.getenv('KAILLM_DSPARK_MAX_REQUESTS', '1' if rocm else '0'))
+        if 1 <= draft_requests < max_num_seqs:
+            spec['num_speculative_tokens_per_batch_size'] = [[1, draft_requests, tokens],
+                                                             [draft_requests + 1, max_num_seqs, 0]]
         rej_method = os.getenv('KAILLM_DSPARK_REJECTION_METHOD', 'block')
         if rej_method and rej_method != 'default' and not t2_lossy:
             spec['rejection_sample_method'] = rej_method
