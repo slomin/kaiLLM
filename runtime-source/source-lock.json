@@ -211,7 +211,7 @@
     "vllm_gguf_plugin/csrc/torch_bindings.cpp": "ced2fcf23c7a6178871cd09a16185ae8efd0de2190aa5033ea523ecfc15031c4",
     "vllm_gguf_plugin/csrc/gguf/dequantize.cuh": "dd1349cc1749273de8e51d950e44774d4822c1780c47f5521180af126b4f33a1",
     "vllm_gguf_plugin/csrc/gguf/dequantize_codes.cuh": "9091f2fb764b3649b547629eefce61cd84d2c11aef119e9acad772898262c61c",
-    "vllm_gguf_plugin/csrc/gguf/ggml-common.h": "990b6aca44615eaf39a3fa76b65992e1101cf1c4d27ec3a36070074f9f83136b",
+    "vllm_gguf_plugin/csrc/gguf/ggml-common.h": "d1ee5c64e0b13d7856e0b0e1a95c1d6fc2cf4d69174177256500af14baa27097",
     "vllm_gguf_plugin/csrc/gguf/gguf_kernel.cu": "ee1e91f3a32926ddca6f156a98ab721e5336b59b336d3d322e4174c9ed4e49db",
     "vllm_gguf_plugin/csrc/gguf/mmq.cuh": "1a3a8fb8cd9d1682a421bba53df92fdb323f7ba00956ab04bced4865cf9ad030",
     "vllm_gguf_plugin/csrc/gguf/mmvq.cuh": "f46667f8c09a7ca8b90fd4b7c89a5eca54cca99372762c3c2853870874d6e829",
