@@ -13,22 +13,15 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
-- **December 9, 2026 · Nanbeige4.3-3B (`nanbeige` looped transformer), Blackwell BF16 GEMV kernels, and `--tensor-parallel-size`.**
+- **December 9, 2026 · Nanbeige4.3-3B (`nanbeige` looped transformer) and `--tensor-parallel-size`.**
   Added native serving for [`Nanbeige/Nanbeige4.3-3B`](https://huggingface.co/Nanbeige/Nanbeige4.3-3B)
-  (22 physical layers × 2 loops = 44 logical layers, `LLAMA_ROPE_TYPE_NORM`,
-  `262,144` max context) across BF16, stock GGML, and ITQ/`itqvocab` kaiPTQ
-  GGUFs, with custom Blackwell split-K4 BF16 GEMV, fused QKV, and fused
-  `gate_up` + SiLU-and-mul CUDA kernels (`nanbeige_bf16_cuda.cu`), default
-  `qwen3` reasoning and `qwen3_xml` tool-call parsers, and multi-GPU
-  `--tensor-parallel-size` with per-GPU automatic KV-cache sizing. On 1× RTX
-  5090 (exact BF16 KV, `kaillm serve` vs `llama-server` `279ba5e`), BF16
-  reaches `111.5 tok/s` B=1 (`1.08×` vs `llama-server` `103.4`; faster than raw
-  `llama-bench` `109.9`), `744.3` B=8 (`1.30×`), `2,796.5` B=32 (`2.25×`),
-  `5,077.3` B=64 (`3.57×`), and `10,911 tok/s` PP2048 (`1.15×` vs
-  `llama-bench` `9,497`); `Q4_K_M` reaches `236.3 tok/s` B=1 (`1.24×`),
-  `1,123.8` B=8 (`1.17×`), `3,958.2` B=32 (`2.48×`), and `5,848.0` B=64
-  (`3.51×`).
-  [RTX 5090](speed.md#gpu-5090-1-model-nanbeige) ·
+  (BF16, stock GGML, and kaiPTQ ITQ/`itqvocab`, `262k` context) with custom
+  Blackwell BF16 GEMV/QKV/SwiGLU kernels, default `qwen3` reasoning and
+  `qwen3_xml` tool parsers, and multi-GPU `--tensor-parallel-size`. On 1× RTX
+  5090 (exact BF16 KV), kaiLLM beats `llama-server` across batch sizes on both
+  BF16 (`111.5` B=1, up to `3.6×` at B=64) and `Q4_K_M` (`236.3` B=1, up to
+  `3.5×` at B=64).
+  [RTX 5090](speed.md#nanbeige43-3b) ·
   [Release notes](docs/release-notes.md#december-9-2026)
 - **December 6, 2026 · Experimental `--consensus` single-pass parallel decoding.**
   Added opt-in `--consensus [N]` (`N=5` default), an **experimental** feature
@@ -143,8 +136,8 @@ Batch-one decode highlights (65,536 output tokens per request unless noted):
 | [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) | Qwen4-35B-A3B kaiPTQ `IQ2_XXS` | plain (256 tok) / MTP `K=3` (8×512 greedy, BF16 KV, host Engram) | 170.5 / 230.3 |
 | [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) | Qwen4-35B-A3B kaiPTQ `Q3_K_S` | plain (256 tok) / MTP `K=3` (8×512 greedy, BF16 KV, host Engram) | 167.4 / 216.2 |
 | [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) | Qwen4-35B-A3B Dondon `IQ2_XXS` | plain (256 tok) / MTP `K=3` (8×512 greedy, BF16 KV, host Engram) | 189.9 / 239.5 |
-| [RTX 5090](speed.md#gpu-5090-1-model-nanbeige) | Nanbeige4.3-3B `Q4_K_M` | plain HTTP (128 tok, exact BF16 KV) | 236.3 |
-| [RTX 5090](speed.md#gpu-5090-1-model-nanbeige) | Nanbeige4.3-3B `BF16` | plain HTTP (128 tok, exact BF16 KV) | 111.5 |
+| [RTX 5090](speed.md#nanbeige43-3b) | Nanbeige4.3-3B `Q4_K_M` | plain HTTP (128 tok, exact BF16 KV) | 236.3 |
+| [RTX 5090](speed.md#nanbeige43-3b) | Nanbeige4.3-3B `BF16` | plain HTTP (128 tok, exact BF16 KV) | 111.5 |
 | [RTX 5090](speed.md#gpu-5090-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose / code tokens, exact, temperature 1.0 | 179.9 / 181.0 |
 | [RTX 5090](speed.md#gpu-5090-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose / code tokens, `--trust-me-bro 3 --dspark --spec-tokens 6` | 230.2 / 378.2 |
 | [RTX 5080](speed.md#gpu-5080-1-inkling-dec2) | Inkling 2 Mini kaiPTQ `Q2_K_XXS` | 4,096 prose tokens, exact, temperature 1.0 | 119.6 |
@@ -170,7 +163,7 @@ The GPU links open the corresponding results in the speed report.
 | **Inkling 2 Mini** | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (UD-IQ1_M, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL) · [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) (IQ4_NL) · [kaitchup/Inkling-2-Mini-dondon-GGUF](https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF) (Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) · [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (Q1_0_XS, Q2_K_XXS, Q2_K_XS, Q2_K_S, Q3_K_S, Q3_K_M) | [GTX 1660 SUPER](speed.md#gpu-1660s-1-model-inkling) · [RTX 2060](speed.md#gpu-2060-1-model-inkling) · [RTX 3050](speed.md#gpu-3050-1-model-inkling) · [RTX 3060](speed.md#gpu-3060-1-model-inkling) · [RTX 3080](speed.md#gpu-3080-1-model-inkling) · [RTX 3090](speed.md#gpu-3090-1-model-inkling) · [RTX 5070 Ti](speed.md#gpu-5070-ti-1-model-inkling) · [RTX 5080](speed.md#gpu-5080-1-model-inkling) · [RTX 5090](speed.md#gpu-5090-1-model-inkling) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-inkling) · [DGX Spark](speed.md#gpu-dgx-spark-1-model-inkling) |
 | **Hy4 Flash** | [Xylolabs/Hy4-flash-GGUF](https://huggingface.co/Xylolabs/Hy4-flash-GGUF) (IQ2_M-E4) | [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-hy4) |
 | **Qwen4-35B-A3B** | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [kaitchup/Qwen4-35B-A3B-dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-IQ1_S, UD-IQ2_XXS, UD-Q2_K_XL, UD-Q4_K_XL, 2-shard) | [GTX 1660 SUPER](speed.md#gpu-1660s-1-model-qwen4) · [RTX 2060](speed.md#gpu-2060-1-model-qwen4) · [RTX 3090](speed.md#gpu-3090-1-model-qwen4) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) |
-| **Nanbeige4.3-3B** | [Nanbeige/Nanbeige4.3-3B-GGUF](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF) (BF16, Q4_K_M) | [RTX 5090](speed.md#gpu-5090-1-model-nanbeige) |
+| **Nanbeige4.3-3B** | [Nanbeige/Nanbeige4.3-3B-GGUF](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF) (BF16, Q4_K_M) | [RTX 5090](speed.md#nanbeige43-3b) |
 
 Earlier measurements cover LFM3 on RTX 3060 and A40 and Qwen3.8 Chimachima
 on RTX 3060. [Earlier short-context benchmarks](speed.md#earlier-short-context-benchmarks)
