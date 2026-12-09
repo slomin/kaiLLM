@@ -216,7 +216,7 @@
     "vllm_gguf_plugin/csrc/gguf/mmq.cuh": "1a3a8fb8cd9d1682a421bba53df92fdb323f7ba00956ab04bced4865cf9ad030",
     "vllm_gguf_plugin/csrc/gguf/mmvq.cuh": "f46667f8c09a7ca8b90fd4b7c89a5eca54cca99372762c3c2853870874d6e829",
     "vllm_gguf_plugin/csrc/gguf/moe.cuh": "9e7510e259ed6a4ce9ff18743628b16a9a10f1fcac44553c450bee1684f6bf25",
-    "vllm_gguf_plugin/csrc/gguf/moe_vec.cuh": "02699634af8efae6ed5df8e74b42df8a835aa6e95982f88cf66ffd4d511089c5",
+    "vllm_gguf_plugin/csrc/gguf/moe_vec.cuh": "fbcba209ef001428767b4309e80ab87eb56ca8a851aaa6ace52dc1365356047a",
     "vllm_gguf_plugin/csrc/gguf/vecdotq.cuh": "fd14cf711557510aebbe1d4ee7a9cc192cafcde02c80a2d46edd286d1e8fa0fe",
     "vllm_gguf_plugin/native/__init__.py": "c0cdb19d45ba250c00025c5ebc48a6f59b3e9be1337b641c4326270a2f8ea6fe",
     "vllm_gguf_plugin/native/completion_batch.py": "4c54a8c61a731671cdcd36caac4a7ed86ce3b73367bc8fd5549369783f8fbb7c",

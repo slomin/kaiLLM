@@ -41,7 +41,8 @@ static __global__ void moe_vec_q(const void* __restrict__ vx,
   const auto token = blockIdx.z / topk;
   const auto expert = (topk_ids)[blockIdx.z];
 
-  if (row >= nrows) {
+  // a padding token: vLLM masks its expert ids with -1 (VLLM_MOE_SKIP_PADDING), and its rows stay as allocated (zero)
+  if (row >= nrows || expert < 0) {
     return;
   }
 
@@ -96,7 +97,7 @@ static __global__ void moe_vec_q_multi(const void* __restrict__ vx,
   const int row0 = (blockIdx.x * blockDim.y + threadIdx.y) * ROWS;
   const auto token = blockIdx.z / topk;
   const auto expert = (topk_ids)[blockIdx.z];
-  if (row0 >= nrows) {
+  if (row0 >= nrows || expert < 0) {   // expert -1: a padding token (see moe_vec_q)
     return;
   }
   const int blocks_per_row = ncols / qk;
