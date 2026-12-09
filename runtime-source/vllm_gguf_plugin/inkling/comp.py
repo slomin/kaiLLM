@@ -88,10 +88,10 @@ def _u32(reader, key):
 def read_compensators(paths, hidden: int, n_layer: int, loop_start: int, loop_end: int, passes: int):
     """{layer: {"a", "b", "pa", "pb"}} (CPU BF16 tensors, PyTorch order; absent families missing) of the GGUF shards,
     or None for a file without compensators.  Raises on any mismatch between the metadata and the tensors."""
-    import gguf
     import numpy as np
+    from ..weight_utils import open_gguf_reader
 
-    readers = [gguf.GGUFReader(str(p)) for p in paths]
+    readers = [open_gguf_reader(p) for p in paths]
     found = {t.name: t for r in readers for t in r.tensors if is_comp_tensor(t.name)}
     version = next((v for v in (_u32(r, KEY_VERSION) for r in readers) if v is not None), None)
     if version is None:

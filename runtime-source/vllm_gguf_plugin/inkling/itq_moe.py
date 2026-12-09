@@ -212,11 +212,20 @@ class ITQExpertStage:
         dev = torch.device(device)
         self.device = dev
         self.components = components if dev.type == "cpu" else None       # CPU oracle path
+        from ..weight_utils import copy_to_device_fast
+
         stream = components["stream"].reshape(-1).view(torch.uint8)
         pad = (-stream.numel()) % 4
         if pad:
-            stream = torch.cat([stream, stream.new_zeros(pad)])
-        self.words = stream.view(torch.int32).to(dev)
+            if dev.type == "cuda":
+                words_u8 = torch.zeros(stream.numel() + pad, dtype=torch.uint8, device=dev)
+                words_u8[:stream.numel()].copy_(copy_to_device_fast(stream, dev))
+                self.words = words_u8.view(torch.int32)
+            else:
+                stream = torch.cat([stream, stream.new_zeros(pad)])
+                self.words = stream.view(torch.int32).to(dev)
+        else:
+            self.words = copy_to_device_fast(stream.view(torch.int32), dev)
         self.word_off_host = [o // 4 for o in offsets[:-1]]
         self.woff = torch.tensor(self.word_off_host, dtype=torch.int64, device=dev)
         # kernel format code per expert (itq_kernels.cu fmt_*); 0 = an NVFP4 expert (version 2), skipped by the kernels
@@ -237,6 +246,8 @@ class ITQExpertStage:
             from .moe import ExpertStage
             rb = yg.itq_moe_nvfp4_row_bytes(n)
             data = components["nvfp4"].reshape(-1).view(torch.uint8).reshape(len(self.nv_experts), m, rb)
+            if dev.type == "cuda":
+                data = copy_to_device_fast(data, dev)
             self.nv_stage = ExpertStage(NVFP4, data, m, n, None).to(dev)
             slot = torch.full((E,), -1, dtype=torch.int32)
             slot[torch.tensor(self.nv_experts)] = torch.arange(len(self.nv_experts), dtype=torch.int32)

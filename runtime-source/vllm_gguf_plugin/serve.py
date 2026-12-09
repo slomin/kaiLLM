@@ -396,6 +396,14 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     command += chat_options(args, family, forwarded) + forwarded
     environment = dict(selected["environment"])
     environment.update(family.get("environment", {}))
+    cache_base = Path(environment.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    inductor_dir = environment.get("TORCHINDUCTOR_CACHE_DIR", "")
+    if not inductor_dir or inductor_dir.startswith("/tmp/torchinductor_"):
+        environment["TORCHINDUCTOR_CACHE_DIR"] = str(cache_base / "kaillm/torchinductor")
+    if not environment.get("TRITON_CACHE_DIR", "").strip():
+        environment["TRITON_CACHE_DIR"] = str(cache_base / "kaillm/triton")
+    environment.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+    environment.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
     if getattr(args, "dspark", None) and chima_xs_verifier:
         environment["KAILLM_HUMMING_DETERMINISTIC"] = "1"
     if chima_xs_verifier:

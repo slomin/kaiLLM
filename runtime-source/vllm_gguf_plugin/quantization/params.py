@@ -75,12 +75,29 @@ def _gguf_ordered_shard_ids(shard_ids: list[int | str]) -> list[int | str]:
     return sorted(shard_ids, key=_gguf_shard_id_as_int)
 
 
+def _move_loaded_weight(
+    loaded_weight: torch.Tensor, device: torch.device
+) -> torch.Tensor:
+    if len(loaded_weight.shape) == 0:
+        loaded_weight = loaded_weight.reshape(1)
+    if device.type == "cuda":
+        from ..weight_utils import copy_to_device_fast
+
+        source = loaded_weight.detach()
+        moved = copy_to_device_fast(source, device)
+        # a tensor already on that device comes back as itself: copy it, as _clone_loaded_weight did, so the
+        # parameter never aliases a loader's (possibly reused) buffer
+        same = moved.device == source.device and moved.data_ptr() == source.data_ptr() and moved.numel() > 0
+        return moved.clone() if same else moved
+    return loaded_weight.detach().clone().to(device=device)
+
+
 def _store_gguf_loaded_weight(
     param: Parameter | UninitializedParameter,
     loaded_weight: torch.Tensor,
     shard_id: int | str | None = None,
 ) -> None:
-    loaded_weight = _clone_loaded_weight(loaded_weight).to(device=param.device)
+    loaded_weight = _move_loaded_weight(loaded_weight, param.device)
     if shard_id is None:
         _materialize_parameter_data(
             param, tuple(loaded_weight.shape), loaded_weight.dtype
@@ -134,10 +151,12 @@ def _gguf_embedding_weight_loader(
     param: Parameter | UninitializedParameter,
     loaded_weight: torch.Tensor,
 ) -> None:
-    loaded_weight = _clone_loaded_weight(loaded_weight).to(device=param.device)
     start_idx = layer.shard_indices.org_vocab_start_index
     shard_size = layer.shard_indices.org_vocab_end_index - start_idx
+    if len(loaded_weight.shape) == 0:
+        loaded_weight = loaded_weight.reshape(1)
     loaded_weight = loaded_weight.narrow(param.output_dim, start_idx, shard_size)
+    loaded_weight = _move_loaded_weight(loaded_weight, param.device)
 
     padded_shape = list(loaded_weight.shape)
     padded_shape[param.output_dim] = param.tensor_shape[param.output_dim]
