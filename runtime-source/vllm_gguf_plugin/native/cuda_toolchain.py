@@ -107,11 +107,18 @@ def dependency_identity(nvcc, include, work):
     )
     if not files:
         raise RuntimeError("CUDA dependency probe returned no readable headers")
-    identities = {path: digest(path) for path in files}
+    include_root = Path(include).resolve()
+    identities = {}
+    for path in files:
+        try:
+            label = "<cuda_include>/" + Path(path).relative_to(include_root).as_posix()
+        except ValueError:
+            label = path
+        identities[label] = digest(path)
     aggregate = hashlib.sha256(
         json.dumps(identities, sort_keys=True).encode()
     ).hexdigest()
-    return identities, aggregate
+    return identities, aggregate, files
 
 
 def patched_declarations(original):
@@ -166,6 +173,101 @@ def compile_probe(nvcc, include, cache, label):
     }
 
 
+def _stat_sig(path: Path) -> list[int | str] | None:
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+        return [str(resolved), int(st.st_size), int(st.st_mtime_ns)]
+    except OSError:
+        return None
+
+
+def _fast_probe_key(nvcc: Path, include: Path) -> str | None:
+    nvcc_sig = _stat_sig(nvcc)
+    math_sig = _stat_sig(include / "crt/math_functions.h")
+    sel_sig = _stat_sig(Path(__file__))
+    if nvcc_sig is None or math_sig is None or sel_sig is None:
+        return None
+    host_sigs = []
+    for name in (os.getenv("NVCC_CCBIN", ""), os.getenv("CUDAHOSTCXX", ""), "g++", "gcc"):
+        if not name:
+            continue
+        p = Path(name)
+        if p.is_dir():
+            p = p / "g++"
+        elif not p.is_file():
+            located = shutil.which(name)
+            if located is None:
+                continue
+            p = Path(located)
+        sig = _stat_sig(p)
+        if sig is not None:
+            host_sigs.append(sig)
+    payload = {
+        "contract": CONTRACT,
+        "invocation": str(nvcc),
+        "nvcc": nvcc_sig,
+        "include": str(include),
+        "math_h": math_sig,
+        "selector": sel_sig,
+        "hosts": host_sigs,
+        "flags": list(FLAGS),
+        "env": {
+            k: v
+            for k, v in sorted(os.environ.items())
+            if k.startswith("NVCC_") or k == "CUDAHOSTCXX"
+        },
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def _write_fast_index(fast_file: Path, manifest: Path, files) -> None:
+    """Point the fast key at a manifest, with the size and mtime of every header the full probe hashed (CUDA's and
+    the host's: a glibc or libstdc++ header update replaces no binary in the key)."""
+    try:
+        dependencies = []
+        for path in files:
+            st = os.stat(path)
+            dependencies.append([str(path), int(st.st_size), int(st.st_mtime_ns)])
+        fast_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = fast_file.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"manifest": str(manifest), "dependencies": dependencies}) + "\n")
+        tmp.replace(fast_file)
+    except OSError:
+        pass
+
+
+def _read_fast_index(fast_file: Path, include: Path):
+    """The saved choice when every recorded header is unchanged; None sends the caller to the full probe."""
+    try:
+        ref = json.loads(fast_file.read_text())
+        dependencies = ref["dependencies"]
+        if not dependencies:
+            return None
+        for path, size, mtime_ns in dependencies:
+            st = os.stat(path)
+            if int(st.st_size) != size or int(st.st_mtime_ns) != mtime_ns:
+                return None
+        manifest = Path(ref["manifest"])
+        if not manifest.is_file():
+            return None
+        saved = json.loads(manifest.read_text())
+        if saved["identity"]["strategy"] == "stock":
+            return {**saved, "include_directory": str(include)}
+        selected = Path(saved["include_directory"])
+        # the same integrity check as the full path: the patched header tree is regenerable cache
+        if (
+            selected.is_dir()
+            and (selected / "crt/math_functions.h").is_file()
+            and digest(selected / "crt/math_functions.h")
+            == saved["identity"]["patched_math_sha256"]
+        ):
+            return saved
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+    return None
+
+
 @lru_cache(maxsize=8)
 def select_cuda_headers(nvcc, cuda_home):
     """Snapshot a process's toolchain; disk choices include actual header hashes."""
@@ -173,16 +275,27 @@ def select_cuda_headers(nvcc, cuda_home):
     # determine where nvcc finds its profile and device compiler tools.
     nvcc, cuda_home = Path(nvcc).absolute(), Path(cuda_home).resolve()
     include = cuda_home / "include"
-    compiler = compiler_identity(nvcc)
     cache_root = Path(os.getenv("XDG_CACHE_HOME", str(Path.home() / ".cache")))
     root = cache_root / "vllm_gguf_plugin/cuda_header_probe"
     root.mkdir(parents=True, exist_ok=True)
+    fast_key = _fast_probe_key(nvcc, include)
+    fast_file = (root / "fast_index" / f"{fast_key}.json") if fast_key else None
+    if fast_file is not None and fast_file.is_file():
+        hit = _read_fast_index(fast_file, include)
+        if hit is not None:
+            return hit
+    compiler = compiler_identity(nvcc)
     with tempfile.TemporaryDirectory(prefix="dependencies-", dir=root) as temporary:
-        dependencies, headers_hash = dependency_identity(nvcc, include, Path(temporary))
+        dependencies, headers_hash, dependency_files = dependency_identity(
+            nvcc, include, Path(temporary)
+        )
+    portable_compiler = {
+        k: v for k, v in compiler.items() if k not in ("invocation", "path")
+    }
     inputs = {
         "contract": CONTRACT,
         "selector_source_sha256": digest(__file__),
-        "compiler": compiler,
+        "compiler": portable_compiler,
         "headers_sha256": headers_hash,
         "probe_source_sha256": hashlib.sha256(PROBE.encode()).hexdigest(),
         "flags": FLAGS,
@@ -195,12 +308,19 @@ def select_cuda_headers(nvcc, cuda_home):
         manifest = cache / "choice.json"
         if manifest.exists():
             saved = json.loads(manifest.read_text())
+            if saved["identity"]["strategy"] == "stock":
+                if fast_file is not None:
+                    _write_fast_index(fast_file, manifest, dependency_files)
+                return {**saved, "include_directory": str(include)}
             selected = Path(saved["include_directory"])
-            if selected.is_dir() and (
-                saved["identity"]["strategy"] == "stock"
-                or digest(selected / "crt/math_functions.h")
+            if (
+                selected.is_dir()
+                and (selected / "crt/math_functions.h").is_file()
+                and digest(selected / "crt/math_functions.h")
                 == saved["identity"]["patched_math_sha256"]
             ):
+                if fast_file is not None:
+                    _write_fast_index(fast_file, manifest, dependency_files)
                 return saved
             # Only our regenerable private tree is removed; symlinks are never
             # followed into the installed toolkit.
@@ -267,4 +387,6 @@ def select_cuda_headers(nvcc, cuda_home):
         temporary = manifest.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(result, indent=2) + "\n")
         temporary.replace(manifest)
+        if fast_file is not None:
+            _write_fast_index(fast_file, manifest, dependency_files)
         return result
