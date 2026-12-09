@@ -928,6 +928,34 @@ Lossy DSpark rows enable `KAILLM_T2_LOSSY_SPEC=1`, which changes the target dist
 
 ## 1 × RTX 5090
 
+<a id="gpu-5090-1-model-nanbeige"></a>
+
+### Nanbeige4.3-3B
+
+#### Exact BF16 & `Q4_K_M` HTTP serving vs. `llama.cpp` (December 9)
+
+Measured on a single NVIDIA GeForce RTX 5090 (`sm_120`, 32 GiB VRAM) with exact BF16 KV cache (`kv_cache_dtype="auto"`), CUDA graphs enabled, and `nanbeige_bf16_cuda.cu` split-K4 BF16 GEMV / fused QKV / fused `gate_up` + SiLU-and-mul kernels. Both `kaillm serve` and `llama-server` (`llama.cpp` build `279ba5e`, `-ngl 99 -fa 1`) were benchmarked over HTTP on the same GPU with 128 output tokens per request (`B=1, 8, 32, 64` concurrent requests, aggregate tok/s). Prefill compares `kaillm serve` HTTP median (3 runs, `PP512` / `PP2048` / `PP8192`) against raw C++ `llama-bench -ngl 99 -fa 1`.
+
+**Decode throughput (aggregate tok/s, `kaillm serve` vs. `llama-server`, 128 output tok/req, exact BF16 KV)**
+
+| Checkpoint (Size) | B=1 kaiLLM / llama-server | B=8 kaiLLM / llama-server | B=32 kaiLLM / llama-server | B=64 kaiLLM / llama-server |
+|---|---:|---:|---:|---:|
+| [`Nanbeige4.3-3B-BF16.gguf`](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/tree/fe50591c889c2beeb957f0bc39a9bec23783846f) (7.77 GiB) | **111.5** / 103.4 (**1.08×**)¹ | **744.3** / 571.1 (**1.30×**) | **2,796.5** / 1,243.2 (**2.25×**) | **5,077.3** / 1,422.1 (**3.57×**) |
+| [`Nanbeige4.3-3B-Q4_K_M.gguf`](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/tree/fe50591c889c2beeb957f0bc39a9bec23783846f) (2.60 GiB) | **236.3** / 190.5 (**1.24×**) | **1,123.8** / 959.1 (**1.17×**) | **3,958.2** / 1,597.5 (**2.48×**) | **5,848.0** / 1,666.3 (**3.51×**) |
+
+¹ Raw C++ `llama-bench -ngl 99 -fa 1` (`tg128`, no HTTP overhead): `109.94 tok/s` (BF16) and `246.79 tok/s` (`Q4_K_M`).
+
+**Prefill throughput (tok/s, `kaillm serve` HTTP median vs. raw C++ `llama-bench -ngl 99 -fa 1`)**
+
+| Checkpoint | PP512 kaiLLM / llama-bench | PP2048 kaiLLM / llama-bench | PP8192 kaiLLM / llama-bench |
+|---|---:|---:|---:|
+| `Nanbeige4.3-3B-BF16.gguf` | **9,913** (max 10,476) / 9,817 (**+1.0%**) | **10,911** / 9,497 (**+14.9%**) | 7,670 (max 7,717) / 7,881 (-2.7%) |
+| `Nanbeige4.3-3B-Q4_K_M.gguf` | <span style="color:#b00">6,240</span> / 14,070 (-55.7%)² | 11,854 (max 12,126) / 13,097 (-9.5%) | <span style="color:#b00">7,769</span> / 10,206 (-23.9%)² |
+
+² `kaillm serve` HTTP numbers include tokenization and server scheduling overhead under default `TRITON_ATTN`. Multi-GPU `--tensor-parallel-size 2` on 2× RTX 5090 unlocks full `262,144`-token context (`280,016` exact BF16 KV tokens with `--extra-vllm-args '["--attention-config","{\"backend\":\"FLASHINFER\"}"]'`, reaching `128.6 tok/s` aggregate B=3 warm decode at 67k context).
+
+**Exactness & chat parity:** 201/201 tensors load bitwise-identical to HF BF16 (`last_pos_kl = 2e-8` vs. pure-PyTorch HF BF16); bit-exact `/tokenize` parity across `enable_thinking=True/False` and multi-turn `preserve_thinking=True/False`, plus verified live `qwen3` reasoning extraction and `qwen3_xml` tool-call parsing.
+
 <a id="gpu-5090-1-model-lfm"></a>
 
 ### LFM3 1.7B
@@ -1799,6 +1827,7 @@ See configuration limits under each checkpoint and GPU.
 | Qwen4-35B-A3B | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-Q4_K_XL) | ordinary | `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`<br>`UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf` |
 | Qwen4-35B-A3B (Engram) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/engram) (PLE tables) | companion | `engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` (11.52 GB)<br>`engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file` (15.36 GB)<br>`engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file` (21.76 GB)<br>`engram/Qwen4-35B-A3B-engram-BF16.gguf_file` (40.96 GB) |
 | Qwen4-35B-A3B (Vision / MTP) | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) · [dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) | companion | `Qwen4-35B-A3B-mmproj-BF16.gguf` (0.90 GB)<br>`mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.01 GB, for llama.cpp) |
+| Nanbeige4.3-3B | [Nanbeige/Nanbeige4.3-3B-GGUF](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/tree/fe50591c889c2beeb957f0bc39a9bec23783846f) (BF16, Q4_K_M) | ordinary | `Nanbeige4.3-3B-BF16.gguf` (7.77 GiB)<br>`Nanbeige4.3-3B-Q4_K_M.gguf` (2.60 GiB) |
 
 </details>
 
