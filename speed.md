@@ -932,7 +932,29 @@ Lossy DSpark rows enable `KAILLM_T2_LOSSY_SPEC=1`, which changes the target dist
 
 ### Nanbeige4.3-3B
 
-#### Exact BF16 & `Q4_K_M` HTTP serving vs. `llama.cpp` (December 9)
+#### Standard `8k64k-v1` (8,192 input / 65,536 output, exact BF16 KV) vs. `llama.cpp` (December 10)
+
+Measured on a single NVIDIA GeForce RTX 5090 (`sm_120`, 32 GiB VRAM) using the `8k64k-v1` protocol (**8,192 input tokens, 65,536 output tokens**, `73,728`-token context, exact BF16 KV cache, CUDA graphs enabled, model-recommended sampling `T=0.6, top_p=0.95, top_k=20`, CPython `code` prompt bank). `kaillm serve` beats `llama-server` (`-ngl 99 -fa 1`) on **9/9 matched decode cells** (`+2.5%` to `+7.9%`). Exact BF16 KV uses `12.375 GiB` per `73,728`-token request, fitting `B=2` (`24.75 GiB` KV) for all quantized checkpoints and `B=1` for BF16.
+
+| Checkpoint (Size) | Batch | kaiLLM prefill | llama.cpp prefill | kaiLLM decode | llama.cpp decode |
+|---|---:|---:|---:|---:|---:|
+| `Nanbeige4.3-3B-Chimachima-1.5GB.gguf` (1.49 GB) | 1 | 6,566.7 | — | **114.0** | — |
+| `Nanbeige4.3-3B-Chimachima-1.5GB.gguf` (1.49 GB) | 2 | 6,528.2 | — | **147.4** | — |
+| `Nanbeige4.3-3B-Chimachima-2.0GB.gguf` (1.99 GB) | 1 | 6,475.4 | — | **108.3** | — |
+| `Nanbeige4.3-3B-Chimachima-2.0GB.gguf` (1.99 GB) | 2 | 6,439.6 | — | **142.4** | — |
+| `Nanbeige4.3-3B-Chimachima-2.5GB.gguf` (2.49 GB) | 1 | 6,596.8 | — | **103.7** | — |
+| `Nanbeige4.3-3B-Chimachima-2.5GB.gguf` (2.49 GB) | 2 | 6,552.7 | — | **139.7** | — |
+| `Nanbeige4.3-3B-Dondon-1.5GB.gguf` (1.50 GB) | 1 | <span style="color:#b00">7,583.0</span> | 9,429.3 | **128.1** | 123.1 |
+| `Nanbeige4.3-3B-Dondon-1.5GB.gguf` (1.50 GB) | 2 | <span style="color:#b00">7,523.5</span> | 9,445.4 | **158.9** | 150.7 |
+| `Nanbeige4.3-3B-Dondon-2.0GB.gguf` (2.00 GB) | 1 | <span style="color:#b00">7,915.3</span> | 10,018.9 | **122.7** | 119.7 |
+| `Nanbeige4.3-3B-Dondon-2.0GB.gguf` (2.00 GB) | 2 | **7,863.4** | 6,597.4 | **154.5** | 148.4 |
+| `Nanbeige4.3-3B-Dondon-2.5GB.gguf` (2.50 GB) | 1 | <span style="color:#b00">7,869.4</span> | 10,053.6 | **118.0** | 113.5 |
+| `Nanbeige4.3-3B-Dondon-2.5GB.gguf` (2.50 GB) | 2 | **7,817.1** | 6,635.6 | **152.1** | 140.9 |
+| [`Nanbeige4.3-3B-Q4_K_M.gguf`](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/tree/fe50591c889c2beeb957f0bc39a9bec23783846f) (2.79 GB) | 1 | <span style="color:#b00">7,685.2</span> | 9,742.3 | **115.6** | 112.1 |
+| [`Nanbeige4.3-3B-Q4_K_M.gguf`](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/tree/fe50591c889c2beeb957f0bc39a9bec23783846f) (2.79 GB) | 2 | <span style="color:#b00">7,626.3</span> | 9,755.5 | **141.5** | 135.8 |
+| [`Nanbeige4.3-3B-BF16.gguf`](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/tree/fe50591c889c2beeb957f0bc39a9bec23783846f) (8.34 GB) | 1 | 7,443.0 | 7,498.6 | **74.5** | 71.2 |
+
+#### Short-output (`128` tok/req) batched HTTP serving vs. `llama.cpp` (December 9)
 
 Measured on a single NVIDIA GeForce RTX 5090 (`sm_120`, 32 GiB VRAM) with exact BF16 KV cache (`kv_cache_dtype="auto"`), CUDA graphs enabled, and `nanbeige_bf16_cuda.cu` split-K4 BF16 GEMV / fused QKV / fused `gate_up` + SiLU-and-mul kernels. Both `kaillm serve` and `llama-server` (`llama.cpp` build `279ba5e`, `-ngl 99 -fa 1`) were benchmarked over HTTP on the same GPU with 128 output tokens per request (`B=1, 8, 32, 64` concurrent requests, aggregate tok/s). Prefill compares `kaillm serve` HTTP median (3 runs, `PP512` / `PP2048` / `PP8192`) against raw C++ `llama-bench -ngl 99 -fa 1`.
 
