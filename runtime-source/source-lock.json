@@ -214,7 +214,7 @@
     "vllm_gguf_plugin/csrc/gguf/ggml-common.h": "eee7aee160bfc8d8d9b98534107cce02b9da983f6bec461d871cff61fc0af4ad",
     "vllm_gguf_plugin/csrc/gguf/gguf_kernel.cu": "bc0bf77924289ff9fdb877880e7b03a723354eb597f0aabd08fc93307986a57a",
     "vllm_gguf_plugin/csrc/gguf/mmq.cuh": "1a3a8fb8cd9d1682a421bba53df92fdb323f7ba00956ab04bced4865cf9ad030",
-    "vllm_gguf_plugin/csrc/gguf/mmvq.cuh": "56b56875a869cf79a2ede6b66eb2e88f225143affbf17860440cce264dd4a558",
+    "vllm_gguf_plugin/csrc/gguf/mmvq.cuh": "72ca0b0520d422584d612c0bc616538ef04e2f9ca11523ea075702f9c47029c3",
     "vllm_gguf_plugin/csrc/gguf/moe.cuh": "9e7510e259ed6a4ce9ff18743628b16a9a10f1fcac44553c450bee1684f6bf25",
     "vllm_gguf_plugin/csrc/gguf/moe_vec.cuh": "edd788b194de197ee9adaa00c75f8d9a94bbbb70d1a343250c6ab1962aa23481",
     "vllm_gguf_plugin/csrc/gguf/vecdotq.cuh": "1e2437b6bb4197bc3f9a85207cb0d13d6c470882457a245376c608756d4ceb78",

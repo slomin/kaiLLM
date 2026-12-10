@@ -270,10 +270,10 @@ static __global__ void mul_mat_vec_q(const void * __restrict__ vx, const void * 
 }
 
 #if defined(USE_ROCM)
-// One vector, ROWS output rows per wave: ROWS independent chains of weight loads in flight per wave.  Each row
-// accumulates the same blocks in the same order as mul_mat_vec_q with NV = 1 and reduces with the same butterfly:
-// outputs bit-identical.
-template <typename scalar_t, int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ROWS>
+// NV vectors (1 to 4), ROWS output rows per wave: ROWS independent chains of weight loads in flight per wave, each
+// block unpacked once for the NV vectors.  Each row and vector accumulates the same blocks in the same order as
+// mul_mat_vec_q and reduces with the same butterfly: outputs bit-identical, whatever the number of vectors.
+template <typename scalar_t, int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ROWS, int NV>
 static __global__ void mul_mat_vec_q_rows(const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst, const int ncols, const int nrows, const int vec) {
     const int row0 = (blockIdx.x*blockDim.y + threadIdx.y) * ROWS;
     if (row0 >= nrows) {
@@ -284,10 +284,13 @@ static __global__ void mul_mat_vec_q_rows(const void * __restrict__ vx, const vo
     const int nrows_y = (ncols + 512 - 1) / 512 * 512;
     const int y_stride = nrows_y / QK8_1;
 
-    float tmp[ROWS][1];
+    float tmp[ROWS][NV];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
-        tmp[r][0] = 0.0f;
+#pragma unroll
+        for (int v = 0; v < NV; ++v) {
+            tmp[r][v] = 0.0f;
+        }
     }
     const block_q_t  * x = (const block_q_t  *) vx;
     const block_q8_1 * y = (const block_q8_1 *) vy;
@@ -297,17 +300,20 @@ static __global__ void mul_mat_vec_q_rows(const void * __restrict__ vx, const vo
         const int iby_off = i * (qk/QK8_1);
 #pragma unroll
         for (int r = 0; r < ROWS; ++r) {
-            VecDotMulti<block_q_t, 1>::accum(&x[(row0 + r)*blocks_per_row + i], y, y_stride, iby_off, iqs, vec, vec_dot_q_cuda, tmp[r]);
+            VecDotMulti<block_q_t, NV>::accum(&x[(row0 + r)*blocks_per_row + i], y, y_stride, iby_off, iqs, vec, vec_dot_q_cuda, tmp[r]);
         }
     }
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
 #pragma unroll
-        for (int mask = WARP_SIZE/2; mask > 0; mask >>= 1) {
-            tmp[r][0] += VLLM_SHFL_XOR_SYNC(tmp[r][0], mask);
-        }
-        if (threadIdx.x == 0) {
-            dst[vec*nrows + row0 + r] = tmp[r][0];
+        for (int v = 0; v < NV; ++v) {
+#pragma unroll
+            for (int mask = WARP_SIZE/2; mask > 0; mask >>= 1) {
+                tmp[r][v] += VLLM_SHFL_XOR_SYNC(tmp[r][v], mask);
+            }
+            if (threadIdx.x == 0) {
+                dst[(vec + v)*nrows + row0 + r] = tmp[r][v];
+            }
         }
     }
 }
@@ -392,7 +398,7 @@ static int mmvq_ksplit_waves(const int ncols, const int nrows) {
     return (ksplit > 1 && nrows < 1024 && ncols >= 4096) ? ksplit : 0;
 }
 
-template <typename scalar_t, int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+template <typename scalar_t, int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int NV>
 static bool mul_mat_vec_q_rows_launch(const void * vx, const void * vy, scalar_t * dst, const int ncols, const int nrows, const int vec, cudaStream_t stream) {
     static const int rows_env = [] {
         const int r = mmvq_rocm_knob("KAILLM_GGUF_MMVQ_ROWS", 0);
@@ -400,7 +406,7 @@ static bool mul_mat_vec_q_rows_launch(const void * vx, const void * vy, scalar_t
     }();
     static const int mmv_y = mmvq_rocm_knob("KAILLM_GGUF_MMVQ_Y", 4);
     if (const int ksplit = mmvq_ksplit_waves(ncols, nrows)) {
-        mul_mat_vec_q_ksplit_launch<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 1>(vx, vy, dst, ncols, nrows, vec, ksplit, stream);
+        mul_mat_vec_q_ksplit_launch<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, NV>(vx, vy, dst, ncols, nrows, vec, ksplit, stream);
         return true;
     }
     const int rows = rows_env ? rows_env : ((nrows >= 2048 && ncols % 2048 != 0) ? 2 : 1);
@@ -410,13 +416,13 @@ static bool mul_mat_vec_q_rows_launch(const void * vx, const void * vy, scalar_t
     const dim3 block_nums(nrows / (rows * mmv_y), 1, 1);
     const dim3 block_dims(WARP_SIZE, mmv_y, 1);
     if (rows == 1) {
-        mul_mat_vec_q_rows<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 1>
+        mul_mat_vec_q_rows<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 1, NV>
             <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ncols, nrows, vec);
     } else if (rows == 2) {
-        mul_mat_vec_q_rows<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 2>
+        mul_mat_vec_q_rows<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 2, NV>
             <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ncols, nrows, vec);
     } else {
-        mul_mat_vec_q_rows<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 4>
+        mul_mat_vec_q_rows<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 4, NV>
             <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ncols, nrows, vec);
     }
     return true;
@@ -672,31 +678,28 @@ static void mul_mat_vec_q_launch(const void * vx, const void * vy, scalar_t * ds
     for (int vec0 = 0; vec0 < nvecs; vec0 += 4) {
         switch (nvecs - vec0) {
             case 1:
-                if (mul_mat_vec_q_rows_launch<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda>(vx, vy, dst, ncols, nrows, vec0, stream)) {
+                if (mul_mat_vec_q_rows_launch<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 1>(vx, vy, dst, ncols, nrows, vec0, stream)) {
                     break;
                 }
                 mul_mat_vec_q<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 1>
                     <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ncols, nrows, nvecs, vec0);
                 break;
             case 2:
-                if (const int ks = mmvq_ksplit_waves(ncols, nrows)) {
-                    mul_mat_vec_q_ksplit_launch<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 2>(vx, vy, dst, ncols, nrows, vec0, ks, stream);
+                if (mul_mat_vec_q_rows_launch<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 2>(vx, vy, dst, ncols, nrows, vec0, stream)) {
                     break;
                 }
                 mul_mat_vec_q<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 2>
                     <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ncols, nrows, nvecs, vec0);
                 break;
             case 3:
-                if (const int ks = mmvq_ksplit_waves(ncols, nrows)) {
-                    mul_mat_vec_q_ksplit_launch<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 3>(vx, vy, dst, ncols, nrows, vec0, ks, stream);
+                if (mul_mat_vec_q_rows_launch<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 3>(vx, vy, dst, ncols, nrows, vec0, stream)) {
                     break;
                 }
                 mul_mat_vec_q<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 3>
                     <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ncols, nrows, nvecs, vec0);
                 break;
             default:
-                if (const int ks = mmvq_ksplit_waves(ncols, nrows)) {
-                    mul_mat_vec_q_ksplit_launch<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 4>(vx, vy, dst, ncols, nrows, vec0, ks, stream);
+                if (mul_mat_vec_q_rows_launch<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 4>(vx, vy, dst, ncols, nrows, vec0, stream)) {
                     break;
                 }
                 mul_mat_vec_q<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 4>
