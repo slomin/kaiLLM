@@ -175,7 +175,8 @@
           "v1/core/sched/scheduler.py": "c13f783869e2f44ecbfe1c82bc6b92cdc70652558fa98b1a19286f415bddec79",
           "v1/core/single_type_kv_cache_manager.py": "3dcf7c6fd8eee6b7a4fcfe641b39e165edfcf8fcfb926914a3e93ab87dd4cc2b",
           "model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",
-          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd"
+          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd",
+          "v1/worker/gpu/spec_decode/dflash/speculator.py": "4219153440b1f4e1da5744870b410a665cddcf230190d5565d5f22736f0c228d"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
@@ -331,7 +332,8 @@
           "v1/core/sched/scheduler.py": "c13f783869e2f44ecbfe1c82bc6b92cdc70652558fa98b1a19286f415bddec79",
           "v1/core/single_type_kv_cache_manager.py": "3dcf7c6fd8eee6b7a4fcfe641b39e165edfcf8fcfb926914a3e93ab87dd4cc2b",
           "model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",
-          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd"
+          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd",
+          "v1/worker/gpu/spec_decode/dflash/speculator.py": "4219153440b1f4e1da5744870b410a665cddcf230190d5565d5f22736f0c228d"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
@@ -442,7 +444,8 @@
           "v1/core/sched/scheduler.py": "c13f783869e2f44ecbfe1c82bc6b92cdc70652558fa98b1a19286f415bddec79",
           "v1/core/single_type_kv_cache_manager.py": "3dcf7c6fd8eee6b7a4fcfe641b39e165edfcf8fcfb926914a3e93ab87dd4cc2b",
           "model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",
-          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd"
+          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd",
+          "v1/worker/gpu/spec_decode/dflash/speculator.py": "4219153440b1f4e1da5744870b410a665cddcf230190d5565d5f22736f0c228d"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
@@ -503,7 +506,8 @@
           "v1/core/sched/scheduler.py": "c13f783869e2f44ecbfe1c82bc6b92cdc70652558fa98b1a19286f415bddec79",
           "v1/core/single_type_kv_cache_manager.py": "3dcf7c6fd8eee6b7a4fcfe641b39e165edfcf8fcfb926914a3e93ab87dd4cc2b",
           "model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",
-          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd"
+          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd",
+          "v1/worker/gpu/spec_decode/dflash/speculator.py": "4219153440b1f4e1da5744870b410a665cddcf230190d5565d5f22736f0c228d"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
@@ -588,7 +592,8 @@
           "v1/core/sched/scheduler.py": "c13f783869e2f44ecbfe1c82bc6b92cdc70652558fa98b1a19286f415bddec79",
           "v1/core/single_type_kv_cache_manager.py": "3dcf7c6fd8eee6b7a4fcfe641b39e165edfcf8fcfb926914a3e93ab87dd4cc2b",
           "model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",
-          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd"
+          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd",
+          "v1/worker/gpu/spec_decode/dflash/speculator.py": "4219153440b1f4e1da5744870b410a665cddcf230190d5565d5f22736f0c228d"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
