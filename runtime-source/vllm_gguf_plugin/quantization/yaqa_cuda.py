@@ -83,7 +83,7 @@ def build_cuda_library(source, contract, stem, architecture=None):
         contract=contract.replace("sm86-", target["target"].replace("_", "") + "-", 1),
         architecture=target,
         source_sha256=_sha256(source),
-        compiler=str(Path(nvcc).resolve()),
+        compiler_sha256=_sha256(nvcc),
         compiler_version=version,
         host_header_compatibility=compatibility["identity"],
     )

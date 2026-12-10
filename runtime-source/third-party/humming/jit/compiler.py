@@ -1,6 +1,7 @@
 import ctypes
 import functools
 import glob
+import hashlib
 import json
 import os
 import subprocess
@@ -46,12 +47,72 @@ class Compiler:
         return [Compiler.humming_include_dir()]
 
     @staticmethod
+    @functools.cache
     def cuh_last_update_time():
+        # once per process: key on relative path + content sha256 instead of absolute path + mtime
+        # so cached cubins survive fresh installs/upgrades into a new prefix when headers are unchanged
         dirname = Compiler.humming_include_dir()
         data = {}
         for filename in sorted(glob.glob(f"{dirname}/**/*.cuh", recursive=True)):
-            data[filename] = os.stat(filename).st_mtime
-        return json.dumps(data, ensure_ascii=False)
+            rel = os.path.relpath(filename, dirname).replace(os.sep, "/")
+            with open(filename, "rb") as f:
+                data[rel] = hashlib.sha256(f.read()).hexdigest()
+        return json.dumps(data, sort_keys=True, ensure_ascii=False)
+
+    @staticmethod
+    @functools.cache
+    def _include_dir_signature(path: str) -> str:
+        norm = os.path.realpath(path)
+        if norm == os.path.realpath(Compiler.humming_include_dir()):
+            return "<humming>"
+        h = hashlib.sha256()
+        found = False
+        for rel in (
+            "cuda_runtime_api.h",
+            "cuda_runtime.h",
+            "cuda.h",
+            "cuda/version",
+            "cuda/std/version",
+            "crt/host_defines.h",
+        ):
+            candidate = os.path.join(norm, rel)
+            if os.path.isfile(candidate):
+                h.update(rel.encode("utf-8"))
+                h.update(b"\0")
+                with open(candidate, "rb") as f:
+                    h.update(f.read())
+                h.update(b"\0")
+                found = True
+        if found:
+            return f"<cuda:{h.hexdigest()[:16]}>"
+        parts = Path(norm).parts
+        if "nvidia" in parts:
+            idx = len(parts) - 1 - parts[::-1].index("nvidia")
+            return "<" + "/".join(parts[idx:]) + ">"
+        return norm
+
+    @staticmethod
+    def _signature_flags(flags):
+        out = []
+        for flag in flags:
+            if flag.startswith("-I") and len(flag) > 2:
+                out.append("-I" + Compiler._include_dir_signature(flag[2:]))
+            else:
+                out.append(flag)
+        return out
+
+    @classmethod
+    def build_identity(cls):
+        """The compiler build, for the kernel cache key only (signature() stays major.minor: config parses it as the
+        version). Kernels are shared across installs, so two builds of one minor version must not share them."""
+        return ""
+
+    @staticmethod
+    @functools.cache
+    def patcher_hash():
+        # once per process, like cuh_last_update_time
+        patcher = Path(__file__).parents[1] / "csrc/patch_cubin.cpp"
+        return jit_utils.hash_path_content(str(patcher), releative=True, text_only=True)
 
     @classmethod
     def compile(
@@ -63,15 +124,19 @@ class Compiler:
         postprocess_cubin: Callable | None = None,
     ):
         flags = cls.get_flags(sm_version, disable_fast_math)
-        signature = f"{cls.__name__}$${cls.signature()}$${flags}$${kernel_expr}$${code}"
+        sig_flags = cls._signature_flags(flags)
+        signature = f"{cls.__name__}$${cls.signature()}$${sig_flags}$${kernel_expr}$${code}"
         signature += "$$" + Compiler.cuh_last_update_time()
+        signature += "$$" + cls.build_identity()
         if postprocess_cubin is not None:
-            patcher = Path(__file__).parents[1] / "csrc/patch_cubin.cpp"
-            signature += "$$" + jit_utils.hash_path_content(str(patcher), releative=True, text_only=True)
+            signature += "$$" + Compiler.patcher_hash()
         hash_hex = jit_utils.hash_to_hex(signature)
 
         cache_dirname = Path(os.path.join(jit_utils.get_humming_cache_dir(), hash_hex))
         cache_filename = cache_dirname / "kernel.cubin"
+        # a built kernel is published with os.replace below, so an existing file is complete: no lock needed
+        if cache_filename.exists():
+            return cache_filename.as_posix()
         cache_dirname.mkdir(exist_ok=True, parents=True)
 
         lock_filename = jit_utils.get_humming_lock_filename(hash_hex)
@@ -190,6 +255,16 @@ class NVRTCCompiler(Compiler):
         return f"nvrtc+{major}.{minor}"
 
     @classmethod
+    @functools.lru_cache(maxsize=1)
+    def build_identity(cls):
+        # the library the compile subprocess loads (as _get_version), by content: the same build in any install
+        h = hashlib.sha256()
+        with open(os.path.realpath(get_nvrtc_library_path()), "rb") as f:
+            for block in iter(lambda: f.read(8 << 20), b""):
+                h.update(block)
+        return "nvrtc-lib:" + h.hexdigest()
+
+    @classmethod
     def get_flags(cls, sm_version, disable_fast_math=False):
         flags = [
             f"--gpu-architecture=sm_{sm_version}",
@@ -267,6 +342,14 @@ class NVCCCompiler(Compiler):
         nvcc_path = cls._get_env()["binaries"]["nvcc"]
         nvcc_version = jit_utils.get_cuda_nvcc_version(nvcc_path)
         return "nvcc+" + nvcc_version
+
+    @classmethod
+    @functools.lru_cache(maxsize=1)
+    def build_identity(cls):
+        # nvcc --version names the build (e.g. "Build cuda_13.0.r13.0/compiler.36260728_0"), not only the release
+        nvcc_path = cls._get_env()["binaries"]["nvcc"]
+        out = subprocess.run([nvcc_path, "--version"], stdout=subprocess.PIPE, text=True).stdout
+        return "nvcc-build:" + hashlib.sha256(out.encode()).hexdigest()
 
     @classmethod
     def get_flags(cls, sm_version, disable_fast_math=False):
